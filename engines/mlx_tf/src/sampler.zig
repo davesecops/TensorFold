@@ -51,38 +51,16 @@ inline fn bf16ToF32(bits: u16) f32 {
 pub const SparseDist = struct {
     cands: std.ArrayList(Cand) = .empty,
 
-    pub fn build(
+    fn finalize(
         a: std.mem.Allocator,
-        logits_bf16: []const u16,
+        dist: *SparseDist,
         greedy_id: u32,
-        max_val: f32,
+        total_sum: f64,
         params: SamplingParams,
-    ) !SparseDist {
-        var dist = SparseDist{};
-        errdefer dist.deinit(a);
-
-        if (params.temperature <= 1e-6 or !std.math.isFinite(max_val)) {
-            try dist.cands.append(a, .{ .id = greedy_id, .prob = 1.0 });
-            return dist;
-        }
-
-        const temp = params.temperature;
-        const inv_temp = 1.0 / temp;
-        const eff_min_p = @max(params.min_p, 1e-5);
-        const cutoff = max_val + temp * @log(eff_min_p);
-
-        try dist.cands.ensureTotalCapacity(a, 256);
-        for (logits_bf16, 0..) |raw, idx| {
-            const v = bf16ToF32(raw);
-            if (v >= cutoff and std.math.isFinite(v)) {
-                const p = @exp((v - max_val) * inv_temp);
-                try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
-            }
-        }
-
+    ) !void {
         if (dist.cands.items.len == 0) {
             try dist.cands.append(a, .{ .id = greedy_id, .prob = 1.0 });
-            return dist;
+            return;
         }
 
         std.mem.sort(Cand, dist.cands.items, {}, struct {
@@ -97,37 +75,160 @@ pub const SparseDist = struct {
             keep_len = params.top_k;
         }
         if (params.min_p > 0.0) {
+            // Unnormalized weights have max = 1.0, so prob >= min_p matches p_i >= min_p * p_max.
             var cut_len: usize = 1;
             while (cut_len < keep_len and dist.cands.items[cut_len].prob >= params.min_p) : (cut_len += 1) {}
             keep_len = cut_len;
         }
         dist.cands.items.len = keep_len;
 
-        var sum: f32 = 0.0;
-        for (dist.cands.items) |c| sum += c.prob;
-        if (sum <= 0.0) {
+        // Use exact full-vocab partition sum when neither top_k nor min_p truncated the support.
+        const use_full_sum = (params.min_p <= 0.0) and (params.top_k == 0) and (total_sum > 0.0);
+        var norm_sum: f64 = 0.0;
+        if (use_full_sum) {
+            norm_sum = total_sum;
+        } else {
+            for (dist.cands.items) |c| norm_sum += @as(f64, c.prob);
+        }
+        if (norm_sum <= 0.0) {
             dist.cands.items.len = 1;
             dist.cands.items[0].prob = 1.0;
-            return dist;
+            return;
         }
-        const inv_sum = 1.0 / sum;
-        for (dist.cands.items) |*c| c.prob *= inv_sum;
+        const inv_sum: f64 = 1.0 / norm_sum;
+        for (dist.cands.items) |*c| c.prob = @floatCast(@as(f64, c.prob) * inv_sum);
 
         if (params.top_p < 1.0 and params.top_p > 0.0) {
-            var cum: f32 = 0.0;
+            var cum: f64 = 0.0;
             var nuc_len: usize = 0;
             for (dist.cands.items) |c| {
-                cum += c.prob;
+                cum += @as(f64, c.prob);
                 nuc_len += 1;
-                if (cum >= params.top_p) break;
+                if (cum >= @as(f64, params.top_p)) break;
             }
             dist.cands.items.len = @max(1, nuc_len);
-            sum = 0.0;
-            for (dist.cands.items) |c| sum += c.prob;
-            const renorm = 1.0 / sum;
-            for (dist.cands.items) |*c| c.prob *= renorm;
+            var kept_sum: f64 = 0.0;
+            for (dist.cands.items) |c| kept_sum += @as(f64, c.prob);
+            if (kept_sum <= 0.0) {
+                dist.cands.items.len = 1;
+                dist.cands.items[0].prob = 1.0;
+                return;
+            }
+            const renorm: f64 = 1.0 / kept_sum;
+            for (dist.cands.items) |*c| c.prob = @floatCast(@as(f64, c.prob) * renorm);
+        } else if (use_full_sum) {
+            var kept_sum: f64 = 0.0;
+            for (dist.cands.items) |c| kept_sum += @as(f64, c.prob);
+            if (kept_sum > 0.0) {
+                const renorm: f64 = 1.0 / kept_sum;
+                for (dist.cands.items) |*c| c.prob = @floatCast(@as(f64, c.prob) * renorm);
+            }
         }
+    }
+
+    fn buildGeneric(
+        comptime T: type,
+        a: std.mem.Allocator,
+        logits: []const T,
+        greedy_id: u32,
+        max_val: f32,
+        params: SamplingParams,
+    ) !SparseDist {
+        var dist = SparseDist{};
+        errdefer dist.deinit(a);
+
+        if (params.temperature <= 1e-6 or !std.math.isFinite(max_val)) {
+            try dist.cands.append(a, .{ .id = greedy_id, .prob = 1.0 });
+            return dist;
+        }
+
+        const temp = params.temperature;
+        const inv_temp = 1.0 / temp;
+        const decode = struct {
+            inline fn val(raw: T) f32 {
+                return if (T == u16) bf16ToF32(raw) else raw;
+            }
+        }.val;
+
+        if (params.min_p > 0.0) {
+            const cutoff = max_val + temp * @log(params.min_p);
+            try dist.cands.ensureTotalCapacity(a, 256);
+            for (logits, 0..) |raw, idx| {
+                const v = decode(raw);
+                if (v >= cutoff and std.math.isFinite(v)) {
+                    const p = @exp((v - max_val) * inv_temp);
+                    try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
+                }
+            }
+            try finalize(a, &dist, greedy_id, 0.0, params);
+            return dist;
+        }
+
+        // Exact min_p == 0.0 path: compute full-vocab FP64 partition sum and fall back to full support if needed.
+        const fast_thresh: f32 = 1e-6;
+        const fast_cutoff = max_val + temp * @log(fast_thresh);
+        const exp_floor: f32 = if (params.top_p < 1.0 and params.top_p > 0.0) -32.0 else -88.0;
+        var total_sum: f64 = 0.0;
+        var collected_sum: f64 = 0.0;
+        try dist.cands.ensureTotalCapacity(a, 512);
+        for (logits, 0..) |raw, idx| {
+            const v = decode(raw);
+            if (!std.math.isFinite(v)) continue;
+            const scaled = (v - max_val) * inv_temp;
+            if (scaled < exp_floor) continue;
+            const p = @exp(scaled);
+            total_sum += @as(f64, p);
+            if (v >= fast_cutoff) {
+                collected_sum += @as(f64, p);
+                try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
+            }
+        }
+
+        const need_full_pass = blk: {
+            if (params.top_k > 0 and dist.cands.items.len < params.top_k and dist.cands.items.len < logits.len) break :blk true;
+            if (params.top_p < 1.0 and params.top_p > 0.0) {
+                break :blk (collected_sum < @as(f64, params.top_p) * total_sum);
+            }
+            break :blk (collected_sum < total_sum * (1.0 - 1e-7));
+        };
+
+        if (need_full_pass) {
+            dist.cands.clearRetainingCapacity();
+            try dist.cands.ensureTotalCapacity(a, @min(logits.len, 16384));
+            for (logits, 0..) |raw, idx| {
+                const v = decode(raw);
+                if (!std.math.isFinite(v)) continue;
+                const scaled = (v - max_val) * inv_temp;
+                if (scaled < -88.0) continue;
+                const p = @exp(scaled);
+                if (p > 0.0) {
+                    try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
+                }
+            }
+        }
+
+        try finalize(a, &dist, greedy_id, total_sum, params);
         return dist;
+    }
+
+    pub fn build(
+        a: std.mem.Allocator,
+        logits_bf16: []const u16,
+        greedy_id: u32,
+        max_val: f32,
+        params: SamplingParams,
+    ) !SparseDist {
+        return buildGeneric(u16, a, logits_bf16, greedy_id, max_val, params);
+    }
+
+    pub fn buildF32(
+        a: std.mem.Allocator,
+        logits_f32: []const f32,
+        greedy_id: u32,
+        max_val: f32,
+        params: SamplingParams,
+    ) !SparseDist {
+        return buildGeneric(f32, a, logits_f32, greedy_id, max_val, params);
     }
 
     pub fn deinit(self: *SparseDist, a: std.mem.Allocator) void {
@@ -252,68 +353,82 @@ pub fn sampleLogitsWithPenalties(
         return adj_greedy;
     }
 
-    // Build filtered sparse distribution with penalties applied
+    // Build filtered sparse distribution with penalties applied and exact min_p == 0.0 handling.
     var dist = SparseDist{};
     defer dist.deinit(a);
     const temp = params.temperature;
     const inv_temp = 1.0 / temp;
-    const eff_min_p = @max(params.min_p, 1e-5);
-    const cutoff = adj_max + temp * @log(eff_min_p);
 
-    try dist.cands.ensureTotalCapacity(a, 256);
+    if (params.min_p > 0.0) {
+        const cutoff = adj_max + temp * @log(params.min_p);
+        try dist.cands.ensureTotalCapacity(a, 256);
+        for (logits_bf16, 0..) |raw, idx| {
+            var v = bf16ToF32(raw);
+            if (!std.math.isFinite(v)) continue;
+            if (counts.get(@intCast(idx))) |cnt| {
+                if (cnt > 0) {
+                    if (rep != 1.0) v = if (v > 0.0) v / rep else v * rep;
+                    v -= params.presence_penalty + params.frequency_penalty * @as(f32, @floatFromInt(cnt));
+                }
+            }
+            if (v >= cutoff) {
+                try dist.cands.append(a, .{ .id = @intCast(idx), .prob = @exp((v - adj_max) * inv_temp) });
+            }
+        }
+        try SparseDist.finalize(a, &dist, adj_greedy, 0.0, params);
+        return dist.sample(rng);
+    }
+
+    const fast_cutoff = adj_max + temp * @log(@as(f32, 1e-6));
+    var total_sum: f64 = 0.0;
+    var collected_sum: f64 = 0.0;
+    try dist.cands.ensureTotalCapacity(a, 512);
     for (logits_bf16, 0..) |raw, idx| {
         var v = bf16ToF32(raw);
         if (!std.math.isFinite(v)) continue;
         if (counts.get(@intCast(idx))) |cnt| {
             if (cnt > 0) {
-                if (rep != 1.0) {
-                    v = if (v > 0.0) v / rep else v * rep;
-                }
+                if (rep != 1.0) v = if (v > 0.0) v / rep else v * rep;
                 v -= params.presence_penalty + params.frequency_penalty * @as(f32, @floatFromInt(cnt));
             }
         }
-        if (v >= cutoff) {
-            try dist.cands.append(a, .{ .id = @intCast(idx), .prob = @exp((v - adj_max) * inv_temp) });
+        const scaled = (v - adj_max) * inv_temp;
+        if (scaled < -88.0) continue;
+        const p = @exp(scaled);
+        total_sum += @as(f64, p);
+        if (v >= fast_cutoff) {
+            collected_sum += @as(f64, p);
+            try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
         }
     }
-    if (dist.cands.items.len == 0) return adj_greedy;
 
-    std.mem.sort(Cand, dist.cands.items, {}, struct {
-        fn lessThan(_: void, lhs: Cand, rhs: Cand) bool {
-            if (lhs.prob != rhs.prob) return lhs.prob > rhs.prob;
-            return lhs.id < rhs.id;
+    const need_full_pass = blk: {
+        if (params.top_k > 0 and dist.cands.items.len < params.top_k and dist.cands.items.len < logits_bf16.len) break :blk true;
+        if (params.top_p < 1.0 and params.top_p > 0.0) {
+            break :blk (collected_sum < @as(f64, params.top_p) * total_sum);
         }
-    }.lessThan);
+        break :blk (collected_sum < total_sum * (1.0 - 1e-7));
+    };
 
-    var keep_len = dist.cands.items.len;
-    if (params.top_k > 0 and keep_len > params.top_k) keep_len = params.top_k;
-    if (params.min_p > 0.0) {
-        var cut_len: usize = 1;
-        while (cut_len < keep_len and dist.cands.items[cut_len].prob >= params.min_p) : (cut_len += 1) {}
-        keep_len = cut_len;
-    }
-    dist.cands.items.len = keep_len;
-
-    var sum: f32 = 0.0;
-    for (dist.cands.items) |c| sum += c.prob;
-    if (sum <= 0.0) return adj_greedy;
-    const inv_sum = 1.0 / sum;
-    for (dist.cands.items) |*c| c.prob *= inv_sum;
-
-    if (params.top_p < 1.0 and params.top_p > 0.0) {
-        var cum: f32 = 0.0;
-        var nuc_len: usize = 0;
-        for (dist.cands.items) |c| {
-            cum += c.prob;
-            nuc_len += 1;
-            if (cum >= params.top_p) break;
+    if (need_full_pass) {
+        dist.cands.clearRetainingCapacity();
+        for (logits_bf16, 0..) |raw, idx| {
+            var v = bf16ToF32(raw);
+            if (!std.math.isFinite(v)) continue;
+            if (counts.get(@intCast(idx))) |cnt| {
+                if (cnt > 0) {
+                    if (rep != 1.0) v = if (v > 0.0) v / rep else v * rep;
+                    v -= params.presence_penalty + params.frequency_penalty * @as(f32, @floatFromInt(cnt));
+                }
+            }
+            const scaled = (v - adj_max) * inv_temp;
+            if (scaled < -88.0) continue;
+            const p = @exp(scaled);
+            if (p > 0.0) try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
         }
-        dist.cands.items.len = @max(1, nuc_len);
-        sum = 0.0;
-        for (dist.cands.items) |c| sum += c.prob;
-        const renorm = 1.0 / sum;
-        for (dist.cands.items) |*c| c.prob *= renorm;
     }
+
+    try SparseDist.finalize(a, &dist, adj_greedy, total_sum, params);
     return dist.sample(rng);
 }
 

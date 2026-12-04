@@ -162,16 +162,23 @@ pub export fn mlxtf_generate(
         tok: *Tokenizer,
         cb: MlxTfTokenCb,
         ud: ?*anyopaque,
+        stopped: bool = false,
         fn onTok(raw: ?*anyopaque, tok_id: u32) void {
             const b: *@This() = @ptrCast(@alignCast(raw.?));
+            if (b.stopped) return;
             if (b.cb) |f| {
                 const piece = b.tok.decodeToken(tok_id);
-                _ = f(b.ud, tok_id, piece.ptr, piece.len);
+                if (f(b.ud, tok_id, piece.ptr, piece.len) == 0) b.stopped = true;
             }
+        }
+        fn shouldStop(raw: ?*anyopaque) bool {
+            const b: *@This() = @ptrCast(@alignCast(raw.?));
+            return b.stopped;
         }
     };
     var bridge = Bridge{ .tok = &e.tok, .cb = cb, .ud = user_data };
     const zig_cb: ?*const fn (?*anyopaque, u32) void = if (cb != null) Bridge.onTok else null;
+    const stop_cb: ?*const fn (?*anyopaque) bool = if (cb != null) Bridge.shouldStop else null;
 
     var stats = spec_mod.SpecStats{};
     var prefill_ms: f64 = 0;
@@ -179,7 +186,17 @@ pub export fn mlxtf_generate(
     const has_penalties = (opts.repetition_penalty != 1.0 and opts.repetition_penalty > 0.0) or
         opts.frequency_penalty != 0.0 or opts.presence_penalty != 0.0;
 
-    if (opts.temperature <= 1e-6 and !has_penalties) {
+    if (e.ergo_dspark_dec != null and !has_penalties and max_toks > 1) {
+        const sp = samp_mod.SamplingParams{
+            .temperature = opts.temperature,
+            .top_p = opts.top_p,
+            .top_k = opts.top_k,
+            .min_p = opts.min_p,
+            .seed = opts.seed,
+        };
+        stats = e.ergo_dspark_dec.?.generateWithStop(prompt_ids, max_toks, stop_eos, sp, null, e.a, zig_cb, stop_cb, &bridge) catch return -4;
+        prefill_ms = e.ergo_dspark_dec.?.last_prefill_ms;
+    } else if (opts.temperature <= 1e-6 and !has_penalties) {
         if (e.dflash_dec != null and max_toks > 1) {
             const tp0 = nowMs();
             stats = e.dflash_dec.?.generate(prompt_ids, max_toks, stop_eos, null, e.a, zig_cb, &bridge) catch return -4;

@@ -199,6 +199,16 @@ pub const Methods = struct {
             break :blk try ids_acc.toOwnedSlice(self.a);
         } else blk: {
             const p = obj.get("prompt") orelse return sendError(fd, 400, "invalid_request_error", "missing prompt");
+            if (p == .array) {
+                var ids = try self.a.alloc(u32, p.array.items.len);
+                errdefer self.a.free(ids);
+                for (p.array.items, 0..) |item, i| {
+                    if (item != .integer or item.integer < 0) return sendError(fd, 400, "invalid_request_error", "invalid token id in prompt array");
+                    ids[i] = @intCast(item.integer);
+                }
+                break :blk ids;
+            }
+            if (p != .string) return sendError(fd, 400, "invalid_request_error", "prompt must be string or token_id array");
             break :blk try self.tok.encode(self.a, p.string);
         };
         defer self.a.free(prompt_ids);
@@ -280,6 +290,11 @@ pub const Methods = struct {
                     s.pending.clearRetainingCapacity();
                 }
             }
+
+            fn shouldStop(raw: ?*anyopaque) bool {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                return s.hit_stop;
+            }
         };
 
         var sse_ctx = SseCtx{ .a = self.a, .fd = fd, .tok = self.tok, .model_name = self.model_name, .is_chat = is_chat, .stops = stop_matcher };
@@ -296,6 +311,47 @@ pub const Methods = struct {
         var cached_tokens: usize = 0;
         var hit_stop_seq = false;
 
+        // Fast Ergo-dspark path supporting greedy T=0, exact Leviathan/Chen T>0, and HybridPrefixCache.
+        const ran_ergo_dspark = (self.qwen4 == null and self.ergo_dspark_dec != null and !has_images and !has_penalties);
+        if (ran_ergo_dspark) {
+            const ed = self.ergo_dspark_dec.?;
+            const need_logits = (sampling.temperature > 1e-6);
+            const NonStreamStop = struct {
+                a: std.mem.Allocator,
+                tok: *Tokenizer,
+                stops: StopMatcher,
+                buf: std.ArrayList(u8) = .empty,
+                hit: bool = false,
+                fn onTok(raw: ?*anyopaque, tid: u32) void {
+                    const ns: *@This() = @ptrCast(@alignCast(raw.?));
+                    if (ns.hit) return;
+                    ns.buf.appendSlice(ns.a, ns.tok.decodeToken(tid)) catch return;
+                    if (ns.stops.findEarliest(ns.buf.items) != null) ns.hit = true;
+                }
+                fn stopped(raw: ?*anyopaque) bool {
+                    const ns: *@This() = @ptrCast(@alignCast(raw.?));
+                    return ns.hit;
+                }
+            };
+            var ns = NonStreamStop{ .a = self.a, .tok = self.tok, .stops = stop_matcher };
+            defer ns.buf.deinit(self.a);
+            const tok_cb: ?*const fn (?*anyopaque, u32) void = if (stream) cb else if (stop_matcher.count > 0) NonStreamStop.onTok else null;
+            const stop_cb: ?*const fn (?*anyopaque) bool = if (stream) SseCtx.shouldStop else if (stop_matcher.count > 0) NonStreamStop.stopped else null;
+            const cb_ptr: ?*anyopaque = if (stream) @ptrCast(&sse_ctx) else if (stop_matcher.count > 0) @ptrCast(&ns) else null;
+
+            if (self.prefix_cache) |*pc| {
+                const pr = try pc.prefillCached(prompt_ids, ed.effectivePrefillChunk(), need_logits);
+                cached_tokens = pr.cached_tokens;
+                ed.last_prefill_ms = pr.restore_ms + pr.prefill_ms;
+                stats = try ed.generateFromPrefilled(pr.next_tok, prompt_ids.len > 0, max_tokens_clamped, true, sampling, &out_ids, self.a, tok_cb, stop_cb, cb_ptr);
+                const committed = @min(ed.last_committed_gen, out_ids.items.len);
+                if (committed > 0) try pc.commitGenerated(out_ids.items[0..committed], ed.last_committed_next_tok);
+            } else {
+                stats = try ed.generateWithStop(prompt_ids, max_tokens_clamped, true, sampling, &out_ids, self.a, tok_cb, stop_cb, cb_ptr);
+            }
+            if ((stream and sse_ctx.hit_stop) or (!stream and ns.hit)) hit_stop_seq = true;
+        }
+
         // Use token-by-token loop whenever images, stop sequences, penalties, Nemotron-H, or sampling without cross-draft are active
         const use_direct_loop = self.qwen4 == null and (has_images or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo) or has_penalties or (stop_matcher.count > 0) or
             (sampling.temperature > 1e-6 and self.cross_dec == null));
@@ -303,6 +359,8 @@ pub const Methods = struct {
         if (self.qwen4) |q| {
             var sink: qwen4.Sink = .{ .a = self.a, .out = &out_ids, .emit = cb, .ctx = &sse_ctx };
             stats = try q.generate(q.ctx, prompt_ids, max_tokens_clamped, &sink);
+        } else if (ran_ergo_dspark) {
+            // Completed via ErgoDsparkDecoder above.
         } else if (!use_direct_loop and sampling.temperature <= 1e-6) {
             if (self.dflash_dec) |dd| {
                 if (self.prefix_cache) |*pc| pc.invalidate();

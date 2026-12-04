@@ -93,4 +93,19 @@ pub fn build(b: *std.Build) void {
     test_ergo_mod.linkFramework("Foundation", .{});
     const test_ergo = b.addTest(.{ .root_module = test_ergo_mod });
     test_step.dependOn(&b.addRunArtifact(test_ergo).step);
+
+    const test_dspark_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_dspark.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    test_dspark_mod.linkSystemLibrary("objc", .{});
+    test_dspark_mod.linkFramework("Metal", .{});
+    test_dspark_mod.linkFramework("Foundation", .{});
+    const test_dspark = b.addTest(.{ .root_module = test_dspark_mod });
+    test_step.dependOn(&b.addRunArtifact(test_dspark).step);
 }

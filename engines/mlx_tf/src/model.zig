@@ -150,6 +150,8 @@ pub const ErgoRouterParams = @import("model_params.zig").ErgoRouterParams;
 
 pub const ErgoExpertCombineParams = @import("model_params.zig").ErgoExpertCombineParams;
 
+pub const ErgoKvCompactRingParams = @import("model_params.zig").ErgoKvCompactRingParams;
+
 pub const ErgoPipes = @import("model_pipes.zig").ErgoPipes;
 
 pub const Pipelines = @import("model_pipelines.zig").Pipelines;
@@ -159,6 +161,7 @@ pub const Options = struct {
     max_context: u32 = 8192,
     gu_parts: u32 = 0, // 0 = auto (4 on >=27B, 1 on smaller models)
     capture_taps: bool = false,
+    ergo_tap_layers: [5]usize = ergo_mod.dspark_target_layers,
 };
 
 pub const PassTiming = struct {
@@ -192,6 +195,7 @@ pub const Model = struct {
     gu_parts: u32,
     commit_every: usize,
     capture_taps: bool,
+    ergo_tap_layers: [5]usize = ergo_mod.dspark_target_layers,
 
     // Scratch buffers
     scratch_bufs: std.ArrayList(Buffer) = .empty,
@@ -329,6 +333,9 @@ pub const Model = struct {
     /// Decode one token (committed immediately) and materialize full bf16 logits in `logits_buf` (for sampling).
     pub const stepWithLogits = @import("model_io.zig").Methods.stepWithLogits;
 
+    /// Process a committed prefill chunk and populate taps when capture_taps is enabled.
+    pub const forwardCommitChunk = @import("model_io.zig").Methods.forwardCommitChunk;
+
     /// Speculatively verify a linear chain `tokens[0..rows]` without committing GDN state or `pos`.
     /// Returns the slice of target greedy picks `picks[0..rows]` (in shared memory, valid until next call).
     pub const verifyChain = @import("model_verify.zig").Methods.verifyChain;
@@ -362,6 +369,8 @@ pub const Model = struct {
     pub const dispatchAffine = @import("model_linear.zig").Methods.dispatchAffine;
 
     pub const dispatchBf16 = @import("model_linear.zig").Methods.dispatchBf16;
+
+    pub const dispatchBf16Verify = @import("model_linear.zig").Methods.dispatchBf16Verify;
 
     pub const dispatchTfq3FwhtX = @import("model_linear.zig").Methods.dispatchTfq3FwhtX;
 

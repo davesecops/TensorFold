@@ -242,6 +242,70 @@ kernel void bf16_linear_mm(const device bfloat* X [[buffer(0)]],
   }
 }
 
+template <uint NR>
+inline void bf16_linear_verify_mvm_body(const device bfloat* X,
+                                        const device bfloat* W,
+                                        device bfloat* Y,
+                                        constant AffineParams& p,
+                                        uint row_n,
+                                        ushort lane) {
+  const device bfloat* wr = W + (size_t)row_n * p.K;
+  float acc[NR];
+  UNROLL for (uint r = 0u; r < NR; ++r) acc[r] = 0.0f;
+
+  if ((p.K & 3u) == 0u && (p.ldx & 3u) == 0u) {
+    const uint n4 = p.K >> 2;
+    const uint ldx4 = p.ldx >> 2;
+    const device vec<bfloat, 4>* w4 = (const device vec<bfloat, 4>*)wr;
+    const device vec<bfloat, 4>* x4 = (const device vec<bfloat, 4>*)X;
+    for (uint i = uint(lane); i < n4; i += 32u) {
+      const float4 wv = float4(w4[i]);
+      UNROLL for (uint r = 0u; r < NR; ++r) {
+        const float4 xv = float4(x4[(size_t)r * ldx4 + i]);
+        acc[r] = fma(wv[0], xv[0], fma(wv[1], xv[1], fma(wv[2], xv[2], fma(wv[3], xv[3], acc[r]))));
+      }
+    }
+  } else {
+    for (uint c = uint(lane); c < p.K; c += 32u) {
+      const float wv = float(wr[c]);
+      UNROLL for (uint r = 0u; r < NR; ++r) {
+        acc[r] = fma(wv, float(X[(size_t)r * p.ldx + c]), acc[r]);
+      }
+    }
+  }
+
+  UNROLL for (uint r = 0u; r < NR; ++r) {
+    const float total = simd_sum(acc[r]);
+    if (lane == 0u) {
+      device bfloat* dst = Y + (size_t)r * p.ldo + row_n;
+      *dst = (p.add_res != 0u) ? bfloat(float(*dst) + total) : bfloat(total);
+    }
+  }
+}
+
+// Single-pass small-M (2 <= rows <= 9) BF16 GEMM matching bf16_linear_mv1 FMA order bit-for-bit.
+// Grid: threadgroups ((N + 3) / 4, 1, 1) of 128 threads (4 simdgroups).
+kernel void bf16_linear_verify_mvm(const device bfloat* X [[buffer(0)]],
+                                   const device bfloat* W [[buffer(1)]],
+                                   device bfloat* Y [[buffer(2)]],
+                                   constant AffineParams& p [[buffer(3)]],
+                                   uint grp [[threadgroup_position_in_grid]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+  const uint row_n = grp * 4u + uint(sg);
+  if (row_n >= p.N) return;
+  switch (p.rows) {
+    case 2u: bf16_linear_verify_mvm_body<2u>(X, W, Y, p, row_n, lane); break;
+    case 3u: bf16_linear_verify_mvm_body<3u>(X, W, Y, p, row_n, lane); break;
+    case 4u: bf16_linear_verify_mvm_body<4u>(X, W, Y, p, row_n, lane); break;
+    case 5u: bf16_linear_verify_mvm_body<5u>(X, W, Y, p, row_n, lane); break;
+    case 6u: bf16_linear_verify_mvm_body<6u>(X, W, Y, p, row_n, lane); break;
+    case 7u: bf16_linear_verify_mvm_body<7u>(X, W, Y, p, row_n, lane); break;
+    case 8u: bf16_linear_verify_mvm_body<8u>(X, W, Y, p, row_n, lane); break;
+    default: bf16_linear_verify_mvm_body<9u>(X, W, Y, p, row_n, lane); break;
+  }
+}
+
 // Universal embedding lookup supporting:
 //   - bits == 0: raw BF16 (sb_dtype=0), F16 (sb_dtype=1), or F32 (sb_dtype=2) embeddings
 //   - bits in {2,3,4,5,6,8}: MLX affine quantized embeddings with gs in {32,64,128}

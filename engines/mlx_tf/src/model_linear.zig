@@ -81,6 +81,26 @@ pub const Methods = struct {
         }
     }
 
+    pub fn dispatchBf16Verify(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Bf16Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+        const params = AffineParams{
+            .rows = rows,
+            .N = m.n,
+            .K = m.k,
+            .ldx = ldx,
+            .ldo = ldo,
+            .bits = 0,
+            .gs = 0,
+            .sb_dtype = 0,
+            .add_res = if (add_residual) 1 else 0,
+        };
+        enc.setPipeline(self.p.bf16_linear_verify_mvm);
+        enc.setRef(x, 0);
+        enc.setRef(m.ref, 1);
+        enc.setRef(y, 2);
+        enc.setValue(params, 3);
+        enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+    }
+
     pub fn dispatchTfq3FwhtX(self: *const Model, enc: *mtl.Encoder, x: BufferRef, k: u32, ldx: u32, rows: u32) void {
         const tp = self.p.tfq3.?;
         const xrot = self.tfq3_xrot_buf.?;

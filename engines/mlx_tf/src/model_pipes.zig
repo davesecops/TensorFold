@@ -130,6 +130,8 @@ pub const ErgoPipes = struct {
     expert_combine_bf16: Pipeline,
     expert_combine_f32: Pipeline,
     f32_to_bf16: Pipeline,
+    kv_compact_gather_ring: Pipeline,
+    kv_compact_scatter_ring: Pipeline,
 
     pub fn compile(ctx: *mtl.Context) !ErgoPipes {
         const lib = try ctx.compileSource(shaders.ergo, .precise);
@@ -144,6 +146,8 @@ pub const ErgoPipes = struct {
             .expert_combine_bf16 = try ctx.makePipeline(lib, "ergo_expert_rmsnorm_weighted_sum"),
             .expert_combine_f32 = try ctx.makePipeline(lib, "ergo_expert_rmsnorm_weighted_sum_f32"),
             .f32_to_bf16 = try ctx.makePipeline(lib, "ergo_f32_to_bf16"),
+            .kv_compact_gather_ring = try ctx.makePipeline(lib, "ergo_kv_compact_gather_ring"),
+            .kv_compact_scatter_ring = try ctx.makePipeline(lib, "ergo_kv_compact_scatter_ring"),
         };
     }
 
@@ -157,6 +161,8 @@ pub const ErgoPipes = struct {
         self.expert_combine_bf16.deinit();
         self.expert_combine_f32.deinit();
         self.f32_to_bf16.deinit();
+        self.kv_compact_gather_ring.deinit();
+        self.kv_compact_scatter_ring.deinit();
         self.lib.deinit();
     }
 };

@@ -509,3 +509,10 @@ pub const ErgoExpertCombineParams = extern struct {
     top_k: u32,
     eps: f32,
 };
+
+pub const ErgoKvCompactRingParams = extern struct {
+    base_pos: u32,
+    keep_len: u32,
+    row_u4: u32,
+    ring_size: u32,
+};

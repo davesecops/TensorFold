@@ -96,6 +96,10 @@ pub const Methods = struct {
         return self.forwardCommitChain(&one, true, true);
     }
 
+    pub fn forwardCommitChunk(self: *Model, tokens: []const u32, want_logits: bool, need_full_logits: bool) !u32 {
+        return self.forwardCommitChain(tokens, want_logits, need_full_logits);
+    }
+
     pub fn forwardCommitChain(self: *Model, tokens: []const u32, want_logits: bool, need_full_logits: bool) !u32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.max_rows) return error.BatchTooLarge;

@@ -12,6 +12,7 @@ const model_mod = @import("model.zig");
 const tok_mod = @import("tokenizer.zig");
 const spec_mod = @import("speculate.zig");
 const draft_mod = @import("drafter.zig");
+const ergo_dspark_mod = @import("ergo_dspark.zig");
 const cross_mod = @import("cross_draft.zig");
 const samp_mod = @import("sampler.zig");
 const batch_mod = @import("batch.zig");
@@ -52,7 +53,7 @@ const TCP_NODELAY: c_int = 1;
 const SIGPIPE: c_int = 13;
 const SIG_IGN: usize = 1;
 
-pub const DraftKind = enum { none, dflash2, cross_model };
+pub const DraftKind = enum { none, dflash2, cross_model, ergo_dspark };
 
 pub const StopMatcher = struct {
     stops: [8][]const u8 = undefined,
@@ -109,6 +110,7 @@ pub const ServerEngine = struct {
     model_name: []const u8,
     draft_kind: DraftKind = .none,
     dflash_dec: ?*draft_mod.HybridDFlashDecoder = null,
+    ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder = null,
     cross_dec: ?*cross_mod.CrossModelDecoder = null,
     copy_dec: spec_mod.AdaptiveSpecDecoder,
     prefix_cache: ?pcache_mod.HybridPrefixCache = null,
@@ -124,6 +126,7 @@ pub const ServerEngine = struct {
         tok: *Tokenizer,
         model_name: []const u8,
         dflash_dec: ?*draft_mod.HybridDFlashDecoder,
+        ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder,
         cross_dec: ?*cross_mod.CrossModelDecoder,
         vision: ?*vision_mod.VisionEncoder,
         max_streams: usize,
@@ -133,12 +136,19 @@ pub const ServerEngine = struct {
             defer a.free(ids);
             if (ids.len == 1) im_end_id = ids[0];
         } else |_| {}
+        if (im_end_id == 0 and model.c.arch == .ergo) {
+            if (tok.encode(a, "<ctrl100>")) |ids| {
+                defer a.free(ids);
+                if (ids.len == 1) im_end_id = ids[0];
+            } else |_| {}
+        }
 
-        const cache_slots: usize = if (model.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
-        const pcache: ?pcache_mod.HybridPrefixCache = if (model.c.arch == .nemotron_h or model.c.arch == .ergo)
+        const cache_slots: usize = if (model.c.arch == .ergo) 2 else if (model.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
+        const dspark_dr: ?*ergo_dspark_mod.ErgoDsparkDrafter = if (ergo_dspark_dec) |ed| ed.drafter else null;
+        const pcache: ?pcache_mod.HybridPrefixCache = if (model.c.arch == .nemotron_h)
             null
         else
-            (pcache_mod.HybridPrefixCache.init(a, model, cache_slots, im_end_id) catch null);
+            (pcache_mod.HybridPrefixCache.initWithDraft(a, model, dspark_dr, cache_slots, im_end_id) catch null);
 
         return .{
             .a = a,
@@ -146,8 +156,9 @@ pub const ServerEngine = struct {
             .model = model,
             .tok = tok,
             .model_name = model_name,
-            .draft_kind = if (dflash_dec != null) .dflash2 else if (cross_dec != null) .cross_model else .none,
+            .draft_kind = if (ergo_dspark_dec != null) .ergo_dspark else if (dflash_dec != null) .dflash2 else if (cross_dec != null) .cross_model else .none,
             .dflash_dec = dflash_dec,
+            .ergo_dspark_dec = ergo_dspark_dec,
             .cross_dec = cross_dec,
             .copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127),
             .prefix_cache = pcache,
