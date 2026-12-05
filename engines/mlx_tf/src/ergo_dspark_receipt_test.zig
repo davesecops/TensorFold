@@ -4,6 +4,7 @@ const model_mod = @import("model.zig");
 const tok_mod = @import("tokenizer.zig");
 const srv_mod = @import("server.zig");
 const srv_comp = @import("server_completion.zig");
+const pcache_mod = @import("prefix_cache.zig");
 const dspark = @import("ergo_dspark.zig");
 const synth = @import("ergo_dspark_test_synth.zig");
 
@@ -163,10 +164,16 @@ test "QA R4 P2: tokenSha256 matches native canonical encoding and parsePromptCac
     try std.testing.expectEqual(@as(f64, 0.0), try ServerEngine.parsePromptCacheGib("0"));
     try std.testing.expectEqual(@as(f64, 0.0), try ServerEngine.parsePromptCacheGib("0.0"));
     try std.testing.expectEqual(@as(f64, 2.5), try ServerEngine.parsePromptCacheGib("2.5"));
+    try std.testing.expectEqual(@as(u64, 0), try ServerEngine.parsePromptCacheBudgetBytes("0"));
+    try std.testing.expectEqual(@as(u64, 0), try ServerEngine.parsePromptCacheBudgetBytes("1e-12"));
+    try std.testing.expectEqual(@as(u64, 1), try ServerEngine.parsePromptCacheBudgetBytes("1e-9"));
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), try ServerEngine.parsePromptCacheBudgetBytes("0.0009765625"));
+    try std.testing.expectEqual(std.math.maxInt(u64), try ServerEngine.parsePromptCacheBudgetBytes("1e300"));
     try std.testing.expectError(error.InvalidPromptCacheGib, ServerEngine.parsePromptCacheGib("-1"));
     try std.testing.expectError(error.InvalidPromptCacheGib, ServerEngine.parsePromptCacheGib("nan"));
     try std.testing.expectError(error.InvalidPromptCacheGib, ServerEngine.parsePromptCacheGib("inf"));
     try std.testing.expectError(error.InvalidPromptCacheGib, ServerEngine.parsePromptCacheGib("abc"));
+    try std.testing.expectError(error.InvalidPromptCacheGib, ServerEngine.parsePromptCacheBudgetBytes("-0.1"));
 }
 
 test "QA R4 P2: per-request draft false->true->false toggle, canonical token_sha256, and cold prompt cache" {
@@ -202,7 +209,7 @@ test "QA R4 P2: per-request draft false->true->false toggle, canonical token_sha
     defer dec.deinit();
 
     // Fresh target-only baseline server (no drafter attached).
-    var srv_ref = try ServerEngine.initWithCache(a, &ctx, &m_ref, &tok, "qa", null, null, null, null, 1, false);
+    var srv_ref = try ServerEngine.initWithCache(a, &ctx, &m_ref, &tok, "qa", null, null, null, null, 1, 0);
     defer srv_ref.deinit();
 
     // Draft-enabled server with prefix cache enabled (tests false -> true -> false with reused prefix).
@@ -298,12 +305,13 @@ test "QA R4 P2: per-request draft false->true->false toggle, canonical token_sha
     try std.testing.expect(!dr_sa_f2.drafts and dr_sa_f2.drafted == 0);
     try std.testing.expectEqualStrings(&ref_sa.token_sha256, &dr_sa_f2.token_sha256);
 
-    // 4. Cold cache (--prompt-cache-gib 0 -> enable_prefix_cache = false): 0 cached tokens on repeats.
+    // 4. Cold cache (--prompt-cache-gib 0 -> budget 0 bytes): 0 cached tokens on repeats.
     ctx.commitResidency();
     const base_res = ctx.residencyAllocationCount();
-    var srv_cold = try ServerEngine.initWithCache(a, &ctx, &m_srv, &tok, "qa", null, &dec, null, null, 1, false);
+    var srv_cold = try ServerEngine.initWithCache(a, &ctx, &m_srv, &tok, "qa", null, &dec, null, null, 1, 0);
     defer srv_cold.deinit();
     try std.testing.expect(srv_cold.prefix_cache == null);
+    try std.testing.expectEqual(@as(u64, 0), srv_cold.promptCacheAllocatedBytes());
     ctx.commitResidency();
     try std.testing.expectEqual(base_res, ctx.residencyAllocationCount());
 
@@ -316,4 +324,120 @@ test "QA R4 P2: per-request draft false->true->false toggle, canonical token_sha
     try std.testing.expectEqual(@as(usize, 0), cold1.cached_tokens);
     try std.testing.expectEqual(@as(usize, 0), cold2.cached_tokens);
     try std.testing.expectEqualStrings(&cold1.token_sha256, &cold2.token_sha256);
+}
+
+fn assertPromptCacheCase(
+    a: std.mem.Allocator,
+    ctx: *@import("metal4.zig").Context,
+    model: *Model,
+    tok: *Tokenizer,
+    dec: ?*ErgoDsparkDecoder,
+    budget_bytes: ?u64,
+    expect_enabled: bool,
+    expect_alloc_bytes: u64,
+) !void {
+    ctx.commitResidency();
+    const base_res = ctx.residencyAllocationCount();
+    var srv = try ServerEngine.initWithCache(a, ctx, model, tok, "qa", null, dec, null, null, 1, budget_bytes);
+    defer srv.deinit();
+
+    try std.testing.expectEqual(expect_enabled, srv.prefix_cache != null);
+    try std.testing.expectEqual(expect_alloc_bytes, srv.promptCacheAllocatedBytes());
+    if (budget_bytes) |cap| try std.testing.expect(srv.promptCacheAllocatedBytes() <= cap);
+    ctx.commitResidency();
+    if (!expect_enabled) {
+        try std.testing.expectEqual(base_res, ctx.residencyAllocationCount());
+    } else {
+        try std.testing.expect(ctx.residencyAllocationCount() > base_res);
+    }
+
+    const req_body = "{\"prompt\":[5,11,23,7],\"max_tokens\":4,\"temperature\":0}";
+    const r1 = try postEndpoint(a, &srv, "/v1/completions", req_body);
+    defer a.free(r1);
+    const m1 = try parseReplyMeta(a, r1, false);
+    const r2 = try postEndpoint(a, &srv, "/v1/completions", req_body);
+    defer a.free(r2);
+    const m2 = try parseReplyMeta(a, r2, false);
+    try std.testing.expectEqual(@as(usize, 0), m1.cached_tokens);
+    try std.testing.expectEqual(if (expect_enabled) @as(usize, 4) else @as(usize, 0), m2.cached_tokens);
+    try std.testing.expectEqualStrings(&m1.token_sha256, &m2.token_sha256);
+}
+
+test "QA R5 P2: prompt-cache byte cap enforced for omitted, zero, sub-min, and fitting budgets" {
+    const a = std.testing.allocator;
+    var ctx = synth.initTestContext(64) catch return;
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.Options.debug_io, "target");
+    try tmp.dir.createDirPath(std.Options.debug_io, "draft");
+
+    const base_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base_dir);
+    const target_dir = try std.fs.path.join(a, &.{ base_dir, "target" });
+    defer a.free(target_dir);
+    const draft_dir = try std.fs.path.join(a, &.{ base_dir, "draft" });
+    defer a.free(draft_dir);
+
+    try synth.writeSyntheticErgoTarget(a, target_dir);
+    try writeAsciiTokenizer(a, target_dir, 512);
+    try synth.writeSyntheticDsparkDraft(a, draft_dir, 32);
+
+    var m_tgt = try Model.init(a, &ctx, target_dir, .{ .max_context = 512, .capture_taps = false });
+    defer m_tgt.deinit();
+    var m_dr = try Model.init(a, &ctx, target_dir, .{ .max_context = 512, .capture_taps = true });
+    defer m_dr.deinit();
+    var tok = try Tokenizer.load(a, target_dir);
+    defer tok.deinit();
+    var dr = try ErgoDsparkDrafter.init(a, &ctx, draft_dir, 512);
+    defer dr.deinit();
+    var dec = try ErgoDsparkDecoder.init(a, &m_dr, &dr);
+    defer dec.deinit();
+
+    const tgt_slot = try pcache_mod.HybridPrefixCache.slotBytes(&m_tgt, null);
+    const dr_slot = try pcache_mod.HybridPrefixCache.slotBytes(&m_dr, &dr);
+    const tgt_min = tgt_slot * pcache_mod.HybridPrefixCache.min_slots;
+    const dr_min = dr_slot * pcache_mod.HybridPrefixCache.min_slots;
+    try std.testing.expectEqual(@as(u64, 1_769_472), tgt_min);
+    try std.testing.expect(dr_min > tgt_min);
+
+    // Slot-sizing unit matrix (verifies multi-slot capping as well as min_slots=2 floor).
+    try std.testing.expectEqual(@as(usize, 4), try pcache_mod.HybridPrefixCache.slotsForBudget(&m_tgt, null, 4, null));
+    try std.testing.expectEqual(@as(usize, 0), try pcache_mod.HybridPrefixCache.slotsForBudget(&m_tgt, null, 4, 0));
+    try std.testing.expectEqual(@as(usize, 0), try pcache_mod.HybridPrefixCache.slotsForBudget(&m_tgt, null, 4, tgt_min - 1));
+    try std.testing.expectEqual(@as(usize, 2), try pcache_mod.HybridPrefixCache.slotsForBudget(&m_tgt, null, 4, tgt_min));
+    try std.testing.expectEqual(@as(usize, 3), try pcache_mod.HybridPrefixCache.slotsForBudget(&m_tgt, null, 4, tgt_slot * 4 - 1));
+    try std.testing.expectEqual(@as(usize, 4), try pcache_mod.HybridPrefixCache.slotsForBudget(&m_tgt, null, 4, tgt_slot * 10));
+
+    // Direct initWithDraftBudget refuses sub-minimum budget before touching residency.
+    ctx.commitResidency();
+    const res_before = ctx.residencyAllocationCount();
+    try std.testing.expectError(
+        error.BudgetTooSmall,
+        pcache_mod.HybridPrefixCache.initWithDraftBudget(a, &m_dr, &dr, 2, dr_min - 1, 0),
+    );
+    ctx.commitResidency();
+    try std.testing.expectEqual(res_before, ctx.residencyAllocationCount());
+
+    const one_mib = try ServerEngine.parsePromptCacheBudgetBytes("0.0009765625");
+    const one_byte = try ServerEngine.parsePromptCacheBudgetBytes("1e-9");
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), one_mib);
+    try std.testing.expectEqual(@as(u64, 1), one_byte);
+
+    // Target-only: omitted, zero, 1 B, 1 MiB, min-1 (disabled), and exact min (enabled).
+    try assertPromptCacheCase(a, &ctx, &m_tgt, &tok, null, null, true, tgt_min);
+    try assertPromptCacheCase(a, &ctx, &m_tgt, &tok, null, 0, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_tgt, &tok, null, one_byte, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_tgt, &tok, null, one_mib, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_tgt, &tok, null, tgt_min - 1, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_tgt, &tok, null, tgt_min, true, tgt_min);
+
+    // Draft-attached: target-only min is now too small once aligned drafter K/V is accounted for.
+    try assertPromptCacheCase(a, &ctx, &m_dr, &tok, &dec, null, true, dr_min);
+    try assertPromptCacheCase(a, &ctx, &m_dr, &tok, &dec, 0, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_dr, &tok, &dec, one_mib, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_dr, &tok, &dec, tgt_min, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_dr, &tok, &dec, dr_min - 1, false, 0);
+    try assertPromptCacheCase(a, &ctx, &m_dr, &tok, &dec, dr_min, true, dr_min);
 }

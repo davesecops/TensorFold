@@ -284,9 +284,14 @@ pub const Context = struct {
         return std.mem.span(cstr);
     }
 
+    /// Exact byte length allocated by `allocBuffer` after 16-byte alignment (minimum 16 bytes).
+    pub fn alignedBufferLen(byte_len: usize) usize {
+        return @max((byte_len + 15) & ~@as(usize, 15), 16);
+    }
+
     /// Allocate a shared, hazard-untracked Metal buffer and register it in the residency set (if available).
     pub fn allocBuffer(self: *Context, byte_len: usize) Error!Buffer {
-        const aligned_len = @max((byte_len + 15) & ~@as(usize, 15), 16);
+        const aligned_len = alignedBufferLen(byte_len);
         const opts = resource_storage_shared | resource_hazard_untracked;
         const id = objc.send(?Id, self.device, "newBufferWithLength:options:", .{ aligned_len, opts }) orelse return error.BufferAllocFailed;
         const gpu_addr = objc.send(u64, id, "gpuAddress", .{});

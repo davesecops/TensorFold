@@ -47,6 +47,48 @@ pub const HybridPrefixCache = struct {
     live_tokens: std.ArrayList(u32) = .empty,
     im_end_id: u32,
 
+    pub const min_slots: usize = 2;
+
+    /// Exact GPU buffer bytes allocated per checkpoint slot, including Metal alignment and aligned drafter K/V.
+    pub fn slotBytes(m: *const Model, drafter: ?*const ErgoDsparkDrafter) !u64 {
+        const sb = if (m.c.arch == .ergo) m.ergo_local_k_buf.len else m.gdn_state_buf.len;
+        const hb = if (m.c.arch == .ergo) m.ergo_local_v_buf.len else m.gdn_hist_buf.len;
+        const draft_stride: usize = if (drafter) |d| ((@as(usize, d.ring_size) * d.cfg.kvSize() * 2 + 255) & ~@as(usize, 255)) else 0;
+        const draft_total: usize = if (drafter) |d| try std.math.mul(usize, d.cfg.num_layers, draft_stride) else 0;
+        var total: u64 = mtl.Context.alignedBufferLen(sb);
+        total = try std.math.add(u64, total, mtl.Context.alignedBufferLen(hb));
+        if (draft_total > 0) {
+            const d_aligned: u64 = mtl.Context.alignedBufferLen(draft_total);
+            total = try std.math.add(u64, total, d_aligned);
+            total = try std.math.add(u64, total, d_aligned);
+        }
+        return total;
+    }
+
+    /// Return how many checkpoint slots fit within an optional explicit byte cap (`null` keeps `default_slots`).
+    pub fn slotsForBudget(m: *const Model, drafter: ?*const ErgoDsparkDrafter, default_slots: usize, budget_bytes: ?u64) !usize {
+        const desired = @max(min_slots, default_slots);
+        const cap_bytes = budget_bytes orelse return desired;
+        if (cap_bytes == 0) return 0;
+        const per_slot = try slotBytes(m, drafter);
+        if (per_slot == 0) return 0;
+        const fit = cap_bytes / per_slot;
+        if (fit < min_slots) return 0;
+        return @min(desired, @as(usize, @intCast(@min(fit, @as(u64, std.math.maxInt(usize))))));
+    }
+
+    /// Total GPU bytes currently allocated across all retained checkpoint buffers.
+    pub fn allocatedBytes(self: *const HybridPrefixCache) u64 {
+        var total: u64 = 0;
+        for (self.checkpoints) |cp| {
+            total += cp.state_buf.len;
+            total += cp.hist_buf.len;
+            if (cp.draft_k_buf) |b| total += b.len;
+            if (cp.draft_v_buf) |b| total += b.len;
+        }
+        return total;
+    }
+
     /// Allocate max_slots GPU GDN+conv or Ergo local ring checkpoint slots.
     pub fn init(a: std.mem.Allocator, m: *Model, max_slots: usize, im_end_id: u32) !HybridPrefixCache {
         return initWithDraft(a, m, null, max_slots, im_end_id);
@@ -60,7 +102,20 @@ pub const HybridPrefixCache = struct {
         max_slots: usize,
         im_end_id: u32,
     ) !HybridPrefixCache {
-        const cap = @max(2, max_slots);
+        return initWithDraftBudget(a, m, drafter, max_slots, null, im_end_id);
+    }
+
+    /// Allocate GPU checkpoint slots bounded by an optional explicit byte budget (`null` preserves default slots).
+    pub fn initWithDraftBudget(
+        a: std.mem.Allocator,
+        m: *Model,
+        drafter: ?*ErgoDsparkDrafter,
+        max_slots: usize,
+        budget_bytes: ?u64,
+        im_end_id: u32,
+    ) !HybridPrefixCache {
+        const cap = try slotsForBudget(m, drafter, max_slots, budget_bytes);
+        if (cap < min_slots) return error.BudgetTooSmall;
         const cps = try a.alloc(Checkpoint, cap);
         var created: usize = 0;
         errdefer {
