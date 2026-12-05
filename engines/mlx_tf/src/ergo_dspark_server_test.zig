@@ -324,3 +324,127 @@ test "QA F7: target-only Ergo prefix cache preserves EOS, length, stop, sampled,
         try std.testing.expect(c_api.mlxtf_load_ex(t_z.ptr, d_z.ptr, null, 128, 1, 0, 0) == null);
     }
 }
+
+/// One-shot failing allocator that fails only a single allocation index so fallback paths can still succeed.
+const OneShotFailAllocator = struct {
+    child: std.mem.Allocator,
+    fail_at: usize,
+    index: usize = 0,
+    triggered: bool = false,
+
+    fn allocator(self: *OneShotFailAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OneShotFailAllocator = @ptrCast(@alignCast(ctx));
+        const cur = self.index;
+        self.index += 1;
+        if (cur == self.fail_at) {
+            self.triggered = true;
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *OneShotFailAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *OneShotFailAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OneShotFailAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "QA R3 P2: ServerEngine.init releases prefix cache on AdaptiveSpecDecoder OOM and recovers" {
+    const a = std.testing.allocator;
+    var ctx = synth.initTestContext(32) catch return;
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.Options.debug_io, "target");
+    try tmp.dir.createDirPath(std.Options.debug_io, "draft");
+
+    const base_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base_dir);
+    const target_dir = try std.fs.path.join(a, &.{ base_dir, "target" });
+    defer a.free(target_dir);
+    const draft_dir = try std.fs.path.join(a, &.{ base_dir, "draft" });
+    defer a.free(draft_dir);
+
+    try synth.writeSyntheticErgoTarget(a, target_dir);
+    try writeSyntheticTokenizer(a, target_dir, 512);
+    try synth.writeSyntheticDsparkDraft(a, draft_dir, 64);
+
+    var m = try Model.init(a, &ctx, target_dir, .{ .max_rows = 32, .max_context = 128, .capture_taps = true });
+    defer m.deinit();
+    var tok = try Tokenizer.load(a, target_dir);
+    defer tok.deinit();
+    var dr = try ErgoDsparkDrafter.init(a, &ctx, draft_dir, 128);
+    defer dr.deinit();
+    var dec = try ErgoDsparkDecoder.init(a, &m, &dr);
+    defer dec.deinit();
+
+    const dec_cases = [_]?*ErgoDsparkDecoder{ null, &dec };
+    for (dec_cases) |dec_ptr| {
+        ctx.commitResidency();
+        const base_res = ctx.residencyAllocationCount();
+
+        // 1. Counting run confirms prefix cache is created and captures the allocation budget.
+        var fa_ok = std.testing.FailingAllocator.init(a, .{});
+        var srv_ok = try ServerEngine.init(fa_ok.allocator(), &ctx, &m, &tok, "synth-ergo", null, dec_ptr, null, null, 1);
+        try std.testing.expect(srv_ok.prefix_cache != null);
+        srv_ok.deinit();
+        ctx.commitResidency();
+        try std.testing.expectEqual(base_res, ctx.residencyAllocationCount());
+        try std.testing.expectEqual(fa_ok.allocated_bytes, fa_ok.freed_bytes);
+        try std.testing.expect(fa_ok.alloc_index > 1);
+
+        // 2. Sweep single-allocation failures across ServerEngine.init: covers both optional-cache fallback
+        // and AdaptiveSpecDecoder.init OOM (which must unwind the already-created prefix cache cleanly).
+        var saw_oom = false;
+        var saw_fallback = false;
+        for (0..fa_ok.alloc_index + 2) |fail_at| {
+            var one_shot = OneShotFailAllocator{ .child = a, .fail_at = fail_at };
+            var fa_track = std.testing.FailingAllocator.init(one_shot.allocator(), .{});
+            if (ServerEngine.init(fa_track.allocator(), &ctx, &m, &tok, "synth-ergo", null, dec_ptr, null, null, 1)) |srv_val| {
+                var srv = srv_val;
+                if (one_shot.triggered and srv.prefix_cache == null) saw_fallback = true;
+                srv.deinit();
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(one_shot.triggered);
+                saw_oom = true;
+            }
+            ctx.commitResidency();
+            try std.testing.expectEqual(base_res, ctx.residencyAllocationCount());
+            try std.testing.expectEqual(fa_track.allocated_bytes, fa_track.freed_bytes);
+            if (!one_shot.triggered) break;
+        }
+        try std.testing.expect(saw_oom);
+        try std.testing.expect(saw_fallback);
+
+        // 3. A subsequent retry on the same surviving Context succeeds cleanly with balanced residency.
+        var srv_retry = try ServerEngine.init(a, &ctx, &m, &tok, "synth-ergo", null, dec_ptr, null, null, 1);
+        try std.testing.expect(srv_retry.prefix_cache != null);
+        srv_retry.deinit();
+        ctx.commitResidency();
+        try std.testing.expectEqual(base_res, ctx.residencyAllocationCount());
+    }
+}

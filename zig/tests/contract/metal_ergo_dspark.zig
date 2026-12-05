@@ -6,6 +6,7 @@ const lin_k = @import("metal_ergo_dspark_linear.zig");
 const core_k = @import("metal_ergo_dspark_core.zig");
 const attn_k = @import("metal_ergo_dspark_attn.zig");
 const markov_k = @import("metal_ergo_dspark_markov.zig");
+const chain_k = @import("metal_ergo_dspark_chain.zig");
 
 const g = contract.gates;
 
@@ -15,6 +16,7 @@ pub const Suite = struct {
     core: std.ArrayList(*core_k.Probe) = .empty,
     attn: std.ArrayList(*attn_k.Probe) = .empty,
     markov: std.ArrayList(*markov_k.Probe) = .empty,
+    chain: std.ArrayList(*chain_k.Probe) = .empty,
 
     pub fn create(
         a: std.mem.Allocator,
@@ -30,6 +32,7 @@ pub const Suite = struct {
         try core_k.collect(a, device, queue, &s.core, kernels, only);
         try attn_k.collect(a, device, queue, &s.attn, kernels, only);
         try markov_k.collect(a, device, queue, &s.markov, kernels, only);
+        try chain_k.collect(a, device, queue, &s.chain, kernels, only);
         return s;
     }
 
@@ -54,6 +57,11 @@ pub const Suite = struct {
             self.a.destroy(p);
         }
         self.markov.deinit(self.a);
+        for (self.chain.items) |p| {
+            p.deinit();
+            self.a.destroy(p);
+        }
+        self.chain.deinit(self.a);
         self.a.destroy(self);
     }
 };

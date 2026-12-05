@@ -145,10 +145,13 @@ pub const ServerEngine = struct {
 
         const cache_slots: usize = if (model.c.arch == .ergo) 2 else if (model.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
         const dspark_dr: ?*ergo_dspark_mod.ErgoDsparkDrafter = if (ergo_dspark_dec) |ed| ed.drafter else null;
-        const pcache: ?pcache_mod.HybridPrefixCache = if (model.c.arch == .nemotron_h)
+        var pcache: ?pcache_mod.HybridPrefixCache = if (model.c.arch == .nemotron_h)
             null
         else
             (pcache_mod.HybridPrefixCache.initWithDraft(a, model, dspark_dr, cache_slots, im_end_id) catch null);
+        errdefer if (pcache) |*pc| pc.deinit();
+
+        const copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127);
 
         return .{
             .a = a,
@@ -160,7 +163,7 @@ pub const ServerEngine = struct {
             .dflash_dec = dflash_dec,
             .ergo_dspark_dec = ergo_dspark_dec,
             .cross_dec = cross_dec,
-            .copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127),
+            .copy_dec = copy_dec,
             .prefix_cache = pcache,
             .vision = vision,
             .max_streams = @max(1, @min(max_streams, batch_mod.max_streams)),
