@@ -443,4 +443,5 @@ test {
     _ = @import("ergo_dspark_qa_test.zig");
     _ = @import("ergo_dspark_qa_r2_test.zig");
     _ = @import("ergo_dspark_server_test.zig");
+    _ = @import("ergo_dspark_receipt_test.zig");
 }

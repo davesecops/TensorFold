@@ -18,6 +18,19 @@ const qwen4 = @import("server_qwen4.zig");
 
 pub const handleCompletion = Methods.handleCompletion;
 
+/// Canonical SHA-256 of comma-separated decimal token IDs, matching native `tokens.tokenSha256`.
+pub fn tokenSha256(tokens: []const u32) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16]u8 = undefined;
+    for (tokens, 0..) |t, i| {
+        if (i > 0) h.update(",");
+        h.update(std.fmt.bufPrint(&buf, "{d}", .{t}) catch unreachable);
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.fmt.bytesToHex(d, .lower);
+}
+
 /// Validate every token-array entry against [0, vocab_size) before allocating or casting to u32.
 pub fn parsePromptTokenArray(a: std.mem.Allocator, items: []const std.json.Value, vocab_size: usize) ![]u32 {
     for (items) |item| {
@@ -56,6 +69,8 @@ pub const Methods = struct {
         const freq_pen = getJsonF32(obj, "frequency_penalty", 0.0);
         const pres_pen = getJsonF32(obj, "presence_penalty", 0.0);
         const has_penalties = (rep_pen != 1.0 and rep_pen > 0.0) or freq_pen != 0.0 or pres_pen != 0.0;
+        const draft_disabled = if (obj.get("draft")) |dv| (dv == .bool and !dv.bool) else false;
+        const allow_draft = !draft_disabled;
 
         const sampling = samp_mod.SamplingParams{
             .temperature = getJsonF32(obj, "temperature", 0.0),
@@ -322,7 +337,7 @@ pub const Methods = struct {
         var hit_stop_seq = false;
 
         // Fast Ergo-dspark path supporting greedy T=0, exact Leviathan/Chen T>0, and HybridPrefixCache.
-        const ran_ergo_dspark = (self.qwen4 == null and self.ergo_dspark_dec != null and !has_images and !has_penalties);
+        const ran_ergo_dspark = (self.qwen4 == null and allow_draft and self.ergo_dspark_dec != null and !has_images and !has_penalties);
         if (ran_ergo_dspark) {
             const ed = self.ergo_dspark_dec.?;
             const need_logits = (sampling.temperature > 1e-6);
@@ -362,9 +377,10 @@ pub const Methods = struct {
             if ((stream and sse_ctx.hit_stop) or (!stream and ns.hit)) hit_stop_seq = true;
         }
 
-        // Use token-by-token loop whenever images, stop sequences, penalties, Nemotron-H, or sampling without cross-draft are active
-        const use_direct_loop = self.qwen4 == null and (has_images or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo) or has_penalties or (stop_matcher.count > 0) or
+        // Use token-by-token loop when drafting is disabled or images, stops, penalties, Nemotron-H, or sampling apply.
+        const use_direct_loop = self.qwen4 == null and (!allow_draft or has_images or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo) or has_penalties or (stop_matcher.count > 0) or
             (sampling.temperature > 1e-6 and self.cross_dec == null));
+        const used_drafts = ran_ergo_dspark or (self.qwen4 == null and !use_direct_loop);
 
         if (self.qwen4) |q| {
             var sink: qwen4.Sink = .{ .a = self.a, .out = &out_ids, .emit = cb, .ctx = &sse_ctx };
@@ -465,29 +481,22 @@ pub const Methods = struct {
         }
 
         const finish_reason: []const u8 = if (hit_stop_seq or stats.tokens_generated < max_tokens_clamped) "stop" else "length";
+        const tok_sha256 = tokenSha256(out_ids.items);
+        const tok_sha12 = tok_sha256[0..12];
 
         if (stream) {
             sse_ctx.flushRemainder();
             const obj_kind = if (is_chat) "chat.completion.chunk" else "text_completion";
-            if (include_usage) {
-                const done_chunk = try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1}}}}}\n\ndata: [DONE]\n\n", .{
-                    obj_kind,
-                    finish_reason,
-                    prompt_ids.len,
-                    stats.tokens_generated,
-                    prompt_ids.len + stats.tokens_generated,
-                    cached_tokens,
-                    stats.tokPerSec(),
+            const done_chunk = if (include_usage)
+                try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1}}},\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"tokens_per_round\":{d:.2}}}}}}}\n\ndata: [DONE]\n\n", .{
+                    obj_kind, finish_reason, prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), used_drafts, tok_sha12, tok_sha256, stats.rounds, stats.drafts_proposed, stats.drafts_accepted, stats.avgTokensPerRound(),
+                })
+            else
+                try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"tokens_per_round\":{d:.2}}}}}}}\n\ndata: [DONE]\n\n", .{
+                    obj_kind, finish_reason, used_drafts, tok_sha12, tok_sha256, stats.rounds, stats.drafts_proposed, stats.drafts_accepted, stats.avgTokensPerRound(),
                 });
-                defer self.a.free(done_chunk);
-                _ = writeAll(fd, done_chunk);
-            } else {
-                const done_chunk = try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\ndata: [DONE]\n\n", .{
-                    obj_kind, finish_reason,
-                });
-                defer self.a.free(done_chunk);
-                _ = writeAll(fd, done_chunk);
-            }
+            defer self.a.free(done_chunk);
+            _ = writeAll(fd, done_chunk);
             return;
         }
 
@@ -519,8 +528,8 @@ pub const Methods = struct {
             try json_buf.appendSlice(self.a, finish_reason);
             try json_buf.appendSlice(self.a, "\"}]");
         }
-        const usage = try std.fmt.allocPrint(self.a, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1},\"tok_per_round\":{d:.2}}}}}", .{
-            prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), stats.avgTokensPerRound(),
+        const usage = try std.fmt.allocPrint(self.a, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1},\"tok_per_round\":{d:.2}}},\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"tokens_per_round\":{d:.2}}}}}}}", .{
+            prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), stats.avgTokensPerRound(), used_drafts, tok_sha12, tok_sha256, stats.rounds, stats.drafts_proposed, stats.drafts_accepted, stats.avgTokensPerRound(),
         });
         defer self.a.free(usage);
         try json_buf.appendSlice(self.a, usage);

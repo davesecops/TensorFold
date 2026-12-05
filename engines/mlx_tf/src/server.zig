@@ -119,6 +119,13 @@ pub const ServerEngine = struct {
     max_streams: usize = 16,
     max_suffix: u32 = 2048,
 
+    /// Parse `--prompt-cache-gib` as a finite non-negative GiB budget (0 disables the prefix cache).
+    pub fn parsePromptCacheGib(raw: []const u8) !f64 {
+        const val = std.fmt.parseFloat(f64, raw) catch return error.InvalidPromptCacheGib;
+        if (!std.math.isFinite(val) or val < 0.0) return error.InvalidPromptCacheGib;
+        return val;
+    }
+
     pub fn init(
         a: std.mem.Allocator,
         ctx: *mtl.Context,
@@ -130,6 +137,23 @@ pub const ServerEngine = struct {
         cross_dec: ?*cross_mod.CrossModelDecoder,
         vision: ?*vision_mod.VisionEncoder,
         max_streams: usize,
+    ) !ServerEngine {
+        return initWithCache(a, ctx, model, tok, model_name, dflash_dec, ergo_dspark_dec, cross_dec, vision, max_streams, true);
+    }
+
+    /// Initialize the HTTP server with explicit prefix-cache enablement (false for `--prompt-cache-gib 0`).
+    pub fn initWithCache(
+        a: std.mem.Allocator,
+        ctx: *mtl.Context,
+        model: *Model,
+        tok: *Tokenizer,
+        model_name: []const u8,
+        dflash_dec: ?*draft_mod.HybridDFlashDecoder,
+        ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder,
+        cross_dec: ?*cross_mod.CrossModelDecoder,
+        vision: ?*vision_mod.VisionEncoder,
+        max_streams: usize,
+        enable_prefix_cache: bool,
     ) !ServerEngine {
         var im_end_id: u32 = 0;
         if (tok.encode(a, tok.turnEndToken())) |ids| {
@@ -145,7 +169,7 @@ pub const ServerEngine = struct {
 
         const cache_slots: usize = if (model.c.arch == .ergo) 2 else if (model.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
         const dspark_dr: ?*ergo_dspark_mod.ErgoDsparkDrafter = if (ergo_dspark_dec) |ed| ed.drafter else null;
-        var pcache: ?pcache_mod.HybridPrefixCache = if (model.c.arch == .nemotron_h)
+        var pcache: ?pcache_mod.HybridPrefixCache = if (!enable_prefix_cache or model.c.arch == .nemotron_h)
             null
         else
             (pcache_mod.HybridPrefixCache.initWithDraft(a, model, dspark_dr, cache_slots, im_end_id) catch null);

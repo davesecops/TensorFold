@@ -497,6 +497,7 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
     var max_context: u32 = 8192;
     var draft_conf_thresh: f32 = 0.0;
     var draft_max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var prompt_cache_gib: f64 = 1.0;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -527,6 +528,9 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
         } else if (std.mem.eql(u8, rest[i], "--max-context") and i + 1 < rest.len) {
             i += 1;
             max_context = try std.fmt.parseInt(u32, rest[i], 10);
+        } else if (std.mem.eql(u8, rest[i], "--prompt-cache-gib") and i + 1 < rest.len) {
+            i += 1;
+            prompt_cache_gib = try srv_mod.ServerEngine.parsePromptCacheGib(rest[i]);
         }
     }
 
@@ -578,7 +582,7 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
     const ed_ptr: ?*ergo_dspark_mod.ErgoDsparkDecoder = if (ergo_dec) |*x| x else null;
     const cd_ptr: ?*cross_mod.CrossModelDecoder = if (cross_dec) |*x| x else null;
     const ve_ptr: ?*vision_mod.VisionEncoder = if (ve) |*v| v else null;
-    var srv = try srv_mod.ServerEngine.init(a, ctx, &m, &tok, model_name, dd_ptr, ed_ptr, cd_ptr, ve_ptr, max_streams);
+    var srv = try srv_mod.ServerEngine.initWithCache(a, ctx, &m, &tok, model_name, dd_ptr, ed_ptr, cd_ptr, ve_ptr, max_streams, prompt_cache_gib > 0.0);
     defer srv.deinit();
     try srv.serveHost(host, port);
     return 0;
