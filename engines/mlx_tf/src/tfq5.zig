@@ -302,12 +302,12 @@ pub const DenseShard = struct {
     rb_woffs_buf: Buffer,
     metas: []Tfp5TensorMeta,
 
-    pub fn deinit(self: *DenseShard, a: std.mem.Allocator) void {
-        self.rb_woffs_buf.deinit();
-        self.rb_rates_buf.deinit();
-        self.weights_buf.deinit();
-        self.su_sv_buf.deinit();
-        self.scales_buf.deinit();
+    pub fn deinit(self: *DenseShard, ctx: *mtl.Context, a: std.mem.Allocator) void {
+        ctx.freeBuffer(self.rb_woffs_buf);
+        ctx.freeBuffer(self.rb_rates_buf);
+        ctx.freeBuffer(self.weights_buf);
+        ctx.freeBuffer(self.su_sv_buf);
+        ctx.freeBuffer(self.scales_buf);
         a.free(self.metas);
         self.map.deinit();
     }

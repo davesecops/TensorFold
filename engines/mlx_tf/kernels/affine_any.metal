@@ -204,19 +204,46 @@ kernel void bf16_linear_mm(const device bfloat* X [[buffer(0)]],
   const device bfloat* x3 = X + (size_t)(m0 + (nc > 3u ? 3u : 0u)) * p.ldx;
 
   float4 acc = float4(0.0f);
-  if ((p.K & 3u) == 0u && (p.ldx & 3u) == 0u) {
+  if ((p.K & 3u) == 0u) {
     const uint n4 = p.K >> 2;
     const device vec<bfloat, 4>* w4 = (const device vec<bfloat, 4>*)wr;
-    const device vec<bfloat, 4>* a0 = (const device vec<bfloat, 4>*)x0;
-    const device vec<bfloat, 4>* a1 = (const device vec<bfloat, 4>*)x1;
-    const device vec<bfloat, 4>* a2 = (const device vec<bfloat, 4>*)x2;
-    const device vec<bfloat, 4>* a3 = (const device vec<bfloat, 4>*)x3;
-    for (uint i = uint(lane); i < n4; i += 32u) {
-      const float4 wv = float4(w4[i]);
-      acc.x += dot(wv, float4(a0[i]));
-      if (nc > 1u) acc.y += dot(wv, float4(a1[i]));
-      if (nc > 2u) acc.z += dot(wv, float4(a2[i]));
-      if (nc > 3u) acc.w += dot(wv, float4(a3[i]));
+    if ((p.ldx & 3u) == 0u) {
+      const device vec<bfloat, 4>* a0 = (const device vec<bfloat, 4>*)x0;
+      const device vec<bfloat, 4>* a1 = (const device vec<bfloat, 4>*)x1;
+      const device vec<bfloat, 4>* a2 = (const device vec<bfloat, 4>*)x2;
+      const device vec<bfloat, 4>* a3 = (const device vec<bfloat, 4>*)x3;
+      for (uint i = uint(lane); i < n4; i += 32u) {
+        const float4 wv = float4(w4[i]);
+        const float4 v0 = float4(a0[i]);
+        acc.x = fma(wv[0], v0[0], fma(wv[1], v0[1], fma(wv[2], v0[2], fma(wv[3], v0[3], acc.x))));
+        if (nc > 1u) {
+          const float4 v1 = float4(a1[i]);
+          acc.y = fma(wv[0], v1[0], fma(wv[1], v1[1], fma(wv[2], v1[2], fma(wv[3], v1[3], acc.y))));
+        }
+        if (nc > 2u) {
+          const float4 v2 = float4(a2[i]);
+          acc.z = fma(wv[0], v2[0], fma(wv[1], v2[1], fma(wv[2], v2[2], fma(wv[3], v2[3], acc.z))));
+        }
+        if (nc > 3u) {
+          const float4 v3 = float4(a3[i]);
+          acc.w = fma(wv[0], v3[0], fma(wv[1], v3[1], fma(wv[2], v3[2], fma(wv[3], v3[3], acc.w))));
+        }
+      }
+    } else {
+      for (uint i = uint(lane); i < n4; i += 32u) {
+        const float4 wv = float4(w4[i]);
+        const uint c = i << 2;
+        acc.x = fma(wv[0], float(x0[c]), fma(wv[1], float(x0[c + 1u]), fma(wv[2], float(x0[c + 2u]), fma(wv[3], float(x0[c + 3u]), acc.x))));
+        if (nc > 1u) {
+          acc.y = fma(wv[0], float(x1[c]), fma(wv[1], float(x1[c + 1u]), fma(wv[2], float(x1[c + 2u]), fma(wv[3], float(x1[c + 3u]), acc.y))));
+        }
+        if (nc > 2u) {
+          acc.z = fma(wv[0], float(x2[c]), fma(wv[1], float(x2[c + 1u]), fma(wv[2], float(x2[c + 2u]), fma(wv[3], float(x2[c + 3u]), acc.z))));
+        }
+        if (nc > 3u) {
+          acc.w = fma(wv[0], float(x3[c]), fma(wv[1], float(x3[c + 1u]), fma(wv[2], float(x3[c + 2u]), fma(wv[3], float(x3[c + 3u]), acc.w))));
+        }
+      }
     }
   } else {
     for (uint c = uint(lane); c < p.K; c += 32u) {

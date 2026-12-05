@@ -326,8 +326,8 @@ pub const ErgoLayerWeights = struct {
     gate_kernel_t: BufferRef = undefined, // BF16 [n_experts, hidden] (transposed from [H, E] on load)
     router_bias: BufferRef = undefined, // F32 [n_experts]
     expert_output_norm: BufferRef = undefined, // BF16 [n_experts, hidden]
-    shared_up: LinearWeight = undefined, // BF16 [shared_inter, hidden] (transposed from [H, S] on load)
-    shared_down: LinearWeight = undefined, // BF16 [hidden, shared_inter] (transposed from [S, H] on load)
+    shared_up: LinearWeight = undefined, // TFQ5 or BF16 [shared_inter, hidden] (transposed from [H, S] on load)
+    shared_down: LinearWeight = undefined, // TFQ5 or BF16 [hidden, shared_inter] (transposed from [S, H] on load)
     shared_output_norm: BufferRef = undefined, // F32 [hidden]
     tfq5_moe: ?*const tfq5_mod.MoeLayer = null,
 };
@@ -355,6 +355,7 @@ pub const LayerWeights = struct {
 
 pub const ModelWeights = struct {
     a: std.mem.Allocator,
+    ctx: *mtl.Context,
     buffers: std.ArrayList(Buffer) = .empty,
     embed: EmbedWeights,
     final_norm: BufferRef,
@@ -387,11 +388,12 @@ pub const ModelWeights = struct {
 
     pub fn deinit(self: *ModelWeights) void {
         self.a.free(self.layers);
-        for (self.buffers.items) |b| b.deinit();
+        for (self.buffers.items) |b| self.ctx.freeBuffer(b);
         self.buffers.deinit(self.a);
         if (self.mmap_backing) |mb| pcache.unmap(mb);
         if (self.tfq3_store) |*ts| ts.deinit();
         if (self.tfq5_store) |*t5| t5.deinit();
+        self.ctx.commitResidency();
     }
 
     pub const load = @import("weights_load.zig").load;
@@ -444,6 +446,7 @@ pub inline fn quantGroup64Bf16(src: [*]align(1) const u16, dst_codes: [*]u8) str
 
 pub fn allocTracked(w: *ModelWeights, ctx: *mtl.Context, size: usize) !Buffer {
     const b = try ctx.allocBuffer(size);
+    errdefer ctx.freeBuffer(b);
     try w.buffers.append(w.a, b);
     w.total_bytes += b.len;
     return b;
@@ -498,6 +501,9 @@ pub fn copyAsF32(buf: Buffer, off: *usize, t: st.Tensor) BufferRef {
             const bits: u32 = @as(u32, s) << 16;
             d.* = @bitCast(bits);
         }
+    } else if (t.dtype == .f16) {
+        const src = t.asSlice(u16);
+        for (dst, src) |*d, s| d.* = @floatCast(@as(f16, @bitCast(s)));
     } else {
         @panic("Unsupported A_log dtype");
     }
