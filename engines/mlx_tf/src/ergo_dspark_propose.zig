@@ -131,6 +131,9 @@ pub const Methods = struct {
     /// Gather accepted target tap rows from target.taps_buf on GPU and inject them into the draft KV ring.
     pub fn ingestFromModel(self: *ErgoDsparkDrafter, target: *const Model, row_indices: []const u32, start_pos: u32) !void {
         if (row_indices.len == 0) return;
+        for (row_indices) |ri| {
+            if (ri >= target.max_rows) return error.InvalidRowIndex;
+        }
         const t0 = nowMs();
         const tbuf = target.taps_buf orelse return error.TargetTapsDisabled;
         const cfg = self.cfg;
@@ -377,6 +380,7 @@ pub const Methods = struct {
     ) !DraftProposal {
         const t0 = nowMs();
         const cfg = self.cfg;
+        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
         const gamma: u32 = @intCast(@max(@as(usize, 1), @min(gamma_req, cfg.block_size)));
         const V: u32 = cfg.vocab_size;
         const chunks: u32 = (V + 255) / 256;
@@ -455,6 +459,7 @@ pub const Methods = struct {
     ) !DraftProposal {
         const t0 = nowMs();
         const cfg = self.cfg;
+        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
         const gamma: u32 = @intCast(@max(@as(usize, 1), @min(gamma_req, cfg.block_size)));
         std.debug.assert(q_dists_out.len >= gamma);
         const V: u32 = cfg.vocab_size;

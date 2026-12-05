@@ -21,12 +21,26 @@ pub const ErgoDsparkDecoder = struct {
     last_verify_ms_sum: f64 = 0.0,
     last_ingest_ms_sum: f64 = 0.0,
     last_committed_gen: usize = 0,
-    last_committed_next_tok: u32 = 0,
+    last_committed_next_tok: ?u32 = null,
+    res_scratch: samp_mod.ResidualScratch = .{},
 
     pub fn init(a: std.mem.Allocator, target: *Model, drafter: *ErgoDsparkDrafter) !ErgoDsparkDecoder {
+        try drafter.cfg.validate();
+        if (target.c.arch != .ergo) return error.UnsupportedDsparkTargetArch;
         if (target.taps_buf == null) return error.TargetTapsDisabled;
+        if (target.c.hidden_size != drafter.cfg.hidden_size) return error.DsparkHiddenSizeMismatch;
+        if (target.c.vocab_size != drafter.cfg.vocab_size) return error.DsparkVocabSizeMismatch;
+        if (drafter.cfg.num_taps > target.ergo_tap_layers.len) return error.UnsupportedDsparkTapCount;
+        if (target.max_rows < drafter.cfg.block_size + 1) return error.TargetMaxRowsTooSmall;
+        for (0..drafter.cfg.num_taps) |i| {
+            if (drafter.cfg.target_layer_ids[i] >= target.c.num_layers) return error.InvalidDsparkTargetLayerId;
+        }
         const shared = try SharedTargetRefs.fromModel(target);
-        for (0..@min(drafter.cfg.num_taps, target.ergo_tap_layers.len)) |i| {
+        if (shared.lm_head.n != drafter.cfg.vocab_size or shared.lm_head.k != drafter.cfg.hidden_size) {
+            return error.DsparkLmHeadShapeMismatch;
+        }
+        target.ergo_tap_layers = @splat(std.math.maxInt(usize));
+        for (0..drafter.cfg.num_taps) |i| {
             target.ergo_tap_layers[i] = drafter.cfg.target_layer_ids[i];
         }
         return .{
@@ -38,7 +52,7 @@ pub const ErgoDsparkDecoder = struct {
     }
 
     pub fn deinit(self: *ErgoDsparkDecoder) void {
-        _ = self;
+        self.res_scratch.deinit(self.a);
     }
 
     pub fn effectivePrefillChunk(self: *const ErgoDsparkDecoder) u32 {
@@ -273,7 +287,7 @@ pub const ErgoDsparkDecoder = struct {
                     const cand = prop.verify_ids[i + 1];
                     const px = p_dist.probOf(cand);
                     const qx = q_dists[i].probOf(cand);
-                    const accept = (qx > 0.0) and (px >= qx or rng.nextF32() * qx < px);
+                    const accept = (qx > 0.0) and (px >= qx or rng.nextF64() * qx < px);
 
                     if (accept) {
                         if (stop_on_eos and t.c.isEos(cand)) {
@@ -293,7 +307,7 @@ pub const ErgoDsparkDecoder = struct {
                             break;
                         }
                     } else {
-                        const corr = samp_mod.sampleResidual(&p_dist, &q_dists[i], &rng);
+                        const corr = try samp_mod.sampleResidualWithScratch(self.a, &self.res_scratch, &p_dist, &q_dists[i], &rng);
                         if (stop_on_eos and t.c.isEos(corr)) {
                             hit_eos = true;
                             break;

@@ -99,6 +99,71 @@ pub export fn mlxtf_load(
     return mlxtf_load_ex(model_dir_c, dflash_dir_c, cross_draft_dir_c, max_context, max_streams, 0, 0);
 }
 
+fn loadEngine(
+    a: std.mem.Allocator,
+    model_dir: []const u8,
+    dflash_dir: ?[]const u8,
+    cross_dir: ?[]const u8,
+    max_context: u32,
+    max_streams: u32,
+    force_simd: u8,
+) !*MlxTfEngine {
+    const eng = try a.create(MlxTfEngine);
+    errdefer a.destroy(eng);
+
+    var ctx = try mtl.Context.init(1024);
+    if (force_simd != 0) ctx.force_simd = true;
+    eng.* = .{
+        .a = a,
+        .ctx = ctx,
+        .tok = undefined,
+        .model = undefined,
+        .copy_dec = undefined,
+        .max_streams = @max(1, @min(@as(usize, if (max_streams == 0) 16 else max_streams), batch_mod.max_streams)),
+    };
+    errdefer eng.ctx.deinit();
+
+    const dname = eng.ctx.deviceName();
+    const dn = @min(dname.len, eng.device_cstr.len - 1);
+    @memcpy(eng.device_cstr[0..dn], dname[0..dn]);
+
+    eng.tok = try Tokenizer.load(a, model_dir);
+    errdefer eng.tok.deinit();
+
+    const ctx_len = if (max_context == 0) 8192 else max_context;
+    eng.model = try Model.init(a, &eng.ctx, model_dir, .{
+        .max_context = ctx_len,
+        .capture_taps = (dflash_dir != null),
+    });
+    errdefer eng.model.deinit();
+
+    const aname = @tagName(eng.model.c.arch);
+    const an = @min(aname.len, eng.arch_cstr.len - 1);
+    @memcpy(eng.arch_cstr[0..an], aname[0..an]);
+
+    eng.copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127);
+    errdefer eng.copy_dec.deinit();
+
+    if (dflash_dir) |dd| {
+        if (eng.model.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, dd)) {
+            eng.ergo_dspark = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, &eng.ctx, dd, ctx_len);
+            errdefer if (eng.ergo_dspark) |*edr| edr.deinit();
+            eng.ergo_dspark_dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, &eng.model, &eng.ergo_dspark.?);
+        } else {
+            eng.dflash = try draft_mod.Drafter.init(a, &eng.ctx, &eng.model, dd);
+            errdefer if (eng.dflash) |*d| d.deinit();
+            eng.dflash_dec = try draft_mod.HybridDFlashDecoder.init(a, &eng.dflash.?, 15);
+        }
+    } else if (cross_dir) |cd| {
+        eng.cross_model = try Model.init(a, &eng.ctx, cd, .{ .max_context = ctx_len });
+        errdefer if (eng.cross_model) |*cm| cm.deinit();
+        eng.cross_dec = try cross_mod.CrossModelDecoder.init(a, &eng.model, &eng.cross_model.?, 5);
+    }
+
+    eng.vision = vision_mod.VisionEncoder.tryInit(a, &eng.ctx, model_dir) catch null;
+    return eng;
+}
+
 pub export fn mlxtf_load_ex(
     model_dir_c: [*:0]const u8,
     dflash_dir_c: ?[*:0]const u8,
@@ -132,58 +197,7 @@ pub export fn mlxtf_load_ex(
         }
     };
 
-    const eng = a.create(MlxTfEngine) catch return null;
-    errdefer a.destroy(eng);
-
-    var ctx = mtl.Context.init(1024) catch return null;
-    if (force_simd != 0) ctx.force_simd = true;
-    eng.* = .{
-        .a = a,
-        .ctx = ctx,
-        .tok = undefined,
-        .model = undefined,
-        .copy_dec = undefined,
-        .max_streams = @max(1, @min(@as(usize, if (max_streams == 0) 16 else max_streams), batch_mod.max_streams)),
-    };
-    errdefer eng.ctx.deinit();
-
-    const dname = eng.ctx.deviceName();
-    const dn = @min(dname.len, eng.device_cstr.len - 1);
-    @memcpy(eng.device_cstr[0..dn], dname[0..dn]);
-
-    eng.tok = Tokenizer.load(a, model_dir) catch return null;
-    errdefer eng.tok.deinit();
-
-    const ctx_len = if (max_context == 0) 8192 else max_context;
-    eng.model = Model.init(a, &eng.ctx, model_dir, .{
-        .max_context = ctx_len,
-        .capture_taps = (dflash_dir != null),
-    }) catch return null;
-    errdefer eng.model.deinit();
-
-    const aname = @tagName(eng.model.c.arch);
-    const an = @min(aname.len, eng.arch_cstr.len - 1);
-    @memcpy(eng.arch_cstr[0..an], aname[0..an]);
-
-    eng.copy_dec = spec_mod.AdaptiveSpecDecoder.init(a, 127) catch return null;
-    errdefer eng.copy_dec.deinit();
-
-    if (dflash_dir) |dd| {
-        if (eng.model.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, dd)) {
-            eng.ergo_dspark = ergo_dspark_mod.ErgoDsparkDrafter.init(a, &eng.ctx, dd, ctx_len) catch return null;
-            eng.ergo_dspark_dec = ergo_dspark_mod.ErgoDsparkDecoder.init(a, &eng.model, &eng.ergo_dspark.?) catch return null;
-        } else {
-            eng.dflash = draft_mod.Drafter.init(a, &eng.ctx, &eng.model, dd) catch return null;
-            eng.dflash_dec = draft_mod.HybridDFlashDecoder.init(a, &eng.dflash.?, 15) catch return null;
-        }
-    } else if (cross_dir) |cd| {
-        eng.cross_model = Model.init(a, &eng.ctx, cd, .{ .max_context = ctx_len }) catch return null;
-        eng.cross_dec = cross_mod.CrossModelDecoder.init(a, &eng.model, &eng.cross_model.?, 5) catch return null;
-    }
-
-    eng.vision = vision_mod.VisionEncoder.tryInit(a, &eng.ctx, model_dir) catch null;
-
-    return eng;
+    return loadEngine(a, model_dir, dflash_dir, cross_dir, max_context, max_streams, force_simd) catch null;
 }
 
 pub export fn mlxtf_free(eng: ?*MlxTfEngine) callconv(.c) void {

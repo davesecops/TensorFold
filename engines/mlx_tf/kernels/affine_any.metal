@@ -302,7 +302,8 @@ kernel void bf16_linear_verify_mvm(const device bfloat* X [[buffer(0)]],
     case 6u: bf16_linear_verify_mvm_body<6u>(X, W, Y, p, row_n, lane); break;
     case 7u: bf16_linear_verify_mvm_body<7u>(X, W, Y, p, row_n, lane); break;
     case 8u: bf16_linear_verify_mvm_body<8u>(X, W, Y, p, row_n, lane); break;
-    default: bf16_linear_verify_mvm_body<9u>(X, W, Y, p, row_n, lane); break;
+    case 9u: bf16_linear_verify_mvm_body<9u>(X, W, Y, p, row_n, lane); break;
+    default: return;
   }
 }
 

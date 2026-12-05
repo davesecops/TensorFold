@@ -360,10 +360,10 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
             max_context = try std.fmt.parseInt(u32, rest[i], 10);
         } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
             i += 1;
-            conf_thresh = try std.fmt.parseFloat(f32, rest[i]);
+            conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
             i += 1;
-            max_gamma = try std.fmt.parseInt(usize, rest[i], 10);
+            max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         }
     }
 

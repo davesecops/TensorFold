@@ -106,6 +106,9 @@ pub fn build(b: *std.Build) void {
     test_dspark_mod.linkSystemLibrary("objc", .{});
     test_dspark_mod.linkFramework("Metal", .{});
     test_dspark_mod.linkFramework("Foundation", .{});
+    test_dspark_mod.linkFramework("ImageIO", .{});
+    test_dspark_mod.linkFramework("CoreGraphics", .{});
+    test_dspark_mod.linkFramework("CoreFoundation", .{});
     const test_dspark = b.addTest(.{ .root_module = test_dspark_mod });
     test_step.dependOn(&b.addRunArtifact(test_dspark).step);
 }

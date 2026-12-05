@@ -38,10 +38,10 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
             draft_dir = rest[i];
         } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
             i += 1;
-            draft_conf_thresh = try std.fmt.parseFloat(f32, rest[i]);
+            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
             i += 1;
-            draft_max_gamma = try std.fmt.parseInt(usize, rest[i], 10);
+            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         } else if ((std.mem.eql(u8, rest[i], "--temp") or std.mem.eql(u8, rest[i], "--temperature")) and i + 1 < rest.len) {
             i += 1;
             sp.temperature = try std.fmt.parseFloat(f32, rest[i]);
@@ -358,7 +358,7 @@ pub fn cmdCacheBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const
     var t1_gen: [24]u32 = undefined;
     t1_gen[0] = r1.next_tok;
     for (1..24) |k| t1_gen[k] = try m.step(t1_gen[k - 1]);
-    try pcache.commitGenerated(&t1_gen, t1_gen[23]);
+    try pcache.commitGenerated(t1_gen[0..23], t1_gen[23]);
 
     // 3. Sibling query sharing the same ~1,200-token system prompt -> INSTANT GDN+KV PREFIX HIT!
     const t_hit0 = nowMs();

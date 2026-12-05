@@ -31,7 +31,7 @@ pub const PrefillResult = struct {
 const Checkpoint = struct {
     valid: bool = false,
     prefix_len: u32 = 0,
-    next_tok: u32 = 0,
+    next_tok: ?u32 = null,
     state_buf: Buffer,
     hist_buf: Buffer,
     draft_k_buf: ?Buffer = null,
@@ -127,14 +127,14 @@ pub const HybridPrefixCache = struct {
         for (self.checkpoints) |*cp| cp.valid = false;
     }
 
-    /// Append generated tokens to live_tokens and save a turn-end checkpoint when model and drafter match.
-    pub fn commitGenerated(self: *HybridPrefixCache, gen_tokens: []const u32, last_next_tok: u32) !void {
+    /// Append committed generated tokens to live_tokens and save a turn-end checkpoint when model and drafter match.
+    pub fn commitGenerated(self: *HybridPrefixCache, gen_tokens: []const u32, last_next_tok: ?u32) !void {
         if (gen_tokens.len == 0) return;
-        try self.live_tokens.appendSlice(self.a, gen_tokens);
-        if (self.m.pos != self.live_tokens.items.len) return;
+        if (self.live_tokens.items.len + gen_tokens.len != self.m.pos) return;
         if (self.dspark_drafter) |d| {
             if (d.ctx_len != self.m.pos) return;
         }
+        try self.live_tokens.appendSlice(self.a, gen_tokens);
         try self.saveCheckpoint(self.m.pos, last_next_tok);
     }
 
@@ -206,7 +206,7 @@ pub const HybridPrefixCache = struct {
         try m.ctx.waitIdle();
     }
 
-    fn saveCheckpoint(self: *HybridPrefixCache, prefix_len: u32, next_tok: u32) !void {
+    fn saveCheckpoint(self: *HybridPrefixCache, prefix_len: u32, next_tok: ?u32) !void {
         if (prefix_len == 0) return;
         var slot: ?usize = null;
         for (self.checkpoints, 0..) |cp, i| {
@@ -275,10 +275,10 @@ pub const HybridPrefixCache = struct {
         var hit_idx: ?usize = null;
         var hit_len: u32 = 0;
         for (self.checkpoints, 0..) |cp, i| {
-            if (cp.valid and cp.prefix_len <= max_reusable and cp.prefix_len > hit_len) {
-                hit_len = cp.prefix_len;
-                hit_idx = i;
-            }
+            if (!cp.valid or cp.prefix_len > max_reusable or cp.prefix_len <= hit_len) continue;
+            if (cp.prefix_len == prompt.len and cp.next_tok == null) continue;
+            hit_len = cp.prefix_len;
+            hit_idx = i;
         }
 
         const t_rest0 = nowMs();
@@ -300,7 +300,7 @@ pub const HybridPrefixCache = struct {
         if (hit_len == prompt.len) {
             self.live_tokens.shrinkRetainingCapacity(hit_len);
             return .{
-                .next_tok = self.checkpoints[hit_idx.?].next_tok,
+                .next_tok = self.checkpoints[hit_idx.?].next_tok.?,
                 .cached_tokens = hit_len,
                 .prefilled_tokens = 0,
                 .restore_ms = restore_ms,
@@ -309,6 +309,7 @@ pub const HybridPrefixCache = struct {
         }
 
         self.live_tokens.clearRetainingCapacity();
+        errdefer self.invalidate();
         try self.live_tokens.appendSlice(self.a, prompt);
 
         const suffix = prompt[hit_len..];

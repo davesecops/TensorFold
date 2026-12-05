@@ -276,10 +276,10 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
             draft_dir = rest[i];
         } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
             i += 1;
-            draft_conf_thresh = try std.fmt.parseFloat(f32, rest[i]);
+            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
             i += 1;
-            draft_max_gamma = try std.fmt.parseInt(usize, rest[i], 10);
+            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--cross-draft") and i + 1 < rest.len) {
             i += 1;
             cross_draft_dir = rest[i];
@@ -514,10 +514,10 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
             draft_dir = rest[i];
         } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
             i += 1;
-            draft_conf_thresh = try std.fmt.parseFloat(f32, rest[i]);
+            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
             i += 1;
-            draft_max_gamma = try std.fmt.parseInt(usize, rest[i], 10);
+            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--cross-draft") and i + 1 < rest.len) {
             i += 1;
             cross_draft_dir = rest[i];

@@ -18,10 +18,23 @@ const qwen4 = @import("server_qwen4.zig");
 
 pub const handleCompletion = Methods.handleCompletion;
 
+/// Validate every token-array entry against [0, vocab_size) before allocating or casting to u32.
+pub fn parsePromptTokenArray(a: std.mem.Allocator, items: []const std.json.Value, vocab_size: usize) ![]u32 {
+    for (items) |item| {
+        if (item != .integer) return error.InvalidTokenId;
+        const tok_id = std.math.cast(u32, item.integer) orelse return error.InvalidTokenId;
+        if (@as(usize, tok_id) >= vocab_size) return error.InvalidTokenId;
+    }
+    const ids = try a.alloc(u32, items.len);
+    for (items, 0..) |item, i| ids[i] = @intCast(item.integer);
+    return ids;
+}
+
 pub const Methods = struct {
     pub fn handleCompletion(self: *ServerEngine, fd: c_int, body: []const u8, is_chat: bool) !void {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.a, body, .{});
         defer parsed.deinit();
+        if (parsed.value != .object) return sendError(fd, 400, "invalid_request_error", "request body must be a JSON object");
         const obj = parsed.value.object;
         if (self.qwen4) |q| {
             if (qwen4.check(obj, self.model_name, is_chat)) |refusal|
@@ -47,7 +60,7 @@ pub const Methods = struct {
         const sampling = samp_mod.SamplingParams{
             .temperature = getJsonF32(obj, "temperature", 0.0),
             .top_p = getJsonF32(obj, "top_p", 1.0),
-            .top_k = @intCast(getJsonUsize(obj, "top_k", 0)),
+            .top_k = @intCast(@min(getJsonUsize(obj, "top_k", 0), std.math.maxInt(u32))),
             .min_p = getJsonF32(obj, "min_p", 0.0),
             .seed = @intCast(getJsonUsize(obj, "seed", 42)),
             .repetition_penalty = if (rep_pen > 0.0) rep_pen else 1.0,
@@ -200,13 +213,10 @@ pub const Methods = struct {
         } else blk: {
             const p = obj.get("prompt") orelse return sendError(fd, 400, "invalid_request_error", "missing prompt");
             if (p == .array) {
-                var ids = try self.a.alloc(u32, p.array.items.len);
-                errdefer self.a.free(ids);
-                for (p.array.items, 0..) |item, i| {
-                    if (item != .integer or item.integer < 0) return sendError(fd, 400, "invalid_request_error", "invalid token id in prompt array");
-                    ids[i] = @intCast(item.integer);
-                }
-                break :blk ids;
+                break :blk parsePromptTokenArray(self.a, p.array.items, self.model.?.c.vocab_size) catch |err| switch (err) {
+                    error.InvalidTokenId => return sendError(fd, 400, "invalid_request_error", "invalid token id in prompt array"),
+                    else => return err,
+                };
             }
             if (p != .string) return sendError(fd, 400, "invalid_request_error", "prompt must be string or token_id array");
             break :blk try self.tok.encode(self.a, p.string);
@@ -372,7 +382,8 @@ pub const Methods = struct {
                 const pr = try pc.prefillCached(prompt_ids, 128, false);
                 cached_tokens = pr.cached_tokens;
                 stats = try self.copy_dec.generateFromPrefilled(self.model.?, prompt_ids, pr.next_tok, max_tokens_clamped, true, &out_ids, self.a, cb, &sse_ctx);
-                try pc.commitGenerated(out_ids.items, 0);
+                const committed = @min(self.copy_dec.last_committed_gen, out_ids.items.len);
+                if (committed > 0) try pc.commitGenerated(out_ids.items[0..committed], self.copy_dec.last_committed_next_tok);
             } else {
                 self.model.?.reset();
                 stats = try self.copy_dec.generate(self.model.?, prompt_ids, max_tokens_clamped, true, &out_ids, self.a, cb, &sse_ctx);
@@ -412,6 +423,8 @@ pub const Methods = struct {
 
             var running_text: std.ArrayList(u8) = .empty;
             defer running_text.deinit(self.a);
+            var stepped_count: usize = 0;
+            var last_greedy_next: ?u32 = null;
             const td0 = nowMs();
             while (stats.tokens_generated < max_tokens_clamped) {
                 if (self.model.?.c.isEos(next_tok)) break;
@@ -436,15 +449,18 @@ pub const Methods = struct {
                 }
                 if (stats.tokens_generated >= max_tokens_clamped) break;
                 if (need_logits) {
-                    _ = try self.model.?.stepWithLogits(next_tok);
+                    last_greedy_next = try self.model.?.stepWithLogits(next_tok);
+                    stepped_count += 1;
                     next_tok = try self.model.?.sampleRowWithPenalties(0, sampling, &rng, if (has_penalties) &counts else null);
                 } else {
                     next_tok = try self.model.?.step(next_tok);
+                    last_greedy_next = next_tok;
+                    stepped_count += 1;
                 }
             }
             stats.decode_ms = nowMs() - td0;
-            if (!has_images) {
-                if (self.prefix_cache) |*pc| try pc.commitGenerated(out_ids.items, 0);
+            if (!has_images and stepped_count > 0) {
+                if (self.prefix_cache) |*pc| try pc.commitGenerated(out_ids.items[0..stepped_count], last_greedy_next);
             }
         }
 

@@ -52,8 +52,8 @@ test "sampler exact min_p == 0.0 with top_p == 0.99 matches FP64 softmax and Lev
 
     try std.testing.expectEqual(ref_nuc, dist.cands.items.len);
     for (0..10) |i| {
-        const expected: f32 = @floatCast(ref_p[i] / cum64);
-        try std.testing.expectApproxEqAbs(expected, dist.probOf(@intCast(i)), 1e-5);
+        const expected: f64 = ref_p[i] / cum64;
+        try std.testing.expectApproxEqAbs(expected, dist.probOf(@intCast(i)), 1e-9);
     }
 
     const tvd = try samp_mod.verifyRejectionExactness(a);
@@ -437,4 +437,9 @@ test "Ergo-dspark ring-wrap write-race safety when ring_size < max_ctx_batch" {
         try std.testing.expectEqualSlices(u16, ka, kb);
         try std.testing.expectEqualSlices(u16, va, vb);
     }
+}
+
+test {
+    _ = @import("ergo_dspark_qa_test.zig");
+    _ = @import("ergo_dspark_server_test.zig");
 }
