@@ -263,9 +263,10 @@ pub fn runGenerateErgoDspark(
     sp: samp_mod.SamplingParams,
     draft_conf_thresh: f32,
     draft_max_gamma: usize,
+    draft_quant: ergo_dspark_mod.DraftQuant,
     t0: f64,
 ) !u8 {
-    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, draft_dir, max_context);
+    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, max_context, .{ .quant = draft_quant });
     defer dr.deinit();
     const load_ms = nowMs() - t0;
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, m, &dr);
@@ -307,8 +308,9 @@ pub fn runBenchErgoDspark(
     sp: samp_mod.SamplingParams,
     draft_conf_thresh: f32,
     draft_max_gamma: usize,
+    draft_quant: ergo_dspark_mod.DraftQuant,
 ) !u8 {
-    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, draft_dir, bench_ctx);
+    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, bench_ctx, .{ .quant = draft_quant });
     defer dr.deinit();
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, m, &dr);
     defer dec.deinit();
@@ -319,10 +321,11 @@ pub fn runBenchErgoDspark(
         _ = try dec.generate(prompt, warmup, false, sp, null, a, null, null);
     }
     const stats = try dec.generate(prompt, gen_tokens, false, sp, null, a, null, null);
-    std.debug.print("Device : {s} ({d:.1} MiB target + {d:.1} MiB Ergo-dspark)\n", .{
+    std.debug.print("Device : {s} ({d:.1} MiB target + {d:.1} MiB Ergo-dspark {s})\n", .{
         ctx.deviceName(),
         @as(f64, @floatFromInt(m.w.total_bytes)) / (1024.0 * 1024.0),
         @as(f64, @floatFromInt(dr.total_weight_bytes)) / (1024.0 * 1024.0),
+        @tagName(dr.quant),
     });
     std.debug.print("Prefill: {d} tok in {d:.2} ms ({d:.1} tok/s)\n", .{
         prompt.len, dec.last_prefill_ms, @as(f64, @floatFromInt(prompt.len)) / @max(dec.last_prefill_ms / 1e3, 1e-6),
@@ -349,6 +352,7 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     var max_context: u32 = 4096;
     var conf_thresh: f32 = 0.0;
     var max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var draft_quant: ergo_dspark_mod.DraftQuant = .bf16;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -364,6 +368,9 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
             i += 1;
             max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--draft-quant") and i + 1 < rest.len) {
+            i += 1;
+            draft_quant = try ergo_dspark_mod.parseDraftQuant(rest[i]);
         }
     }
 
@@ -375,12 +382,13 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     const t_target = nowMs() - t0;
 
     const td0 = nowMs();
-    var drafter = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, draft_dir, max_context);
+    var drafter = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, max_context, .{ .quant = draft_quant });
     defer drafter.deinit();
     const t_draft = nowMs() - td0;
-    std.debug.print("Loaded Ergo ({d:.1} MiB, {d:.0} ms) + Ergo-dspark ({d:.1} MiB, {d:.0} ms) on {s}\n", .{
+    std.debug.print("Loaded Ergo ({d:.1} MiB, {d:.0} ms) + Ergo-dspark {s} ({d:.1} MiB, {d:.0} ms) on {s}\n", .{
         @as(f64, @floatFromInt(target.w.total_bytes)) / (1024.0 * 1024.0),
         t_target,
+        @tagName(drafter.quant),
         @as(f64, @floatFromInt(drafter.total_weight_bytes)) / (1024.0 * 1024.0),
         t_draft,
         ctx.deviceName(),

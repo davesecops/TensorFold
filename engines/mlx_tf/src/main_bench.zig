@@ -20,6 +20,7 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
     var draft_dir: ?[]const u8 = null;
     var draft_conf_thresh: f32 = 0.0;
     var draft_max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var draft_quant: ergo_dspark_mod.DraftQuant = .bf16;
     var sp = samp_mod.SamplingParams{};
 
     var i: usize = 0;
@@ -42,6 +43,9 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
         } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
             i += 1;
             draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--draft-quant") and i + 1 < rest.len) {
+            i += 1;
+            draft_quant = try ergo_dspark_mod.parseDraftQuant(rest[i]);
         } else if ((std.mem.eql(u8, rest[i], "--temp") or std.mem.eql(u8, rest[i], "--temperature")) and i + 1 < rest.len) {
             i += 1;
             sp.temperature = try std.fmt.parseFloat(f32, rest[i]);
@@ -76,7 +80,7 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
 
     if (draft_dir) |ddir| {
         if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir)) {
-            return main_draft_check.runBenchErgoDspark(a, ctx, &m, ddir, prompt, gen_tokens, warmup, bench_ctx, sp, draft_conf_thresh, draft_max_gamma);
+            return main_draft_check.runBenchErgoDspark(a, ctx, &m, ddir, prompt, gen_tokens, warmup, bench_ctx, sp, draft_conf_thresh, draft_max_gamma, draft_quant);
         }
     }
 
