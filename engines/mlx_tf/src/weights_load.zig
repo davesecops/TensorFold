@@ -44,7 +44,8 @@ pub const Methods = struct {
             }
         }
 
-        const tfq3_opt = try tfq3_mod.Store.open(a, ctx, model_dir);
+        var tfq3_opt = try tfq3_mod.Store.open(a, ctx, model_dir);
+        errdefer if (tfq3_opt) |*ts| ts.deinit();
         var tfq5_opt = try tfq5_mod.Store.open(a, ctx, model_dir);
         errdefer if (tfq5_opt) |*t5| t5.deinit();
         var ckpt = try st.Checkpoint.openDir(a, model_dir);
@@ -52,6 +53,7 @@ pub const Methods = struct {
 
         var w = ModelWeights{
             .a = a,
+            .ctx = ctx,
             .embed = undefined,
             .final_norm = undefined,
             .lm_head = undefined,
@@ -59,6 +61,7 @@ pub const Methods = struct {
             .tfq3_store = tfq3_opt,
             .tfq5_store = tfq5_opt,
         };
+        tfq3_opt = null;
         tfq5_opt = null;
         if (w.tfq3_store) |*ts| w.total_bytes += ts.total_bytes;
         if (w.tfq5_store) |*t5| w.total_bytes += t5.total_bytes;

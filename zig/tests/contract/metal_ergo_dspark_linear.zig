@@ -1,4 +1,4 @@
-//! Metal kernel contract probes for bf16_linear_verify_mvm and dspark_ergo_linear.metal (mv1, mvm, mm32, mm64).
+//! Metal kernel contract probes for bf16_linear_{mm,verify_mvm} and dspark_ergo_linear.metal (mv1, mvm, mm32, mm64).
 const std = @import("std");
 const mtl = @import("metal");
 const contract = @import("contract");
@@ -32,6 +32,7 @@ const DsparkLinearParams = extern struct {
 
 pub const Kind = enum {
     verify_mvm,
+    linear_mm,
     mv1,
     mvm,
     mm32,
@@ -41,6 +42,7 @@ pub const Kind = enum {
 pub const Mutation = enum {
     none,
     verify_dot,
+    mm_dot,
     mv1_drop_hi,
     mvm_drop_hi,
     mm32_drop_k,
@@ -69,6 +71,23 @@ fn specFor(kind: Kind, mut: Mutation) c.Spec {
                 .{ .rows = 6, .n = 128, .k = 512 },
                 .{ .rows = 7, .n = 128, .k = 512 },
                 .{ .rows = 9, .n = 130, .k = 514 },
+                .{ .rows = 4, .n = 32, .k = 4096 },
+            },
+        },
+        .linear_mm => .{
+            .name = if (mut == .none) "metal ergo dspark verify bf16_linear_mm" else "control: metal ergo dspark linear_mm dot breaks mv1 order",
+            .accum = .f32,
+            .depth = depthOf,
+            .out = .bf16,
+            .replaces = "bf16_linear_mv1",
+            .tiles = .{ .{ .size = 4, .step = 1, .min = 2 }, .{ .size = 4, .step = 1, .min = 4 }, .{ .size = 128, .step = 4, .min = 128 } },
+            .served = &.{
+                .{ .rows = 2, .n = 128, .k = 512 },
+                .{ .rows = 4, .n = 128, .k = 512 },
+                .{ .rows = 8, .n = 128, .k = 512 },
+                .{ .rows = 9, .n = 130, .k = 514 },
+                .{ .rows = 10, .n = 128, .k = 512 },
+                .{ .rows = 17, .n = 128, .k = 512 },
                 .{ .rows = 4, .n = 32, .k = 4096 },
             },
         },
@@ -108,7 +127,7 @@ fn specFor(kind: Kind, mut: Mutation) c.Spec {
 }
 
 fn mutatedSource(a: std.mem.Allocator, kind: Kind, mut: Mutation) ![]const u8 {
-    const base = if (kind == .verify_mvm) mlx_k.affine_any else mlx_k.dspark_ergo_linear;
+    const base = if (kind == .verify_mvm or kind == .linear_mm) mlx_k.affine_any else mlx_k.dspark_ergo_linear;
     if (mut == .none) return base;
     const Edit = struct { from: []const u8, to: []const u8 };
     const e: Edit = switch (mut) {
@@ -116,6 +135,10 @@ fn mutatedSource(a: std.mem.Allocator, kind: Kind, mut: Mutation) ![]const u8 {
         .verify_dot => .{
             .from = "acc[r] = fma(wv[0], xv[0], fma(wv[1], xv[1], fma(wv[2], xv[2], fma(wv[3], xv[3], acc[r]))));",
             .to = "acc[r] += dot(wv, xv);",
+        },
+        .mm_dot => .{
+            .from = "acc.x = fma(wv[0], v0[0], fma(wv[1], v0[1], fma(wv[2], v0[2], fma(wv[3], v0[3], acc.x))));",
+            .to = "acc.x += dot(wv, v0);",
         },
         .mv1_drop_hi => .{
             .from = "a0 = fma(float4(as_type<vec<bfloat, 4>>(wv0.zw)), x_hi, a0);",
@@ -137,6 +160,7 @@ fn mutatedSource(a: std.mem.Allocator, kind: Kind, mut: Mutation) ![]const u8 {
 fn symbolFor(kind: Kind) []const u8 {
     return switch (kind) {
         .verify_mvm => "bf16_linear_verify_mvm",
+        .linear_mm => "bf16_linear_mm",
         .mv1 => "dspark_bf16_mv1",
         .mvm => "dspark_bf16_mvm",
         .mm32 => "dspark_bf16_mm32_bf16",
@@ -165,11 +189,11 @@ pub const Probe = struct {
         const pipe = try rig_.pipeline(device, src, symbolFor(kind));
         errdefer pipe.deinit();
         var ref_pipe: ?mtl.Pipeline = null;
-        if (kind == .verify_mvm) {
+        if (kind == .verify_mvm or kind == .linear_mm) {
             ref_pipe = try rig_.pipeline(device, mlx_k.affine_any, "bf16_linear_mv1");
         }
         var v = g.hooks(Probe);
-        if (kind != .verify_mvm) v.replaced = null;
+        if (kind != .verify_mvm and kind != .linear_mm) v.replaced = null;
         return .{
             .a = a,
             .rig = .{ .a = a, .device = device, .queue = queue },
@@ -201,6 +225,7 @@ pub const Probe = struct {
     pub fn prepare(self: *Probe, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (shape.rows == 0 or shape.n == 0 or shape.k == 0) return false;
         if (self.kind == .verify_mvm and (shape.rows < 2 or shape.rows > 9)) return false;
+        if (self.kind == .linear_mm and shape.rows < 2) return false;
         if (self.dense) |d| d.deinit();
         self.dense = null;
         self.rig.reset();
@@ -227,17 +252,21 @@ pub const Probe = struct {
                 w_bf16[i] = b;
                 d.w[i] = c.fromBf16(b);
             }
-            // Plant directed cancellation on row 0, col 0 for verify_mvm so FMA order vs dot diverges.
-            if (self.kind == .verify_mvm and fill == .random and shape.k >= 4) {
+            // Plant directed cancellation on rows 0..min(rows, 4), col 0 so FMA order vs dot diverges on every lane.
+            if ((self.kind == .verify_mvm or self.kind == .linear_mm) and fill == .random and shape.k >= 4) {
                 for (0..shape.k) |k| {
-                    d.x[k] = c.toBf16(0.0);
                     w_bf16[k] = c.toBf16(1.0);
                     d.w[k] = 1.0;
                 }
-                d.x[0] = c.toBf16(16_777_216.0);
-                d.x[1] = c.toBf16(1.0);
-                d.x[2] = c.toBf16(1.0);
-                d.x[3] = c.toBf16(-16_777_216.0);
+                const n_cancel = @min(shape.rows, 4);
+                for (0..n_cancel) |r| {
+                    const xrow = d.x[r * shape.k ..][0..shape.k];
+                    for (xrow) |*xv| xv.* = c.toBf16(0.0);
+                    xrow[0] = c.toBf16(16_777_216.0);
+                    xrow[1] = c.toBf16(1.0);
+                    xrow[2] = c.toBf16(1.0);
+                    xrow[3] = c.toBf16(-16_777_216.0);
+                }
             }
         }
 
@@ -264,6 +293,14 @@ pub const Probe = struct {
                 e.setBuffer(self.y_ref.buf, self.y_ref.off, 2);
                 e.setValue(ap, 3);
                 e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            },
+            .linear_mm => {
+                const ap = AffineParams{ .rows = rows, .N = N, .K = K, .ldx = K, .ldo = N, .bits = 0, .gs = 0, .sb_dtype = 0, .add_res = 0 };
+                e.setBuffer(self.x_ref.buf, self.x_ref.off, 0);
+                e.setBuffer(self.w_ref.buf, self.w_ref.off, 1);
+                e.setBuffer(self.y_ref.buf, self.y_ref.off, 2);
+                e.setValue(ap, 3);
+                e.dispatchGroups(mtl.Size.of((N + 3) / 4, (rows + 3) / 4, 1), mtl.Size.of(128, 1, 1));
             },
             .mv1 => {
                 for (0..self.shape.rows) |r| {
@@ -348,6 +385,8 @@ pub fn collect(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, list:
     const entries = [_]Entry{
         .{ .kind = .verify_mvm, .mut = .none },
         .{ .kind = .verify_mvm, .mut = .verify_dot },
+        .{ .kind = .linear_mm, .mut = .none },
+        .{ .kind = .linear_mm, .mut = .mm_dot },
         .{ .kind = .mv1, .mut = .none },
         .{ .kind = .mv1, .mut = .mv1_drop_hi },
         .{ .kind = .mvm, .mut = .none },

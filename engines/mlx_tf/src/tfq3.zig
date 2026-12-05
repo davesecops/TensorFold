@@ -234,7 +234,9 @@ fn listTffpwFiles(a: std.mem.Allocator, dir: []const u8) ![][]u8 {
     while (std.c.readdir(dp)) |ent| {
         const name = ent.name[0..ent.namlen];
         if (std.mem.endsWith(u8, name, ".tffpw")) {
-            try out.append(a, try a.dupe(u8, name));
+            const dup = try a.dupe(u8, name);
+            errdefer a.free(dup);
+            try out.append(a, dup);
         }
     }
     std.mem.sort([]u8, out.items, {}, struct {
@@ -247,6 +249,7 @@ fn listTffpwFiles(a: std.mem.Allocator, dir: []const u8) ![][]u8 {
 
 pub const Store = struct {
     a: std.mem.Allocator,
+    ctx: *mtl.Context,
     tables_map: MappedFile,
     tables_buf: Buffer,
     shards: std.ArrayList(TfpnShard) = .empty,
@@ -258,6 +261,8 @@ pub const Store = struct {
         defer a.free(tbl_path);
         const tbl_opt = try MappedFile.map(a, tbl_path);
         if (tbl_opt == null) return null;
+        const tbl_map = tbl_opt.?;
+        errdefer tbl_map.deinit();
 
         const names = try listTffpwFiles(a, dir);
         defer {
@@ -265,19 +270,18 @@ pub const Store = struct {
             a.free(names);
         }
         if (names.len == 0) {
-            tbl_opt.?.deinit();
+            tbl_map.deinit();
             return null;
         }
 
-        const tbl_map = tbl_opt.?;
-        errdefer tbl_map.deinit();
         try validateTables(tbl_map.bytes);
         if (tbl_map.bytes.len % page_size != 0) return error.Tfq3UnalignedTables;
         const tbl_buf = try ctx.allocBufferNoCopy(tbl_map.bytes.ptr, tbl_map.bytes.len);
-        errdefer tbl_buf.deinit();
+        errdefer ctx.freeBuffer(tbl_buf);
 
         var store = Store{
             .a = a,
+            .ctx = ctx,
             .tables_map = tbl_map,
             .tables_buf = tbl_buf,
             .total_bytes = tbl_map.bytes.len,
@@ -288,7 +292,8 @@ pub const Store = struct {
             const spath = try std.fs.path.join(a, &.{ dir, fname });
             defer a.free(spath);
             const mf = (try MappedFile.map(a, spath)) orelse return error.Tfq3Truncated;
-            errdefer mf.deinit();
+            var shard_owned = true;
+            errdefer if (shard_owned) mf.deinit();
             if (mf.bytes.len < @sizeOf(TfpnHeader)) return error.Tfq3Truncated;
             const magic = std.mem.readInt(u32, mf.bytes[0..4], .little);
             if (magic == magic_tfpw) {
@@ -316,7 +321,7 @@ pub const Store = struct {
             }
 
             const metas = try a.alloc(TfpnTensorMeta, hdr.num_tensors);
-            errdefer a.free(metas);
+            errdefer if (shard_owned) a.free(metas);
             @memcpy(std.mem.sliceAsBytes(metas), mf.bytes[@intCast(hdr.off_meta)..][0..meta_bytes]);
 
             for (metas) |*m| {
@@ -333,9 +338,9 @@ pub const Store = struct {
             }
 
             const sc_buf = try ctx.allocBufferNoCopy(mf.bytes.ptr + sc_off_file, sc_map_len);
-            errdefer sc_buf.deinit();
+            errdefer if (shard_owned) ctx.freeBuffer(sc_buf);
             const wt_buf = try ctx.allocBufferNoCopy(mf.bytes.ptr + wt_off_file, wt_map_len);
-            errdefer wt_buf.deinit();
+            errdefer if (shard_owned) ctx.freeBuffer(wt_buf);
 
             const si = store.shards.items.len;
             try store.shards.append(a, .{
@@ -344,6 +349,7 @@ pub const Store = struct {
                 .weights_buf = wt_buf,
                 .metas = metas,
             });
+            shard_owned = false;
             store.total_bytes += mf.bytes.len;
 
             for (store.shards.items[si].metas, 0..) |*m, mi| {
@@ -387,8 +393,8 @@ pub const Store = struct {
     fn deinitShards(self: *Store) void {
         self.index.deinit(self.a);
         for (self.shards.items) |sh| {
-            sh.weights_buf.deinit();
-            sh.scales_buf.deinit();
+            self.ctx.freeBuffer(sh.weights_buf);
+            self.ctx.freeBuffer(sh.scales_buf);
             self.a.free(sh.metas);
             sh.map.deinit();
         }
@@ -397,7 +403,7 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.deinitShards();
-        self.tables_buf.deinit();
+        self.ctx.freeBuffer(self.tables_buf);
         self.tables_map.deinit();
     }
 };

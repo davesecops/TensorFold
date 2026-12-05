@@ -287,6 +287,7 @@ pub fn tryLoad(a: std.mem.Allocator, ctx: *mtl.Context, c: ModelConfig, model_di
 
     var w = ModelWeights{
         .a = a,
+        .ctx = ctx,
         .embed = undefined,
         .final_norm = undefined,
         .lm_head = undefined,
@@ -311,7 +312,7 @@ pub fn tryLoad(a: std.mem.Allocator, ctx: *mtl.Context, c: ModelConfig, model_di
             return null;
         };
         w.buffers.append(a, mbuf) catch {
-            mbuf.deinit();
+            ctx.freeBuffer(mbuf);
             w.deinit();
             return null;
         };
