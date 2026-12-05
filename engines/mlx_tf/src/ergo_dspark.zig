@@ -11,10 +11,29 @@ pub const ergo_mod = @import("ergo.zig");
 
 pub const Model = model_mod.Model;
 pub const Bf16Matrix = w_mod.Bf16Matrix;
+pub const QkMatrix = w_mod.QkMatrix;
+pub const QkParams = model_mod.QkParams;
 pub const Buffer = mtl.Buffer;
 pub const BufferRef = mtl.BufferRef;
 pub const Pipeline = mtl.Pipeline;
 pub const nowMs = model_mod.nowMs;
+
+pub const DraftQuant = enum { bf16, qk4 };
+
+pub const DsparkInitOptions = struct {
+    quant: DraftQuant = .bf16,
+};
+
+pub const DsparkMatrix = union(enum) {
+    bf16: Bf16Matrix,
+    qk4: QkMatrix,
+};
+
+pub const DsparkRowSumsParams = extern struct {
+    rows: u32,
+    width: u32,
+    sums_stride: u32,
+};
 
 pub const DsparkLinearParams = extern struct {
     rows: u32,
@@ -319,16 +338,86 @@ pub const DraftProposal = struct {
     draft_ms: f64 = 0.0,
 };
 
+pub const Qk4Pipes = struct {
+    lib: mtl.Library,
+    m5_lib: ?mtl.Library = null,
+    has_tensor_ops: bool = false,
+    p_row_sums: Pipeline,
+    p_qmm_simd_8: Pipeline,
+    p_qmm_simd_16: Pipeline,
+    p_qk_16: ?Pipeline = null,
+    p_qk_32: ?Pipeline = null,
+    p_qk_48: ?Pipeline = null,
+
+    pub fn compile(ctx: *mtl.Context, lin_lib: mtl.Library) !Qk4Pipes {
+        const lib = try ctx.compileSource(shaders.qk_universal, .fast);
+        errdefer lib.deinit();
+        const p_row_sums = try ctx.makePipeline(lin_lib, "dspark_row_sums_bf16");
+        errdefer p_row_sums.deinit();
+        const p_qmm_simd_8 = try ctx.makePipeline(lib, "qmm_simd_8");
+        errdefer p_qmm_simd_8.deinit();
+        const p_qmm_simd_16 = try ctx.makePipeline(lib, "qmm_simd_16");
+        errdefer p_qmm_simd_16.deinit();
+
+        var m5_lib: ?mtl.Library = null;
+        var p_qk_16: ?Pipeline = null;
+        var p_qk_32: ?Pipeline = null;
+        var p_qk_48: ?Pipeline = null;
+        var has_tensor_ops = false;
+        if (!ctx.force_simd) {
+            if (ctx.compileSourceM4(shaders.qk, .fast)) |l_m5| {
+                const p16 = ctx.makePipeline(l_m5, "qk_16") catch null;
+                const p32 = if (p16 != null) ctx.makePipeline(l_m5, "qk_32") catch null else null;
+                const p48 = if (p32 != null) ctx.makePipeline(l_m5, "qk_48") catch null else null;
+                if (p16 != null and p32 != null and p48 != null) {
+                    m5_lib = l_m5;
+                    p_qk_16 = p16;
+                    p_qk_32 = p32;
+                    p_qk_48 = p48;
+                    has_tensor_ops = true;
+                } else {
+                    if (p48) |p| p.deinit();
+                    if (p32) |p| p.deinit();
+                    if (p16) |p| p.deinit();
+                    l_m5.deinit();
+                }
+            } else |_| {}
+        }
+        return .{
+            .lib = lib,
+            .m5_lib = m5_lib,
+            .has_tensor_ops = has_tensor_ops,
+            .p_row_sums = p_row_sums,
+            .p_qmm_simd_8 = p_qmm_simd_8,
+            .p_qmm_simd_16 = p_qmm_simd_16,
+            .p_qk_16 = p_qk_16,
+            .p_qk_32 = p_qk_32,
+            .p_qk_48 = p_qk_48,
+        };
+    }
+
+    pub fn deinit(self: *Qk4Pipes) void {
+        if (self.p_qk_48) |p| p.deinit();
+        if (self.p_qk_32) |p| p.deinit();
+        if (self.p_qk_16) |p| p.deinit();
+        if (self.m5_lib) |l| l.deinit();
+        self.p_qmm_simd_16.deinit();
+        self.p_qmm_simd_8.deinit();
+        self.p_row_sums.deinit();
+        self.lib.deinit();
+    }
+};
+
 pub const DsparkLayer = struct {
     input_norm: BufferRef,
     post_norm: BufferRef,
     q_norm: BufferRef,
     k_norm: BufferRef,
-    qkv_proj: Bf16Matrix,
-    kv_proj: Bf16Matrix,
-    o_proj: Bf16Matrix,
-    gate_up: Bf16Matrix,
-    down_proj: Bf16Matrix,
+    qkv_proj: DsparkMatrix,
+    kv_proj: DsparkMatrix,
+    o_proj: DsparkMatrix,
+    gate_up: DsparkMatrix,
+    down_proj: DsparkMatrix,
     k_ctx: Buffer,
     v_ctx: Buffer,
 };
@@ -339,6 +428,7 @@ pub const ErgoDsparkDrafter = struct {
     a: std.mem.Allocator,
     ctx: *mtl.Context,
     cfg: DsparkConfig,
+    quant: DraftQuant = .bf16,
     ring_size: u32,
     total_weight_bytes: usize = 0,
 
@@ -358,9 +448,10 @@ pub const ErgoDsparkDrafter = struct {
     p_bf16_mvm: Pipeline,
     p_bf16_mm32: Pipeline,
     p_bf16_mm64: Pipeline,
+    qk_pipes: ?Qk4Pipes = null,
 
     bufs: std.ArrayList(Buffer) = .empty,
-    fc: Bf16Matrix,
+    fc: DsparkMatrix,
     hidden_norm: BufferRef,
     final_norm: BufferRef,
     markov_w1: BufferRef,
@@ -375,6 +466,7 @@ pub const ErgoDsparkDrafter = struct {
     ctx_proj_buf: Buffer,
     ctx_normed_buf: Buffer,
     ctx_kv_buf: Buffer,
+    qk_sums_buf: ?Buffer = null,
 
     blk_toks_buf: Buffer,
     h_buf: Buffer,
@@ -403,11 +495,14 @@ pub const ErgoDsparkDrafter = struct {
     last_draft_ms: f64 = 0.0,
 
     pub const init = @import("ergo_dspark_init.zig").Methods.init;
+    pub const initWithOptions = @import("ergo_dspark_init.zig").Methods.initWithOptions;
     pub const deinit = @import("ergo_dspark_init.zig").Methods.deinit;
     pub const allocBuf = @import("ergo_dspark_init.zig").Methods.allocBuf;
     pub const reset = @import("ergo_dspark_init.zig").Methods.reset;
 
     pub const dispatchBf16 = @import("ergo_dspark_propose.zig").Methods.dispatchBf16;
+    pub const dispatchQk4 = @import("ergo_dspark_propose.zig").Methods.dispatchQk4;
+    pub const dispatchLinear = @import("ergo_dspark_propose.zig").Methods.dispatchLinear;
     pub const ingestPackedTaps = @import("ergo_dspark_propose.zig").Methods.ingestPackedTaps;
     pub const ingestFromModel = @import("ergo_dspark_propose.zig").Methods.ingestFromModel;
     pub const encodeBackboneAndBaseLogits = @import("ergo_dspark_propose.zig").Methods.encodeBackboneAndBaseLogits;
@@ -417,6 +512,12 @@ pub const ErgoDsparkDrafter = struct {
 };
 
 pub const ErgoDsparkDecoder = @import("ergo_dspark_verify.zig").ErgoDsparkDecoder;
+
+pub fn parseDraftQuant(raw: []const u8) !DraftQuant {
+    if (std.mem.eql(u8, raw, "bf16")) return .bf16;
+    if (std.mem.eql(u8, raw, "qk4") or std.mem.eql(u8, raw, "qk4_g64")) return .qk4;
+    return error.InvalidDraftQuant;
+}
 
 pub fn parseDraftConfThresh(raw: []const u8) !f32 {
     const v = try std.fmt.parseFloat(f32, raw);

@@ -442,4 +442,5 @@ test "Ergo-dspark ring-wrap write-race safety when ring_size < max_ctx_batch" {
 test {
     _ = @import("ergo_dspark_qa_test.zig");
     _ = @import("ergo_dspark_server_test.zig");
+    _ = @import("ergo_dspark_qk4_test.zig");
 }
