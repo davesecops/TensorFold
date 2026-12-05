@@ -171,12 +171,13 @@ pub const SparseDist = struct {
             return dist;
         }
 
-        // Exact min_p == 0.0 path: compute full-vocab FP64 partition sum and fall back to full support if needed.
+        // Exact min_p == 0.0 path: keep all eligible candidates when unfiltered, else fast pass + fallback.
+        const unfiltered = (params.top_k == 0) and !(params.top_p < 1.0 and params.top_p > 0.0);
         const fast_cutoff: f64 = max64 + temp64 * @log(@as(f64, 1e-6));
         const exp_floor: f64 = -88.0;
         var total_sum: f64 = 0.0;
         var collected_sum: f64 = 0.0;
-        try dist.cands.ensureTotalCapacity(a, 512);
+        try dist.cands.ensureTotalCapacity(a, if (unfiltered) @min(logits.len, 16384) else @min(logits.len, 512));
         for (logits, 0..) |raw, idx| {
             const v = decode(raw);
             if (!std.math.isFinite(v)) continue;
@@ -184,18 +185,19 @@ pub const SparseDist = struct {
             if (scaled < exp_floor) continue;
             const p = @exp(scaled);
             total_sum += p;
-            if (@as(f64, v) >= fast_cutoff) {
+            if (unfiltered or @as(f64, v) >= fast_cutoff) {
                 collected_sum += p;
-                try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
+                if (p > 0.0) try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
             }
         }
 
         const need_full_pass = blk: {
+            if (unfiltered) break :blk false;
             if (params.top_k > 0 and dist.cands.items.len < params.top_k and dist.cands.items.len < logits.len) break :blk true;
             if (params.top_p < 1.0 and params.top_p > 0.0) {
                 break :blk (collected_sum < @as(f64, params.top_p) * total_sum);
             }
-            break :blk (collected_sum < total_sum * (1.0 - 1e-7));
+            break :blk false;
         };
 
         if (need_full_pass) {
@@ -420,23 +422,21 @@ pub fn verifyRejectionExactness(a: std.mem.Allocator) !f64 {
     return 0.5 * tvd;
 }
 
-/// Sample one token from unified-memory bf16 `logits[0..vocab]`, applying optional repetition,
-/// frequency, and presence penalties from `seen_counts` before greedy/temperature sampling.
-pub fn sampleLogitsWithPenalties(
+/// Build the post-penalty sparse distribution for bf16 `logits[0..vocab]`.
+pub fn buildDistWithPenalties(
     a: std.mem.Allocator,
     logits_bf16: []const u16,
     greedy_id: u32,
     max_val: f32,
     params: SamplingParams,
-    rng: *Rng,
     seen_counts: ?*const std.AutoHashMap(u32, u32),
-) !u32 {
+) !SparseDist {
     const has_pen = seen_counts != null and
         ((params.repetition_penalty != 1.0 and params.repetition_penalty > 0.0) or
             params.frequency_penalty != 0.0 or params.presence_penalty != 0.0);
 
     if (!has_pen) {
-        return sampleLogits(a, logits_bf16, greedy_id, max_val, params, rng);
+        return SparseDist.build(a, logits_bf16, greedy_id, max_val, params);
     }
 
     const counts = seen_counts.?;
@@ -462,13 +462,14 @@ pub fn sampleLogitsWithPenalties(
         }
     }
 
+    var dist = SparseDist{};
+    errdefer dist.deinit(a);
     if (params.temperature <= 1e-6 or !std.math.isFinite(adj_max)) {
-        return adj_greedy;
+        try dist.cands.append(a, .{ .id = adj_greedy, .prob = 1.0 });
+        return dist;
     }
 
     // Build filtered sparse distribution with penalties applied and exact min_p == 0.0 handling.
-    var dist = SparseDist{};
-    defer dist.deinit(a);
     const temp64: f64 = @as(f64, params.temperature);
     const inv_temp: f64 = 1.0 / temp64;
     const adj_max64: f64 = @as(f64, adj_max);
@@ -490,13 +491,14 @@ pub fn sampleLogitsWithPenalties(
             }
         }
         try SparseDist.finalize(a, &dist, adj_greedy, 0.0, params);
-        return dist.sample(rng);
+        return dist;
     }
 
+    const unfiltered = (params.top_k == 0) and !(params.top_p < 1.0 and params.top_p > 0.0);
     const fast_cutoff: f64 = adj_max64 + temp64 * @log(@as(f64, 1e-6));
     var total_sum: f64 = 0.0;
     var collected_sum: f64 = 0.0;
-    try dist.cands.ensureTotalCapacity(a, 512);
+    try dist.cands.ensureTotalCapacity(a, if (unfiltered) @min(logits_bf16.len, 16384) else @min(logits_bf16.len, 512));
     for (logits_bf16, 0..) |raw, idx| {
         var v = bf16ToF32(raw);
         if (!std.math.isFinite(v)) continue;
@@ -510,18 +512,19 @@ pub fn sampleLogitsWithPenalties(
         if (scaled < -88.0) continue;
         const p = @exp(scaled);
         total_sum += p;
-        if (@as(f64, v) >= fast_cutoff) {
+        if (unfiltered or @as(f64, v) >= fast_cutoff) {
             collected_sum += p;
-            try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
+            if (p > 0.0) try dist.cands.append(a, .{ .id = @intCast(idx), .prob = p });
         }
     }
 
     const need_full_pass = blk: {
+        if (unfiltered) break :blk false;
         if (params.top_k > 0 and dist.cands.items.len < params.top_k and dist.cands.items.len < logits_bf16.len) break :blk true;
         if (params.top_p < 1.0 and params.top_p > 0.0) {
             break :blk (collected_sum < @as(f64, params.top_p) * total_sum);
         }
-        break :blk (collected_sum < total_sum * (1.0 - 1e-7));
+        break :blk false;
     };
 
     if (need_full_pass) {
@@ -543,6 +546,22 @@ pub fn sampleLogitsWithPenalties(
     }
 
     try SparseDist.finalize(a, &dist, adj_greedy, total_sum, params);
+    return dist;
+}
+
+/// Sample one token from unified-memory bf16 `logits[0..vocab]`, applying optional repetition,
+/// frequency, and presence penalties from `seen_counts` before greedy/temperature sampling.
+pub fn sampleLogitsWithPenalties(
+    a: std.mem.Allocator,
+    logits_bf16: []const u16,
+    greedy_id: u32,
+    max_val: f32,
+    params: SamplingParams,
+    rng: *Rng,
+    seen_counts: ?*const std.AutoHashMap(u32, u32),
+) !u32 {
+    var dist = try buildDistWithPenalties(a, logits_bf16, greedy_id, max_val, params, seen_counts);
+    defer dist.deinit(a);
     return dist.sample(rng);
 }
 

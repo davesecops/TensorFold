@@ -26,9 +26,18 @@ fn dispatchErgoLinear(
     rows: u32,
     use_verify_mvm: bool,
 ) void {
-    if (use_verify_mvm and rows >= 2 and rows <= 9 and w == .bf16) {
-        self.dispatchBf16Verify(enc, x, w.bf16, y, w.bf16.k, w.bf16.n, rows, false);
-        return;
+    if (use_verify_mvm and rows >= 2) {
+        switch (w) {
+            .bf16 => |m| if (rows <= 9) {
+                self.dispatchBf16Verify(enc, x, m, y, m.k, m.n, rows, false);
+                return;
+            },
+            .tfq5 => |m| {
+                self.dispatchTfq5Verify(enc, x, m, y, m.orig_k, m.orig_n, rows, false);
+                return;
+            },
+            else => {},
+        }
     }
     self.dispatchQk(enc, x, w, sums, y, rows, 1);
 }

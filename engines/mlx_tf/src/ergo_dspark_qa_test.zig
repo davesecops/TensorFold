@@ -222,7 +222,7 @@ test "QA F2+F6: linear residual sampling matches exact law for dyadic, near-iden
 }
 
 test "QA F3: bf16_linear_verify_mvm matches bf16_linear_mv1 bit-for-bit for every rows in 2..=9" {
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     const lib = try ctx.compileSource(dspark.shaders.affine_any, .fast);
@@ -236,13 +236,13 @@ test "QA F3: bf16_linear_verify_mvm matches bf16_linear_mv1 bit-for-bit for ever
     const N: u32 = 128;
     const max_r: u32 = 9;
     const x_buf = try ctx.allocBuffer(@as(usize, max_r) * K * 2);
-    defer x_buf.deinit();
+    defer ctx.freeBuffer(x_buf);
     const w_buf = try ctx.allocBuffer(@as(usize, N) * K * 2);
-    defer w_buf.deinit();
+    defer ctx.freeBuffer(w_buf);
     const y_ref = try ctx.allocBuffer(@as(usize, max_r) * N * 2);
-    defer y_ref.deinit();
+    defer ctx.freeBuffer(y_ref);
     const y_got = try ctx.allocBuffer(@as(usize, max_r) * N * 2);
-    defer y_got.deinit();
+    defer ctx.freeBuffer(y_got);
 
     const xs = x_buf.slice(u16, @as(usize, max_r) * K);
     const ws = w_buf.slice(u16, @as(usize, N) * K);
@@ -395,7 +395,7 @@ test "QA F3+F4: centralized config, CLI flag, and checkpoint tensor validation r
 
 test "QA F4+F3: target compatibility admission and whole-model gamma 1..=8 parity" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -550,7 +550,7 @@ test "QA F5: staged init transfers ownership once with balanced releases under f
     }
 
     // 2. Real Metal init failure injection with FailingAllocator (exercises allocBuf bufs.append OOM + unwind).
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});

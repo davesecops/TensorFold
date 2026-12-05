@@ -102,7 +102,7 @@ test "QA F1: parsePromptTokenArray validates 262144-vocab bounds and overflow wi
 
 test "QA F1: HTTP /v1/completions rejects invalid token arrays with 400, zero leaks, with/without drafting and streaming" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -168,7 +168,7 @@ test "QA F1: HTTP /v1/completions rejects invalid token arrays with 400, zero le
 
 test "QA F7: target-only Ergo prefix cache preserves EOS, length, stop, sampled, null-metadata, and drafter-guard" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});

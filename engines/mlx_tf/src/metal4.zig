@@ -275,7 +275,7 @@ pub const Context = struct {
     }
 
     pub fn isMetal4(self: *const Context) bool {
-        return self.has_metal4 and (self.api == .metal4_device or self.api == .metal4_none);
+        return !self.force_simd and self.has_metal4 and (self.api == .metal4_device or self.api == .metal4_none);
     }
 
     pub fn deviceName(self: *const Context) []const u8 {
@@ -317,6 +317,12 @@ pub const Context = struct {
     pub fn commitResidency(self: *Context) void {
         const res = self.residency orelse return;
         objc.send(void, res, "commit", .{});
+    }
+
+    /// Return the current allocation count of the Metal residency set (0 if unavailable).
+    pub fn residencyAllocationCount(self: *const Context) usize {
+        const res = self.residency orelse return 0;
+        return objc.send(usize, res, "allocationCount", .{});
     }
 
     /// Release a temporary GPU buffer and remove it from the residency set so memory is never leaked.

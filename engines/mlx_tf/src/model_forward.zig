@@ -54,7 +54,7 @@ pub fn executeForward(
 ) !void {
     // Auto-hybrid Metal 4/3 selector: Metal 4 for multi-row prefill/verify & >=48-layer GDN decode;
     // Metal 3 serial for minimal launch latency on small-model single-token decode.
-    if (self.auto_api and self.ctx.has_metal4) {
+    if (self.auto_api and self.ctx.has_metal4 and !self.ctx.force_simd) {
         if (rows > 1 or (self.c.arch == .qwen35_hybrid and self.c.num_layers >= 48)) {
             self.ctx.api = .metal4_device;
         } else {

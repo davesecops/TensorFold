@@ -100,7 +100,7 @@ test "DsparkConfig parses projector_type, target_layer_ids, causality, and rejec
 
 test "Ergo post-FFN taps, verifyChain rollback, non-contiguous ring commitKeep, and Ergo-dspark parity" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -362,7 +362,7 @@ test "Ergo post-FFN taps, verifyChain rollback, non-contiguous ring commitKeep, 
 
 test "Ergo-dspark ring-wrap write-race safety when ring_size < max_ctx_batch" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = synth.initTestContext(32) catch return;
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -417,7 +417,7 @@ test "Ergo-dspark ring-wrap write-race safety when ring_size < max_ctx_batch" {
     // Also verify ingestPackedTaps across ring wraparound matches 64-row chunked ingest.
     const tap_w: usize = dr_single.cfg.tapWidth();
     const packed_buf = try ctx.allocBuffer(n_toks * tap_w * 2);
-    defer packed_buf.deinit();
+    defer ctx.freeBuffer(packed_buf);
     const packed_u16 = packed_buf.slice(u16, n_toks * tap_w);
     for (0..n_toks) |r| {
         for (0..5) |ti| {
@@ -441,5 +441,6 @@ test "Ergo-dspark ring-wrap write-race safety when ring_size < max_ctx_batch" {
 
 test {
     _ = @import("ergo_dspark_qa_test.zig");
+    _ = @import("ergo_dspark_qa_r2_test.zig");
     _ = @import("ergo_dspark_server_test.zig");
 }

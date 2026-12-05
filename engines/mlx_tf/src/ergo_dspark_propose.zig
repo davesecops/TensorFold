@@ -386,7 +386,7 @@ pub const Methods = struct {
         const chunks: u32 = (V + 255) / 256;
 
         const prev_api = self.ctx.api;
-        if (self.ctx.has_metal4) self.ctx.api = .metal4_device;
+        if (self.ctx.has_metal4 and !self.ctx.force_simd) self.ctx.api = .metal4_device;
         defer self.ctx.api = prev_api;
 
         var cb = self.ctx.beginCommandBuffer();
@@ -466,7 +466,7 @@ pub const Methods = struct {
         const chunks: u32 = (V + 255) / 256;
 
         const prev_api = self.ctx.api;
-        if (self.ctx.has_metal4) self.ctx.api = .metal4_device;
+        if (self.ctx.has_metal4 and !self.ctx.force_simd) self.ctx.api = .metal4_device;
         defer self.ctx.api = prev_api;
 
         {

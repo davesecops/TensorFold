@@ -1,6 +1,117 @@
 //! Deterministic synthetic checkpoint writers for Ergo-dspark unit and GPU parity tests.
 const std = @import("std");
 const ergo_mod = @import("ergo.zig");
+const mtl = @import("metal4.zig");
+const tfq5 = @import("tfq5.zig");
+const test_options = @import("test_options");
+
+pub fn initTestContext(residency_capacity: usize) !mtl.Context {
+    var ctx = try mtl.Context.init(residency_capacity);
+    if (test_options.force_simd) {
+        ctx.force_simd = true;
+        ctx.api = .metal3_serial;
+    }
+    return ctx;
+}
+
+pub const Tfq5DenseSpec = struct {
+    name: []const u8,
+    rows: u32,
+    cols: u32,
+    rate_x2: u32 = 9,
+    scale: f32 = 0.08,
+};
+
+/// Write canonical PWV5 tables and a dense TFP5 shard with deterministic PRNG-packed weights.
+pub fn writeSyntheticTfq5DenseShard(
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    specs: []const Tfq5DenseSpec,
+    prng: *std.Random.DefaultPrng,
+) !void {
+    var pw = tfq5.buildCanonicalPwV5();
+    const pw_path = try std.fs.path.join(a, &.{ dir_path, tfq5.tables_filename });
+    defer a.free(pw_path);
+    {
+        const f = try std.Io.Dir.cwd().createFile(std.Options.debug_io, pw_path, .{});
+        defer f.close(std.Options.debug_io);
+        try f.writeStreamingAll(std.Options.debug_io, std.mem.asBytes(&pw));
+    }
+
+    var total_scales: usize = 0;
+    var total_words: usize = 0;
+    for (specs) |sp| {
+        total_scales += @as(usize, sp.rows / 128) * @as(usize, sp.cols / 128);
+        total_words += tfq5.tensorU32Words(sp.rows, sp.cols, sp.rate_x2);
+    }
+
+    const off_meta: u64 = 64;
+    const meta_end: usize = @as(usize, @intCast(off_meta)) + specs.len * @sizeOf(tfq5.Tfp5TensorMeta);
+    const off_scales: u64 = tfq5.align16K(@max(meta_end, tfq5.page_size));
+    const scales_len: usize = tfq5.align16K(@max(total_scales * 2, tfq5.page_size));
+    const off_su_sv: u64 = off_scales + scales_len;
+    const off_weights: u64 = off_su_sv;
+    const weights_len: usize = tfq5.align16K(@max(total_words * 4, tfq5.page_size));
+    const total_len: usize = @intCast(off_weights + weights_len);
+
+    const file_buf = try a.alloc(u8, total_len);
+    defer a.free(file_buf);
+    @memset(file_buf, 0);
+
+    const sc_all: []u16 = @as([*]u16, @ptrCast(@alignCast(file_buf.ptr + @as(usize, @intCast(off_scales)))))[0..total_scales];
+    const wt_all: []u32 = @as([*]u32, @ptrCast(@alignCast(file_buf.ptr + @as(usize, @intCast(off_weights)))))[0..total_words];
+    const rand = prng.random();
+
+    var sc_cur: usize = 0;
+    var wt_cur: usize = 0;
+    for (specs, 0..) |sp, idx| {
+        const n_sc: usize = @as(usize, sp.rows / 128) * @as(usize, sp.cols / 128);
+        const n_wt: usize = tfq5.tensorU32Words(sp.rows, sp.cols, sp.rate_x2);
+        const sc_bits: u16 = @bitCast(@as(f16, @floatCast(sp.scale)));
+        @memset(sc_all[sc_cur..][0..n_sc], sc_bits);
+        const wt_slice = wt_all[wt_cur..][0..n_wt];
+        for (wt_slice) |*w| w.* = rand.int(u32);
+
+        var meta = std.mem.zeroes(tfq5.Tfp5TensorMeta);
+        @memcpy(meta.name[0..sp.name.len], sp.name);
+        meta.R = sp.rows;
+        meta.C = sp.cols;
+        meta.orig_R = sp.rows;
+        meta.orig_C = sp.cols;
+        meta.rate_x2 = sp.rate_x2;
+        meta.sc_off = @intCast(sc_cur);
+        meta.su_off = tfq5.no_vec;
+        meta.sv_off = tfq5.no_vec;
+        meta.word_off = @intCast(wt_cur);
+        meta.word_count = @intCast(n_wt);
+        meta.weight_xxh64 = tfq5.xxh64(std.mem.sliceAsBytes(wt_slice), 0);
+
+        const m_off: usize = @as(usize, @intCast(off_meta)) + idx * @sizeOf(tfq5.Tfp5TensorMeta);
+        @memcpy(file_buf[m_off..][0..@sizeOf(tfq5.Tfp5TensorMeta)], std.mem.asBytes(&meta));
+        sc_cur += n_sc;
+        wt_cur += n_wt;
+    }
+
+    var hdr = tfq5.Tfp5Header{
+        .magic = tfq5.magic_tfp5,
+        .version = tfq5.format_version,
+        .num_tensors = @intCast(specs.len),
+        .flags = 0,
+        .off_meta = off_meta,
+        .off_scales = off_scales,
+        .off_su_sv = off_su_sv,
+        .off_weights = off_weights,
+        .total_scale_halfs = total_scales,
+        .total_weight_words = total_words,
+    };
+    @memcpy(file_buf[0..@sizeOf(tfq5.Tfp5Header)], std.mem.asBytes(&hdr));
+
+    const shard_path = try std.fs.path.join(a, &.{ dir_path, "dense.tffp5" });
+    defer a.free(shard_path);
+    const f = try std.Io.Dir.cwd().createFile(std.Options.debug_io, shard_path, .{});
+    defer f.close(std.Options.debug_io);
+    try f.writeStreamingAll(std.Options.debug_io, file_buf);
+}
 
 const TestTensorSpec = struct {
     name: []const u8,

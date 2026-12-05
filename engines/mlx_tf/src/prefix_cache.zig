@@ -65,11 +65,12 @@ pub const HybridPrefixCache = struct {
         var created: usize = 0;
         errdefer {
             for (0..created) |i| {
-                cps[i].state_buf.deinit();
-                cps[i].hist_buf.deinit();
-                if (cps[i].draft_k_buf) |b| b.deinit();
-                if (cps[i].draft_v_buf) |b| b.deinit();
+                m.ctx.freeBuffer(cps[i].state_buf);
+                m.ctx.freeBuffer(cps[i].hist_buf);
+                if (cps[i].draft_k_buf) |b| m.ctx.freeBuffer(b);
+                if (cps[i].draft_v_buf) |b| m.ctx.freeBuffer(b);
             }
+            m.ctx.commitResidency();
             a.free(cps);
         }
 
@@ -80,14 +81,14 @@ pub const HybridPrefixCache = struct {
 
         for (0..cap) |i| {
             const st = try m.ctx.allocBuffer(sb);
-            errdefer st.deinit();
+            errdefer m.ctx.freeBuffer(st);
             const hi = try m.ctx.allocBuffer(hb);
-            errdefer hi.deinit();
+            errdefer m.ctx.freeBuffer(hi);
             var dk: ?Buffer = null;
             var dv: ?Buffer = null;
             if (draft_total > 0) {
                 dk = try m.ctx.allocBuffer(draft_total);
-                errdefer if (dk) |b| b.deinit();
+                errdefer if (dk) |b| m.ctx.freeBuffer(b);
                 dv = try m.ctx.allocBuffer(draft_total);
             }
             cps[i] = .{
@@ -113,11 +114,12 @@ pub const HybridPrefixCache = struct {
     pub fn deinit(self: *HybridPrefixCache) void {
         self.live_tokens.deinit(self.a);
         for (self.checkpoints) |*cp| {
-            cp.state_buf.deinit();
-            cp.hist_buf.deinit();
-            if (cp.draft_k_buf) |b| b.deinit();
-            if (cp.draft_v_buf) |b| b.deinit();
+            self.m.ctx.freeBuffer(cp.state_buf);
+            self.m.ctx.freeBuffer(cp.hist_buf);
+            if (cp.draft_k_buf) |b| self.m.ctx.freeBuffer(b);
+            if (cp.draft_v_buf) |b| self.m.ctx.freeBuffer(b);
         }
+        self.m.ctx.commitResidency();
         self.a.free(self.checkpoints);
     }
 

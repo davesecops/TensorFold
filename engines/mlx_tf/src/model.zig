@@ -380,6 +380,8 @@ pub const Model = struct {
 
     pub const dispatchTfq5 = @import("model_linear.zig").Methods.dispatchTfq5;
 
+    pub const dispatchTfq5Verify = @import("model_linear.zig").Methods.dispatchTfq5Verify;
+
     pub const dispatchQkOpt = @import("model_qk.zig").Methods.dispatchQkOpt;
 
     pub fn dispatchQk4Opt(self: *const Model, enc: *mtl.Encoder, x: BufferRef, w: QkMatrix, sums: BufferRef, y: BufferRef, rows: u32, parts: u32, add_residual: bool) void {

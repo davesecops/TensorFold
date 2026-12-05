@@ -379,8 +379,9 @@ pub const Methods = struct {
     }
 
     pub fn deinit(self: *ErgoDsparkDrafter) void {
-        for (self.bufs.items) |b| b.deinit();
+        for (self.bufs.items) |b| self.ctx.freeBuffer(b);
         self.bufs.deinit(self.a);
+        self.ctx.commitResidency();
         self.p_embed.deinit();
         self.p_pack_taps.deinit();
         self.p_rms_norm.deinit();
@@ -401,7 +402,10 @@ pub const Methods = struct {
 
     pub fn allocBuf(self: *ErgoDsparkDrafter, len: usize) !Buffer {
         const b = try self.ctx.allocBuffer(@max(@as(usize, 256), len));
-        errdefer b.deinit();
+        errdefer {
+            self.ctx.freeBuffer(b);
+            self.ctx.commitResidency();
+        }
         try self.bufs.append(self.a, b);
         return b;
     }
