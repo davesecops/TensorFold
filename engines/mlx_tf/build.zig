@@ -5,6 +5,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+    const force_simd = b.option(bool, "force-simd", "Force Metal 3.1 SIMD fallback in Ergo-dspark tests") orelse false;
+    const test_opts = b.addOptions();
+    test_opts.addOption(bool, "force_simd", force_simd);
 
     const shaders_mod = b.createModule(.{
         .root_source_file = b.path("kernels/embed.zig"),
@@ -93,4 +96,26 @@ pub fn build(b: *std.Build) void {
     test_ergo_mod.linkFramework("Foundation", .{});
     const test_ergo = b.addTest(.{ .root_module = test_ergo_mod });
     test_step.dependOn(&b.addRunArtifact(test_ergo).step);
+
+    const test_dspark_mod = b.createModule(.{
+        .root_source_file = b.path("src/ergo_dspark.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+            .{ .name = "test_options", .module = test_opts.createModule() },
+        },
+    });
+    test_dspark_mod.linkSystemLibrary("objc", .{});
+    test_dspark_mod.linkFramework("Metal", .{});
+    test_dspark_mod.linkFramework("Foundation", .{});
+    test_dspark_mod.linkFramework("ImageIO", .{});
+    test_dspark_mod.linkFramework("CoreGraphics", .{});
+    test_dspark_mod.linkFramework("CoreFoundation", .{});
+    const test_dspark = b.addTest(.{ .root_module = test_dspark_mod });
+    const run_dspark = b.addRunArtifact(test_dspark);
+    if (force_simd) run_dspark.has_side_effects = true;
+    test_step.dependOn(&run_dspark.step);
+    b.step("test-dspark", "Run Ergo-dspark unit, GPU, and QA regression tests").dependOn(&run_dspark.step);
 }

@@ -30,6 +30,7 @@ pub const CrossModelDecoder = struct {
     snap_hist_buf: Buffer,
     state_bytes: usize,
     hist_bytes: usize,
+    res_scratch: samp_mod.ResidualScratch = .{},
 
     pub fn init(a: std.mem.Allocator, target: *Model, draft: *Model, draft_steps: usize) !CrossModelDecoder {
         const k = @max(1, @min(draft_steps, max_k));
@@ -55,6 +56,7 @@ pub const CrossModelDecoder = struct {
     }
 
     pub fn deinit(self: *CrossModelDecoder) void {
+        self.res_scratch.deinit(self.a);
         self.suffix.deinit();
         self.snap_state_buf.deinit();
         self.snap_hist_buf.deinit();
@@ -410,7 +412,7 @@ pub const CrossModelDecoder = struct {
                 const cand = row_tokens[i + 1];
                 const px = p_dist.probOf(cand);
                 const qx = q_dists[i].probOf(cand);
-                const accept = (qx > 0.0) and (px >= qx or rng.nextF32() * qx < px);
+                const accept = (qx > 0.0) and (px >= qx or rng.nextF64() * qx < px);
 
                 if (accept) {
                     if (stop_on_eos and t.c.isEos(cand)) {
@@ -427,7 +429,7 @@ pub const CrossModelDecoder = struct {
                         break;
                     }
                 } else {
-                    const corr = samp_mod.sampleResidual(&p_dist, &q_dists[i], &rng);
+                    const corr = try samp_mod.sampleResidualWithScratch(self.a, &self.res_scratch, &p_dist, &q_dists[i], &rng);
                     if (stop_on_eos and t.c.isEos(corr)) {
                         hit_eos = true;
                         break;

@@ -12,6 +12,7 @@ const model_mod = @import("model.zig");
 const tok_mod = @import("tokenizer.zig");
 const spec_mod = @import("speculate.zig");
 const draft_mod = @import("drafter.zig");
+const ergo_dspark_mod = @import("ergo_dspark.zig");
 const cross_mod = @import("cross_draft.zig");
 const samp_mod = @import("sampler.zig");
 const batch_mod = @import("batch.zig");
@@ -52,7 +53,7 @@ const TCP_NODELAY: c_int = 1;
 const SIGPIPE: c_int = 13;
 const SIG_IGN: usize = 1;
 
-pub const DraftKind = enum { none, dflash2, cross_model };
+pub const DraftKind = enum { none, dflash2, cross_model, ergo_dspark };
 
 pub const StopMatcher = struct {
     stops: [8][]const u8 = undefined,
@@ -109,6 +110,7 @@ pub const ServerEngine = struct {
     model_name: []const u8,
     draft_kind: DraftKind = .none,
     dflash_dec: ?*draft_mod.HybridDFlashDecoder = null,
+    ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder = null,
     cross_dec: ?*cross_mod.CrossModelDecoder = null,
     copy_dec: spec_mod.AdaptiveSpecDecoder,
     prefix_cache: ?pcache_mod.HybridPrefixCache = null,
@@ -117,6 +119,33 @@ pub const ServerEngine = struct {
     max_streams: usize = 16,
     max_suffix: u32 = 2048,
 
+    /// Parse `--prompt-cache-gib` as a finite non-negative GiB budget (0 disables the prefix cache).
+    pub fn parsePromptCacheGib(raw: []const u8) !f64 {
+        const val = std.fmt.parseFloat(f64, raw) catch return error.InvalidPromptCacheGib;
+        if (!std.math.isFinite(val) or val < 0.0) return error.InvalidPromptCacheGib;
+        return val;
+    }
+
+    /// Convert a validated non-negative GiB budget to an exact floor byte cap without float overflow.
+    pub fn promptCacheGibToBytes(gib: f64) !u64 {
+        if (!std.math.isFinite(gib) or gib < 0.0) return error.InvalidPromptCacheGib;
+        if (gib == 0.0) return 0;
+        const bytes_f = @floor(gib * (1024.0 * 1024.0 * 1024.0));
+        const max_u64_f: f64 = @floatFromInt(std.math.maxInt(u64));
+        if (bytes_f >= max_u64_f) return std.math.maxInt(u64);
+        return @intFromFloat(bytes_f);
+    }
+
+    /// Parse `--prompt-cache-gib` directly into an exact integer byte cap.
+    pub fn parsePromptCacheBudgetBytes(raw: []const u8) !u64 {
+        return promptCacheGibToBytes(try parsePromptCacheGib(raw));
+    }
+
+    /// Total GPU checkpoint bytes currently allocated by this server's prefix cache (0 when disabled).
+    pub fn promptCacheAllocatedBytes(self: *const ServerEngine) u64 {
+        return if (self.prefix_cache) |*pc| pc.allocatedBytes() else 0;
+    }
+
     pub fn init(
         a: std.mem.Allocator,
         ctx: *mtl.Context,
@@ -124,21 +153,63 @@ pub const ServerEngine = struct {
         tok: *Tokenizer,
         model_name: []const u8,
         dflash_dec: ?*draft_mod.HybridDFlashDecoder,
+        ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder,
         cross_dec: ?*cross_mod.CrossModelDecoder,
         vision: ?*vision_mod.VisionEncoder,
         max_streams: usize,
+    ) !ServerEngine {
+        return initWithCache(a, ctx, model, tok, model_name, dflash_dec, ergo_dspark_dec, cross_dec, vision, max_streams, null);
+    }
+
+    /// Initialize the HTTP server with an optional explicit prefix-cache byte cap (`null` = default, `0` = off).
+    pub fn initWithCache(
+        a: std.mem.Allocator,
+        ctx: *mtl.Context,
+        model: *Model,
+        tok: *Tokenizer,
+        model_name: []const u8,
+        dflash_dec: ?*draft_mod.HybridDFlashDecoder,
+        ergo_dspark_dec: ?*ergo_dspark_mod.ErgoDsparkDecoder,
+        cross_dec: ?*cross_mod.CrossModelDecoder,
+        vision: ?*vision_mod.VisionEncoder,
+        max_streams: usize,
+        prompt_cache_budget_bytes: ?u64,
     ) !ServerEngine {
         var im_end_id: u32 = 0;
         if (tok.encode(a, tok.turnEndToken())) |ids| {
             defer a.free(ids);
             if (ids.len == 1) im_end_id = ids[0];
         } else |_| {}
+        if (im_end_id == 0 and model.c.arch == .ergo) {
+            if (tok.encode(a, "<ctrl100>")) |ids| {
+                defer a.free(ids);
+                if (ids.len == 1) im_end_id = ids[0];
+            } else |_| {}
+        }
 
-        const cache_slots: usize = if (model.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
-        const pcache: ?pcache_mod.HybridPrefixCache = if (model.c.arch == .nemotron_h or model.c.arch == .ergo)
+        const default_slots: usize = if (model.c.arch == .ergo) 2 else if (model.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
+        const dspark_dr: ?*ergo_dspark_mod.ErgoDsparkDrafter = if (ergo_dspark_dec) |ed| ed.drafter else null;
+        const fit_slots: usize = if (model.c.arch == .nemotron_h)
+            0
+        else
+            (pcache_mod.HybridPrefixCache.slotsForBudget(model, dspark_dr, default_slots, prompt_cache_budget_bytes) catch 0);
+        if (!@import("builtin").is_test and fit_slots == 0 and model.c.arch != .nemotron_h) {
+            if (prompt_cache_budget_bytes) |cap_b| {
+                if (cap_b > 0) {
+                    const per_slot = pcache_mod.HybridPrefixCache.slotBytes(model, dspark_dr) catch 0;
+                    std.debug.print("Prompt cache disabled: budget {d} B is below minimum {d} B ({d} slots)\n", .{
+                        cap_b, per_slot *| pcache_mod.HybridPrefixCache.min_slots, pcache_mod.HybridPrefixCache.min_slots,
+                    });
+                }
+            }
+        }
+        var pcache: ?pcache_mod.HybridPrefixCache = if (fit_slots == 0)
             null
         else
-            (pcache_mod.HybridPrefixCache.init(a, model, cache_slots, im_end_id) catch null);
+            (pcache_mod.HybridPrefixCache.initWithDraftBudget(a, model, dspark_dr, fit_slots, prompt_cache_budget_bytes, im_end_id) catch null);
+        errdefer if (pcache) |*pc| pc.deinit();
+
+        const copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127);
 
         return .{
             .a = a,
@@ -146,10 +217,11 @@ pub const ServerEngine = struct {
             .model = model,
             .tok = tok,
             .model_name = model_name,
-            .draft_kind = if (dflash_dec != null) .dflash2 else if (cross_dec != null) .cross_model else .none,
+            .draft_kind = if (ergo_dspark_dec != null) .ergo_dspark else if (dflash_dec != null) .dflash2 else if (cross_dec != null) .cross_model else .none,
             .dflash_dec = dflash_dec,
+            .ergo_dspark_dec = ergo_dspark_dec,
             .cross_dec = cross_dec,
-            .copy_dec = try spec_mod.AdaptiveSpecDecoder.init(a, 127),
+            .copy_dec = copy_dec,
             .prefix_cache = pcache,
             .vision = vision,
             .max_streams = @max(1, @min(max_streams, batch_mod.max_streams)),
@@ -212,8 +284,8 @@ pub const ServerEngine = struct {
         if (bind(srv_fd, &addr, @sizeOf(SockAddrIn)) < 0) return error.BindFailed;
         if (listen(srv_fd, 64) < 0) return error.ListenFailed;
 
-        std.debug.print("TensorFold mlx_tf HTTP server listening on http://{s}:{d} (model={s}, arch={s}, chat={s}, vision={}, draft={s}, m5_tensor_ops={}, max_context={d}, max_streams={d})\n", .{
-            host, port, self.model_name, self.arch(), @tagName(self.tok.chat_style), self.vision != null, @tagName(self.draft_kind), self.tensorOps(), self.maxContext(), self.max_streams,
+        std.debug.print("TensorFold mlx_tf HTTP server listening on http://{s}:{d} (model={s}, arch={s}, chat={s}, vision={}, draft={s}, m5_tensor_ops={}, max_context={d}, max_streams={d}, prompt_cache_bytes={d})\n", .{
+            host, port, self.model_name, self.arch(), @tagName(self.tok.chat_style), self.vision != null, @tagName(self.draft_kind), self.tensorOps(), self.maxContext(), self.max_streams, self.promptCacheAllocatedBytes(),
         });
 
         while (true) {

@@ -20,6 +20,7 @@ const model_mod = @import("model.zig");
 const tok_mod = @import("tokenizer.zig");
 const spec_mod = @import("speculate.zig");
 const draft_mod = @import("drafter.zig");
+const ergo_dspark_mod = @import("ergo_dspark.zig");
 const cross_mod = @import("cross_draft.zig");
 const samp_mod = @import("sampler.zig");
 const batch_mod = @import("batch.zig");
@@ -44,6 +45,7 @@ const cmdWaveBench = main_bench.cmdWaveBench;
 const cmdCacheBench = main_bench.cmdCacheBench;
 const cmdRoofline = main_bench.cmdRoofline;
 const cmdDflashCheck = main_draft_check.cmdDflashCheck;
+const cmdDsparkCheck = main_draft_check.cmdDsparkCheck;
 const cmdCrossCheck = main_draft_check.cmdCrossCheck;
 const cmdVerify = main_check.cmdVerify;
 const cmdGolden = main_check.cmdGolden;
@@ -58,7 +60,7 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 
 pub const version_str = "0.4.0";
 
-fn writeStdout(bytes: []const u8) void {
+pub fn writeStdout(bytes: []const u8) void {
     var off: usize = 0;
     while (off < bytes.len) {
         const n = write(1, bytes.ptr + off, bytes.len - off);
@@ -154,6 +156,12 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
         return cmdDflashCheck(a, &ctx, model_dir, args[3]);
+    } else if (std.mem.eql(u8, cmd, "dspark-check")) {
+        if (args.len < 4) {
+            std.debug.print("usage: mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-conf-thresh F] [--draft-max-gamma N]\n", .{});
+            return 2;
+        }
+        return cmdDsparkCheck(a, &ctx, model_dir, args[3], args[4..]);
     } else if (std.mem.eql(u8, cmd, "timeline")) {
         return cmdTimeline(a, &ctx, model_dir, args[3..]);
     }
@@ -171,11 +179,11 @@ fn printUsage() void {
         \\  mlx_tf convert      SRC_DIR DST_DIR [--format tfq|affine] [--bits 2..8] [--group-size 32|64|128]
         \\                      [--profile 3b|3.5b|4b|5b] [--head-bits 3|4|5] [--keep-head-bf16]
         \\  mlx_tf generate     MODEL_DIR --prompt "..." [--image PATH ...] [--max-tokens N] [--max-context N]
-        \\                      [--draft DFLASH] [--cross-draft DRAFT] [--temp F] [--top-p F] [--top-k N] [--min-p F]
-        \\                      [--seed N] [--no-chat] [--think] [--no-spec] [--bf16] [--force-simd]
+        \\                      [--draft DFLASH|DSPARK] [--draft-conf-thresh F] [--draft-max-gamma N] [--cross-draft DRAFT]
+        \\                      [--temp F] [--top-p F] [--top-k N] [--min-p F] [--seed N] [--no-chat] [--think] [--no-spec] [--bf16] [--force-simd]
         \\  mlx_tf serve        MODEL_DIR [--host 127.0.0.1] [--port 8080] [--name NAME] [--max-context 8192]
-        \\                      [--max-streams 16] [--draft DFLASH] [--cross-draft DRAFT] [--bf16] [--force-simd]
-        \\  mlx_tf bench        MODEL_DIR [--prompt-len N] [--tokens N] [--warmup N] [--no-qmv] [--no-fused] [--bf16] [--force-simd]
+        \\                      [--max-streams 16] [--draft DFLASH|DSPARK] [--draft-conf-thresh F] [--draft-max-gamma N] [--cross-draft DRAFT] [--bf16] [--force-simd]
+        \\  mlx_tf bench        MODEL_DIR [--prompt-len N] [--tokens N] [--warmup N] [--draft DSPARK] [--draft-conf-thresh F] [--draft-max-gamma N] [--no-qmv] [--no-fused] [--bf16] [--force-simd]
         \\  mlx_tf roofline     MODEL_DIR [--tokens 64] [--prefill 512]
         \\  mlx_tf wave-bench   MODEL_DIR [--streams 16] [--tokens 128]
         \\  mlx_tf cache-bench  MODEL_DIR [--repeats 12]
@@ -186,6 +194,7 @@ fn printUsage() void {
         \\  mlx_tf spec-check   MODEL_DIR [--force-simd]
         \\  mlx_tf cross-check  TARGET_DIR DRAFT_DIR [--k 5]
         \\  mlx_tf dflash-check TARGET_DIR DRAFTER_DIR
+        \\  mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-conf-thresh F] [--draft-max-gamma N]
         \\  mlx_tf timeline     MODEL_DIR
         \\  mlx_tf --version | --help
         \\
@@ -228,7 +237,7 @@ fn cmdInspect(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8) !u
     return 0;
 }
 
-fn streamTokCb(raw_ctx: ?*anyopaque, tok_id: u32) void {
+pub fn streamTokCb(raw_ctx: ?*anyopaque, tok_id: u32) void {
     const tok: *const Tokenizer = @ptrCast(@alignCast(raw_ctx.?));
     writeStdout(tok.decodeToken(tok_id));
 }
@@ -237,6 +246,8 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
     var prompt: []const u8 = "Explain how a GPU tensor core multiplies two matrices in clear, concise technical terms.";
     var max_tokens: usize = 256;
     var max_context: u32 = 8192;
+    var draft_conf_thresh: f32 = 0.0;
+    var draft_max_gamma: usize = ergo_dspark_mod.max_block_size;
     var use_chat = true;
     var think = false;
     var use_spec = true;
@@ -263,6 +274,12 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         } else if ((std.mem.eql(u8, rest[i], "--draft") or std.mem.eql(u8, rest[i], "-d")) and i + 1 < rest.len) {
             i += 1;
             draft_dir = rest[i];
+        } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
+            i += 1;
+            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
+            i += 1;
+            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--cross-draft") and i + 1 < rest.len) {
             i += 1;
             cross_draft_dir = rest[i];
@@ -293,7 +310,9 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
     const t0 = nowMs();
     var tok = try Tokenizer.load(a, model_dir);
     defer tok.deinit();
-    var m = try Model.init(a, ctx, model_dir, .{ .max_context = max_context, .capture_taps = (draft_dir != null and sp.temperature <= 1e-6 and image_paths.items.len == 0) });
+    const is_dspark = if (draft_dir) |ddir| ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir) else false;
+    const need_taps = draft_dir != null and image_paths.items.len == 0 and (sp.temperature <= 1e-6 or is_dspark);
+    var m = try Model.init(a, ctx, model_dir, .{ .max_context = max_context, .capture_taps = need_taps });
     defer m.deinit();
 
     if (image_paths.items.len > 0) {
@@ -389,6 +408,12 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         return 0;
     }
 
+    if (draft_dir) |ddir| {
+        if (m.c.arch == .ergo or is_dspark) {
+            return main_draft_check.runGenerateErgoDspark(a, ctx, &m, &tok, ddir, prompt_ids, max_tokens, max_context, sp, draft_conf_thresh, draft_max_gamma, t0);
+        }
+    }
+
     if (sp.temperature <= 1e-6) {
         if (draft_dir) |ddir| {
             var dr = try draft_mod.Drafter.init(a, ctx, &m, ddir);
@@ -470,6 +495,9 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
     var cross_draft_dir: ?[]const u8 = null;
     var max_streams: usize = 16;
     var max_context: u32 = 8192;
+    var draft_conf_thresh: f32 = 0.0;
+    var draft_max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var prompt_cache_budget_bytes: ?u64 = null;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -485,6 +513,12 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
         } else if ((std.mem.eql(u8, rest[i], "--draft") or std.mem.eql(u8, rest[i], "-d")) and i + 1 < rest.len) {
             i += 1;
             draft_dir = rest[i];
+        } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
+            i += 1;
+            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
+            i += 1;
+            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         } else if (std.mem.eql(u8, rest[i], "--cross-draft") and i + 1 < rest.len) {
             i += 1;
             cross_draft_dir = rest[i];
@@ -494,6 +528,10 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
         } else if (std.mem.eql(u8, rest[i], "--max-context") and i + 1 < rest.len) {
             i += 1;
             max_context = try std.fmt.parseInt(u32, rest[i], 10);
+        } else if (std.mem.eql(u8, rest[i], "--prompt-cache-gib")) {
+            if (i + 1 >= rest.len) return error.InvalidPromptCacheGib;
+            i += 1;
+            prompt_cache_budget_bytes = try srv_mod.ServerEngine.parsePromptCacheBudgetBytes(rest[i]);
         }
     }
 
@@ -505,19 +543,30 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
 
     var dr: ?draft_mod.Drafter = null;
     var dr_dec: ?draft_mod.HybridDFlashDecoder = null;
+    var ergo_dr: ?ergo_dspark_mod.ErgoDsparkDrafter = null;
+    var ergo_dec: ?ergo_dspark_mod.ErgoDsparkDecoder = null;
     var cross_m: ?Model = null;
     var cross_dec: ?cross_mod.CrossModelDecoder = null;
 
     defer {
         if (dr_dec) |*x| x.deinit();
         if (dr) |*x| x.deinit();
+        if (ergo_dec) |*x| x.deinit();
+        if (ergo_dr) |*x| x.deinit();
         if (cross_dec) |*x| x.deinit();
         if (cross_m) |*x| x.deinit();
     }
 
     if (draft_dir) |dd| {
-        dr = try draft_mod.Drafter.init(a, ctx, &m, dd);
-        dr_dec = try draft_mod.HybridDFlashDecoder.init(a, &dr.?, 15);
+        if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, dd)) {
+            ergo_dr = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, dd, max_context);
+            ergo_dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, &m, &ergo_dr.?);
+            ergo_dec.?.draft_conf_thresh = draft_conf_thresh;
+            ergo_dec.?.draft_max_gamma = draft_max_gamma;
+        } else {
+            dr = try draft_mod.Drafter.init(a, ctx, &m, dd);
+            dr_dec = try draft_mod.HybridDFlashDecoder.init(a, &dr.?, 15);
+        }
     } else if (cross_draft_dir) |cd| {
         cross_m = try Model.init(a, ctx, cd, .{ .max_context = max_context });
         cross_dec = try cross_mod.CrossModelDecoder.init(a, &m, &cross_m.?, 5);
@@ -531,9 +580,10 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
     });
 
     const dd_ptr: ?*draft_mod.HybridDFlashDecoder = if (dr_dec) |*x| x else null;
+    const ed_ptr: ?*ergo_dspark_mod.ErgoDsparkDecoder = if (ergo_dec) |*x| x else null;
     const cd_ptr: ?*cross_mod.CrossModelDecoder = if (cross_dec) |*x| x else null;
     const ve_ptr: ?*vision_mod.VisionEncoder = if (ve) |*v| v else null;
-    var srv = try srv_mod.ServerEngine.init(a, ctx, &m, &tok, model_name, dd_ptr, cd_ptr, ve_ptr, max_streams);
+    var srv = try srv_mod.ServerEngine.initWithCache(a, ctx, &m, &tok, model_name, dd_ptr, ed_ptr, cd_ptr, ve_ptr, max_streams, prompt_cache_budget_bytes);
     defer srv.deinit();
     try srv.serveHost(host, port);
     return 0;

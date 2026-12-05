@@ -1,17 +1,46 @@
 //! model: executeErgo in their own module.
 const owner_mod = @import("model.zig");
 const ArgmaxParams = owner_mod.ArgmaxParams;
+const BufferRef = owner_mod.BufferRef;
 const ErgoAttnParams = owner_mod.ErgoAttnParams;
 const ErgoEmbedParams = owner_mod.ErgoEmbedParams;
 const ErgoExpertCombineParams = owner_mod.ErgoExpertCombineParams;
 const ErgoQkRopeParams = owner_mod.ErgoQkRopeParams;
 const ErgoResidualNormParams = owner_mod.ErgoResidualNormParams;
 const ErgoRouterParams = owner_mod.ErgoRouterParams;
+const LinearWeight = owner_mod.LinearWeight;
 const Model = owner_mod.Model;
 const Tfq5MoeParams = owner_mod.Tfq5MoeParams;
 const ergo_mod = owner_mod.ergo_mod;
+const mtl = owner_mod.mtl;
 const nowMs = owner_mod.nowMs;
 const dispatchQk = owner_mod.Model.dispatchQk;
+
+fn dispatchErgoLinear(
+    self: *const Model,
+    enc: *mtl.Encoder,
+    x: BufferRef,
+    w: LinearWeight,
+    sums: BufferRef,
+    y: BufferRef,
+    rows: u32,
+    use_verify_mvm: bool,
+) void {
+    if (use_verify_mvm and rows >= 2) {
+        switch (w) {
+            .bf16 => |m| if (rows <= 9) {
+                self.dispatchBf16Verify(enc, x, m, y, m.k, m.n, rows, false);
+                return;
+            },
+            .tfq5 => |m| {
+                self.dispatchTfq5Verify(enc, x, m, y, m.orig_k, m.orig_n, rows, false);
+                return;
+            },
+            else => {},
+        }
+    }
+    self.dispatchQk(enc, x, w, sums, y, rows, 1);
+}
 
 pub const Methods = struct {
     pub fn executeErgo(
@@ -57,20 +86,8 @@ pub const Methods = struct {
         for (0..c.num_layers) |li| {
             const el = self.w.layers[li].ergo;
 
-            if (self.taps_buf) |tbuf| { // optional Ergo-dspark aux capture: bf16(residual) before layer l
-                if (tap_cursor < ergo_mod.dspark_target_layers.len and li == ergo_mod.dspark_target_layers[tap_cursor]) {
-                    const cnt: u32 = rows * H;
-                    enc.setPipeline(ep.f32_to_bf16);
-                    enc.setBuffer(self.ergo_res_buf, 0, 0);
-                    enc.setBuffer(tbuf, tap_cursor * self.taps_layer_stride, 1);
-                    enc.setValue(cnt, 2);
-                    enc.dispatchThreads(.{ .width = cnt, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-                    tap_cursor += 1;
-                }
-            }
-
             // 2a. ErgoAttention: wqkv -> QK RMSNorm + Interleaved RoPE (local) / NoPE (global) -> Flash GQA -> wo
-            self.dispatchQk(&enc, self.normed_buf.view(0), el.wqkv, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, 1);
+            dispatchErgoLinear(self, &enc, self.normed_buf.view(0), el.wqkv, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, all_row_logits);
             enc.barrier();
 
             const k_ref = if (el.is_local)
@@ -125,7 +142,7 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = c.num_heads, .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             enc.barrier();
 
-            self.dispatchQk(&enc, self.act_buf.view(0), el.wo, self.sums_buf.view(0), self.delta_buf.view(0), rows, 1);
+            dispatchErgoLinear(self, &enc, self.act_buf.view(0), el.wo, self.sums_buf.view(0), self.delta_buf.view(0), rows, all_row_logits);
             enc.barrier();
 
             // 2b. Fused Sublayer Boundary 1 (post_attention_norm -> spherical residual -> ffn_norm)
@@ -150,7 +167,7 @@ pub const Methods = struct {
 
             // 2c. Feed-Forward (L00 Dense ReLU^2 or L01..L63 TFQ5 2-proj MoE + BF16 Shared Expert)
             if (!el.is_moe) {
-                self.dispatchQk(&enc, self.normed_buf.view(0), el.dense_up, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, 1);
+                dispatchErgoLinear(self, &enc, self.normed_buf.view(0), el.dense_up, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, all_row_logits);
                 enc.barrier();
 
                 const cnt: u32 = rows * @as(u32, @intCast(c.first_dense_intermediate_size));
@@ -161,7 +178,7 @@ pub const Methods = struct {
                 enc.dispatchThreads(.{ .width = cnt, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
                 enc.barrier();
 
-                self.dispatchQk(&enc, self.proj_big_buf.view(0), el.dense_down, self.sums_buf.view(0), self.delta_buf.view(0), rows, 1);
+                dispatchErgoLinear(self, &enc, self.proj_big_buf.view(0), el.dense_down, self.sums_buf.view(0), self.delta_buf.view(0), rows, all_row_logits);
                 enc.barrier();
             } else {
                 enc.setPipeline(ep.router); // router: FP32 logits, sigmoid + bias top-8, scaled by 2*sqrt(2)
@@ -251,7 +268,7 @@ pub const Methods = struct {
                 }
 
                 // Shared Expert (BF16, transposed on load): shared_up -> ReLU^2 -> shared_down
-                self.dispatchQk(&enc, self.normed_buf.view(0), el.shared_up, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, 1);
+                dispatchErgoLinear(self, &enc, self.normed_buf.view(0), el.shared_up, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, all_row_logits);
                 enc.barrier();
 
                 const sh_cnt: u32 = rows * @as(u32, @intCast(c.moe_shared_intermediate_size));
@@ -262,7 +279,7 @@ pub const Methods = struct {
                 enc.dispatchThreads(.{ .width = sh_cnt, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
                 enc.barrier();
 
-                self.dispatchQk(&enc, self.proj_big_buf.view(0), el.shared_down, self.sums_buf.view(0), self.moe_shared_out_buf.view(0), rows, 1);
+                dispatchErgoLinear(self, &enc, self.proj_big_buf.view(0), el.shared_down, self.sums_buf.view(0), self.moe_shared_out_buf.view(0), rows, all_row_logits);
                 enc.barrier();
             }
 
@@ -288,6 +305,20 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();
 
+            // Optional Ergo-dspark aux capture: post-FFN residual cast to BF16 (zero-cost when taps_buf == null).
+            if (self.taps_buf) |tbuf| {
+                if (tap_cursor < self.ergo_tap_layers.len and li == self.ergo_tap_layers[tap_cursor]) {
+                    const cnt: u32 = rows * H;
+                    enc.setPipeline(ep.f32_to_bf16);
+                    enc.setBuffer(self.ergo_res_buf, 0, 0);
+                    enc.setBuffer(tbuf, tap_cursor * self.taps_layer_stride, 1);
+                    enc.setValue(cnt, 2);
+                    enc.dispatchThreads(.{ .width = cnt, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                    enc.barrier();
+                    tap_cursor += 1;
+                }
+            }
+
             if ((li + 1) % commit_every == 0 and li + 1 < c.num_layers) {
                 enc.updateFence(self.fence);
                 enc.end();
@@ -302,7 +333,7 @@ pub const Methods = struct {
         if (want_logits) {
             const logit_rows: u32 = if (all_row_logits) rows else 1;
             const h_in_off: usize = if (all_row_logits) 0 else @as(usize, rows - 1) * c.hidden_size * 2;
-            self.dispatchQk(&enc, self.normed_buf.view(h_in_off), self.w.lm_head, self.sums_buf.view(0), self.logits_buf.view(0), logit_rows, 1);
+            dispatchErgoLinear(self, &enc, self.normed_buf.view(h_in_off), self.w.lm_head, self.sums_buf.view(0), self.logits_buf.view(0), logit_rows, all_row_logits);
             enc.barrier();
 
             const chunks: u32 = @intCast((c.vocab_size + 1023) / 1024);

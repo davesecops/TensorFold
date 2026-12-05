@@ -130,20 +130,47 @@ pub const ErgoPipes = struct {
     expert_combine_bf16: Pipeline,
     expert_combine_f32: Pipeline,
     f32_to_bf16: Pipeline,
+    kv_compact_gather_ring: Pipeline,
+    kv_compact_scatter_ring: Pipeline,
 
     pub fn compile(ctx: *mtl.Context) !ErgoPipes {
         const lib = try ctx.compileSource(shaders.ergo, .precise);
+        errdefer lib.deinit();
+        const embed_norm = try ctx.makePipeline(lib, "ergo_embed_norm_f32_bf16");
+        errdefer embed_norm.deinit();
+        const residual_norm = try ctx.makePipeline(lib, "ergo_residual_norm_f32_bf16");
+        errdefer residual_norm.deinit();
+        const qk_norm_rope = try ctx.makePipeline(lib, "ergo_qk_norm_interleaved_rope");
+        errdefer qk_norm_rope.deinit();
+        const flash_attn = try ctx.makePipeline(lib, "ergo_flash_attn");
+        errdefer flash_attn.deinit();
+        const router = try ctx.makePipeline(lib, "ergo_sigmoid_topk_router");
+        errdefer router.deinit();
+        const relu2 = try ctx.makePipeline(lib, "ergo_relu2_bf16");
+        errdefer relu2.deinit();
+        const expert_combine_bf16 = try ctx.makePipeline(lib, "ergo_expert_rmsnorm_weighted_sum");
+        errdefer expert_combine_bf16.deinit();
+        const expert_combine_f32 = try ctx.makePipeline(lib, "ergo_expert_rmsnorm_weighted_sum_f32");
+        errdefer expert_combine_f32.deinit();
+        const f32_to_bf16 = try ctx.makePipeline(lib, "ergo_f32_to_bf16");
+        errdefer f32_to_bf16.deinit();
+        const kv_compact_gather_ring = try ctx.makePipeline(lib, "ergo_kv_compact_gather_ring");
+        errdefer kv_compact_gather_ring.deinit();
+        const kv_compact_scatter_ring = try ctx.makePipeline(lib, "ergo_kv_compact_scatter_ring");
+        errdefer kv_compact_scatter_ring.deinit();
         return .{
             .lib = lib,
-            .embed_norm = try ctx.makePipeline(lib, "ergo_embed_norm_f32_bf16"),
-            .residual_norm = try ctx.makePipeline(lib, "ergo_residual_norm_f32_bf16"),
-            .qk_norm_rope = try ctx.makePipeline(lib, "ergo_qk_norm_interleaved_rope"),
-            .flash_attn = try ctx.makePipeline(lib, "ergo_flash_attn"),
-            .router = try ctx.makePipeline(lib, "ergo_sigmoid_topk_router"),
-            .relu2 = try ctx.makePipeline(lib, "ergo_relu2_bf16"),
-            .expert_combine_bf16 = try ctx.makePipeline(lib, "ergo_expert_rmsnorm_weighted_sum"),
-            .expert_combine_f32 = try ctx.makePipeline(lib, "ergo_expert_rmsnorm_weighted_sum_f32"),
-            .f32_to_bf16 = try ctx.makePipeline(lib, "ergo_f32_to_bf16"),
+            .embed_norm = embed_norm,
+            .residual_norm = residual_norm,
+            .qk_norm_rope = qk_norm_rope,
+            .flash_attn = flash_attn,
+            .router = router,
+            .relu2 = relu2,
+            .expert_combine_bf16 = expert_combine_bf16,
+            .expert_combine_f32 = expert_combine_f32,
+            .f32_to_bf16 = f32_to_bf16,
+            .kv_compact_gather_ring = kv_compact_gather_ring,
+            .kv_compact_scatter_ring = kv_compact_scatter_ring,
         };
     }
 
@@ -157,6 +184,8 @@ pub const ErgoPipes = struct {
         self.expert_combine_bf16.deinit();
         self.expert_combine_f32.deinit();
         self.f32_to_bf16.deinit();
+        self.kv_compact_gather_ring.deinit();
+        self.kv_compact_scatter_ring.deinit();
         self.lib.deinit();
     }
 };

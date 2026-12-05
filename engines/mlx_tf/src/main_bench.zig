@@ -1,8 +1,11 @@
 //! Benchmark subcommands: decode/prefill bench, wave bench, cache bench and the roofline.
 const main_mod = @import("main.zig");
 const batch_mod = @import("batch.zig");
+const ergo_dspark_mod = @import("ergo_dspark.zig");
+const main_draft_check = @import("main_draft_check.zig");
 const mtl = @import("metal4.zig");
 const pcache_mod = @import("prefix_cache.zig");
+const samp_mod = @import("sampler.zig");
 const std = @import("std");
 const weights = @import("weights.zig");
 const Model = main_mod.Model;
@@ -14,6 +17,10 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
     var gen_tokens: usize = 128;
     var warmup: usize = 16;
     var sweep_apis = false;
+    var draft_dir: ?[]const u8 = null;
+    var draft_conf_thresh: f32 = 0.0;
+    var draft_max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var sp = samp_mod.SamplingParams{};
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -26,6 +33,30 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
         } else if (std.mem.eql(u8, rest[i], "--warmup") and i + 1 < rest.len) {
             i += 1;
             warmup = try std.fmt.parseInt(usize, rest[i], 10);
+        } else if ((std.mem.eql(u8, rest[i], "--draft") or std.mem.eql(u8, rest[i], "-d")) and i + 1 < rest.len) {
+            i += 1;
+            draft_dir = rest[i];
+        } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
+            i += 1;
+            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
+            i += 1;
+            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
+        } else if ((std.mem.eql(u8, rest[i], "--temp") or std.mem.eql(u8, rest[i], "--temperature")) and i + 1 < rest.len) {
+            i += 1;
+            sp.temperature = try std.fmt.parseFloat(f32, rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--top-p") and i + 1 < rest.len) {
+            i += 1;
+            sp.top_p = try std.fmt.parseFloat(f32, rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--top-k") and i + 1 < rest.len) {
+            i += 1;
+            sp.top_k = try std.fmt.parseInt(u32, rest[i], 10);
+        } else if (std.mem.eql(u8, rest[i], "--min-p") and i + 1 < rest.len) {
+            i += 1;
+            sp.min_p = try std.fmt.parseFloat(f32, rest[i]);
+        } else if (std.mem.eql(u8, rest[i], "--seed") and i + 1 < rest.len) {
+            i += 1;
+            sp.seed = try std.fmt.parseInt(u64, rest[i], 10);
         } else if (std.mem.eql(u8, rest[i], "--sweep-apis")) {
             sweep_apis = true;
         } else if (std.mem.eql(u8, rest[i], "--no-qmv")) {
@@ -35,12 +66,19 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
         }
     }
 
-    var m = try Model.init(a, ctx, model_dir, .{ .max_context = @intCast(prompt_len + gen_tokens + 256) });
+    const bench_ctx: u32 = @intCast(prompt_len + gen_tokens + 256);
+    var m = try Model.init(a, ctx, model_dir, .{ .max_context = bench_ctx, .capture_taps = (draft_dir != null) });
     defer m.deinit();
 
     const prompt = try a.alloc(u32, prompt_len);
     defer a.free(prompt);
     for (prompt, 0..) |*t, idx| t.* = @intCast((idx * 131 + 42) % 30000);
+
+    if (draft_dir) |ddir| {
+        if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir)) {
+            return main_draft_check.runBenchErgoDspark(a, ctx, &m, ddir, prompt, gen_tokens, warmup, bench_ctx, sp, draft_conf_thresh, draft_max_gamma);
+        }
+    }
 
     if (sweep_apis) {
         m.auto_api = false;
@@ -320,7 +358,7 @@ pub fn cmdCacheBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const
     var t1_gen: [24]u32 = undefined;
     t1_gen[0] = r1.next_tok;
     for (1..24) |k| t1_gen[k] = try m.step(t1_gen[k - 1]);
-    try pcache.commitGenerated(&t1_gen, t1_gen[23]);
+    try pcache.commitGenerated(t1_gen[0..23], t1_gen[23]);
 
     // 3. Sibling query sharing the same ~1,200-token system prompt -> INSTANT GDN+KV PREFIX HIT!
     const t_hit0 = nowMs();

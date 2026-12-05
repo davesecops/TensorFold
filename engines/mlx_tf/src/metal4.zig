@@ -275,7 +275,7 @@ pub const Context = struct {
     }
 
     pub fn isMetal4(self: *const Context) bool {
-        return self.has_metal4 and (self.api == .metal4_device or self.api == .metal4_none);
+        return !self.force_simd and self.has_metal4 and (self.api == .metal4_device or self.api == .metal4_none);
     }
 
     pub fn deviceName(self: *const Context) []const u8 {
@@ -284,9 +284,14 @@ pub const Context = struct {
         return std.mem.span(cstr);
     }
 
+    /// Exact byte length allocated by `allocBuffer` after 16-byte alignment (minimum 16 bytes).
+    pub fn alignedBufferLen(byte_len: usize) usize {
+        return @max((byte_len + 15) & ~@as(usize, 15), 16);
+    }
+
     /// Allocate a shared, hazard-untracked Metal buffer and register it in the residency set (if available).
     pub fn allocBuffer(self: *Context, byte_len: usize) Error!Buffer {
-        const aligned_len = @max((byte_len + 15) & ~@as(usize, 15), 16);
+        const aligned_len = alignedBufferLen(byte_len);
         const opts = resource_storage_shared | resource_hazard_untracked;
         const id = objc.send(?Id, self.device, "newBufferWithLength:options:", .{ aligned_len, opts }) orelse return error.BufferAllocFailed;
         const gpu_addr = objc.send(u64, id, "gpuAddress", .{});
@@ -317,6 +322,12 @@ pub const Context = struct {
     pub fn commitResidency(self: *Context) void {
         const res = self.residency orelse return;
         objc.send(void, res, "commit", .{});
+    }
+
+    /// Return the current allocation count of the Metal residency set (0 if unavailable).
+    pub fn residencyAllocationCount(self: *const Context) usize {
+        const res = self.residency orelse return 0;
+        return objc.send(usize, res, "allocationCount", .{});
     }
 
     /// Release a temporary GPU buffer and remove it from the residency set so memory is never leaked.
@@ -431,7 +442,7 @@ pub const Context = struct {
             return;
         }
         if (self.waited_tick == self.tick) return;
-        const ok = objc.send(bool, self.shared_event.?, "waitUntilSignaledValue:timeoutMS:", .{ self.tick, @as(u64, 30_000) });
+        const ok = objc.send(bool, self.shared_event.?, "waitUntilSignaledValue:timeoutMS:", .{ self.tick, @as(u64, 300_000) });
         if (!ok) return error.GpuTimeout;
         self.waited_tick = self.tick;
     }

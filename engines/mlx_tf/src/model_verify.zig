@@ -1,5 +1,6 @@
 //! model: verifyChain, verifyTree, commitKeep in their own module.
 const owner_mod = @import("model.zig");
+const ErgoKvCompactRingParams = owner_mod.ErgoKvCompactRingParams;
 const GdnHistCommitParams = owner_mod.GdnHistCommitParams;
 const GdnScanParams = owner_mod.GdnScanParams;
 const KvCompactParams = owner_mod.KvCompactParams;
@@ -150,7 +151,7 @@ pub const Methods = struct {
 
         // If tree accepted rows were non-contiguous, compact K/V cache slots into [pos .. pos + keep_len)
         if (!contiguous) {
-            const n_full = c.numFullLayers();
+            const n_full = if (c.arch == .ergo) c.numErgoGlobalLayers() else c.numFullLayers();
             const row_u4: u32 = @intCast((c.num_kv_heads * c.head_dim * 2) / 16);
             const kp = KvCompactParams{
                 .base_pos = self.pos,
@@ -179,6 +180,40 @@ pub const Methods = struct {
                 enc.setValue(kp, 4);
                 enc.dispatchThreads(.{ .width = row_u4, .height = keep_len, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
                 enc.barrier();
+            }
+
+            if (c.arch == .ergo) {
+                const ep = self.p.ergo.?;
+                const n_local = c.numErgoLocalLayers();
+                const rkp = ErgoKvCompactRingParams{
+                    .base_pos = self.pos,
+                    .keep_len = keep_len,
+                    .row_u4 = row_u4,
+                    .ring_size = self.ergo_local_ring_size,
+                };
+                for (0..n_local) |loc_idx| {
+                    const lk_ref = self.ergo_local_k_buf.view(loc_idx * self.ergo_local_kv_stride);
+                    const lv_ref = self.ergo_local_v_buf.view(loc_idx * self.ergo_local_kv_stride);
+
+                    enc.setPipeline(ep.kv_compact_gather_ring);
+                    enc.setRef(lk_ref, 0);
+                    enc.setRef(lv_ref, 1);
+                    enc.setBuffer(self.keep_rows_buf, 0, 2);
+                    enc.setBuffer(self.kv_tmp_k_buf, 0, 3);
+                    enc.setBuffer(self.kv_tmp_v_buf, 0, 4);
+                    enc.setValue(rkp, 5);
+                    enc.dispatchThreads(.{ .width = row_u4, .height = keep_len, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+                    enc.barrier();
+
+                    enc.setPipeline(ep.kv_compact_scatter_ring);
+                    enc.setBuffer(self.kv_tmp_k_buf, 0, 0);
+                    enc.setBuffer(self.kv_tmp_v_buf, 0, 1);
+                    enc.setRef(lk_ref, 2);
+                    enc.setRef(lv_ref, 3);
+                    enc.setValue(rkp, 4);
+                    enc.dispatchThreads(.{ .width = row_u4, .height = keep_len, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+                    enc.barrier();
+                }
             }
         }
 

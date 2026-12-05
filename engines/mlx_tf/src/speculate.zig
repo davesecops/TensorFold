@@ -143,6 +143,8 @@ pub const AdaptiveSpecDecoder = struct {
     copy_width: usize = 15, // ramps 15 -> 31 -> 63 -> 127 (total rows 16/32/64/128)
     max_width: usize = 63,
     min_match: usize = 4,
+    last_committed_gen: usize = 0,
+    last_committed_next_tok: ?u32 = null,
 
     pub fn init(a: std.mem.Allocator, max_width: usize) !AdaptiveSpecDecoder {
         return .{
@@ -193,6 +195,8 @@ pub const AdaptiveSpecDecoder = struct {
         cb_ctx: ?*anyopaque,
     ) !SpecStats {
         self.reset();
+        self.last_committed_gen = 0;
+        self.last_committed_next_tok = first_tok;
         try self.suffix.appendSlice(prompt);
 
         var stats = SpecStats{};
@@ -225,6 +229,8 @@ pub const AdaptiveSpecDecoder = struct {
                 // Plain c=1 fast step (zero overhead on open text!)
                 try self.suffix.append(pending);
                 const next_tok = try m.step(pending);
+                self.last_committed_gen += 1;
+                self.last_committed_next_tok = next_tok;
                 if (stop_on_eos and m.c.isEos(next_tok)) break;
                 if (out_ids) |list| try list.append(out_alloc, next_tok);
                 if (on_token) |cb| cb(cb_ctx, next_tok);
@@ -295,7 +301,10 @@ pub const AdaptiveSpecDecoder = struct {
             stats.drafts_accepted += accepted_drafts;
 
             // Commit kept rows to GDN state + conv history + pos
-            try m.commitKeep(kept_rows[0 .. 1 + accepted_drafts]);
+            const keep_len = 1 + accepted_drafts;
+            try m.commitKeep(kept_rows[0..keep_len]);
+            self.last_committed_gen += keep_len;
+            self.last_committed_next_tok = picks[accepted_drafts];
 
             // Adaptive tile-aligned width update (15 -> 31 -> 63 -> 127)
             if (accepted_drafts * 10 >= n_draft * 8 and n_draft == self.copy_width) {

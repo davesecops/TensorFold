@@ -254,3 +254,48 @@ kernel void ergo_f32_to_bf16(
     if (tid >= count) return;
     out[tid] = bfloat(in[tid]);
 }
+
+// Ring-aware local KV compaction for non-contiguous commitKeep on Ergo.
+struct ErgoKvCompactRingParams {
+    uint base_pos;
+    uint keep_len;
+    uint row_u4;
+    uint ring_size;
+};
+
+kernel void ergo_kv_compact_gather_ring(
+    const device uint4* k_cache  [[buffer(0)]],
+    const device uint4* v_cache  [[buffer(1)]],
+    const device uint* keep_rows [[buffer(2)]],
+    device uint4* tmp_k          [[buffer(3)]],
+    device uint4* tmp_v          [[buffer(4)]],
+    constant ErgoKvCompactRingParams& p [[buffer(5)]],
+    uint2 tid                    [[thread_position_in_grid]]
+) {
+    uint c = tid.x;
+    uint r = tid.y;
+    if (c >= p.row_u4 || r >= p.keep_len) return;
+    uint src_slot = (p.base_pos + keep_rows[r]) % p.ring_size;
+    ulong dst_off = ulong(r) * p.row_u4 + c;
+    ulong src_off = ulong(src_slot) * p.row_u4 + c;
+    tmp_k[dst_off] = k_cache[src_off];
+    tmp_v[dst_off] = v_cache[src_off];
+}
+
+kernel void ergo_kv_compact_scatter_ring(
+    const device uint4* tmp_k    [[buffer(0)]],
+    const device uint4* tmp_v    [[buffer(1)]],
+    device uint4* k_cache        [[buffer(2)]],
+    device uint4* v_cache        [[buffer(3)]],
+    constant ErgoKvCompactRingParams& p [[buffer(4)]],
+    uint2 tid                    [[thread_position_in_grid]]
+) {
+    uint c = tid.x;
+    uint r = tid.y;
+    if (c >= p.row_u4 || r >= p.keep_len) return;
+    uint dst_slot = (p.base_pos + r) % p.ring_size;
+    ulong src_off = ulong(r) * p.row_u4 + c;
+    ulong dst_off = ulong(dst_slot) * p.row_u4 + c;
+    k_cache[dst_off] = tmp_k[src_off];
+    v_cache[dst_off] = tmp_v[src_off];
+}

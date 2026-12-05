@@ -78,6 +78,7 @@ pub const Methods = struct {
             .gu_parts = if (opts.gu_parts != 0) opts.gu_parts else if (c.hidden_size >= 4096) 4 else 1,
             .commit_every = if (ctx.isMetal4() and c.num_layers >= 48) 8 else c.num_layers,
             .capture_taps = opts.capture_taps,
+            .ergo_tap_layers = opts.ergo_tap_layers,
             .tokens_buf = undefined,
             .h_buf = undefined,
             .normed_buf = undefined,

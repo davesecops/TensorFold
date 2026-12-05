@@ -81,6 +81,26 @@ pub const Methods = struct {
         }
     }
 
+    pub fn dispatchBf16Verify(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Bf16Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+        const params = AffineParams{
+            .rows = rows,
+            .N = m.n,
+            .K = m.k,
+            .ldx = ldx,
+            .ldo = ldo,
+            .bits = 0,
+            .gs = 0,
+            .sb_dtype = 0,
+            .add_res = if (add_residual) 1 else 0,
+        };
+        enc.setPipeline(self.p.bf16_linear_verify_mvm);
+        enc.setRef(x, 0);
+        enc.setRef(m.ref, 1);
+        enc.setRef(y, 2);
+        enc.setValue(params, 3);
+        enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+    }
+
     pub fn dispatchTfq3FwhtX(self: *const Model, enc: *mtl.Encoder, x: BufferRef, k: u32, ldx: u32, rows: u32) void {
         const tp = self.p.tfq3.?;
         const xrot = self.tfq3_xrot_buf.?;
@@ -191,7 +211,7 @@ pub const Methods = struct {
         _ = self.dispatchTfq3Rotated(enc, m, y, ldo, rows, add_residual);
     }
 
-    pub fn dispatchTfq5(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Tfq5Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+    fn dispatchTfq5Impl(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Tfq5Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool, force_gemv: bool) void {
         const tp = self.p.tfq5.?;
         const dummy = self.w.tfq5_store.?.dummyRef();
         const params = Tfq5Params{
@@ -211,11 +231,8 @@ pub const Methods = struct {
             .row_off = 0,
             .k_off = 0,
         };
-        if (rows == 1) {
-            enc.setPipeline(tp.gemv_bf16);
-        } else {
-            enc.setPipeline(tp.gemm_bf16);
-        }
+        const use_gemv = force_gemv or (rows == 1);
+        enc.setPipeline(if (use_gemv) tp.gemv_bf16 else tp.gemm_bf16);
         enc.setRef(m.words, 0);
         enc.setRef(m.scales, 1);
         enc.setRef(m.su orelse dummy, 2);
@@ -226,10 +243,16 @@ pub const Methods = struct {
         enc.setRef(x, 7);
         enc.setRef(y, 8);
         enc.setValue(params, 9);
-        if (rows == 1) {
-            enc.dispatchGroups(.{ .width = m.n / 128, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        } else {
-            enc.dispatchGroups(.{ .width = m.n / 128, .height = (rows + 63) / 64, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
+        const grid_h: usize = if (use_gemv) rows else (rows + 63) / 64;
+        enc.dispatchGroups(.{ .width = m.n / 128, .height = grid_h, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    }
+
+    pub fn dispatchTfq5(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Tfq5Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+        dispatchTfq5Impl(self, enc, x, m, y, ldx, ldo, rows, add_residual, false);
+    }
+
+    /// Single-launch multi-row TFQ5 verification preserving 1-row decode GEMV reduction order.
+    pub fn dispatchTfq5Verify(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Tfq5Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+        dispatchTfq5Impl(self, enc, x, m, y, ldx, ldo, rows, add_residual, true);
     }
 };
