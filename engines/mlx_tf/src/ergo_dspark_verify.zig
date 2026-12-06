@@ -1,13 +1,72 @@
-//! End-to-end Ergo-dspark speculative verification for exact greedy (T=0) and Leviathan/Chen (T>0) decoding.
+//! End-to-end Ergo-dspark speculative verification with exact-sequence parity for T=0 and T>0 decoding.
 const owner = @import("ergo_dspark.zig");
 const std = owner.std;
 const spec_mod = owner.spec_mod;
 const samp_mod = owner.samp_mod;
+const DraftSampleMode = owner.DraftSampleMode;
 const ErgoDsparkDrafter = owner.ErgoDsparkDrafter;
 const Model = owner.Model;
 const SharedTargetRefs = owner.SharedTargetRefs;
 const max_block_size = owner.max_block_size;
 const nowMs = owner.nowMs;
+
+pub const VerifyRoundResult = struct {
+    emitted: usize = 0,
+    accepted_drafts: usize = 0,
+    hit_stop: bool = false,
+    next_anchor: u32 = 0,
+};
+
+pub const ExactSeqMatch = struct {
+    exact: bool,
+    matched: usize,
+};
+
+/// Compare two token sequences element-by-element and report exact equality plus matched count.
+pub fn compareExactSequence(ref: []const u32, got: []const u32) ExactSeqMatch {
+    var exact = (ref.len == got.len);
+    var matched: usize = 0;
+    for (0..@min(ref.len, got.len)) |k| {
+        if (ref[k] == got[k]) matched += 1 else exact = false;
+    }
+    return .{ .exact = exact, .matched = matched };
+}
+
+/// Verify a proposed draft chain sequentially with 1:1 target draws, stopping on EOS, stop hook, budget, or mismatch.
+pub fn verifyExactChain(draft_tokens: []const u32, rem_budget: usize, hooks: anytype) !VerifyRoundResult {
+    var res = VerifyRoundResult{};
+    for (draft_tokens, 0..) |draft_tok, i| {
+        const emitted = try hooks.draw(i);
+        if (hooks.isEos(emitted)) {
+            res.hit_stop = true;
+            break;
+        }
+        const stop_now = try hooks.onEmit(emitted);
+        res.emitted += 1;
+        if (stop_now or res.emitted >= rem_budget) {
+            res.hit_stop = true;
+            break;
+        }
+        if (emitted == draft_tok) {
+            res.accepted_drafts += 1;
+        } else {
+            res.next_anchor = emitted;
+            break;
+        }
+    }
+    if (!res.hit_stop and res.accepted_drafts == draft_tokens.len and res.emitted < rem_budget) {
+        const bonus = try hooks.draw(draft_tokens.len);
+        if (hooks.isEos(bonus)) {
+            res.hit_stop = true;
+        } else {
+            const stop_now = try hooks.onEmit(bonus);
+            res.emitted += 1;
+            if (stop_now) res.hit_stop = true;
+            res.next_anchor = bonus;
+        }
+    }
+    return res;
+}
 
 pub const ErgoDsparkDecoder = struct {
     a: std.mem.Allocator,
@@ -16,13 +75,13 @@ pub const ErgoDsparkDecoder = struct {
     shared: SharedTargetRefs,
     draft_conf_thresh: f32 = 0.0,
     draft_max_gamma: usize = max_block_size,
+    draft_sample_mode: DraftSampleMode = .argmax,
     last_prefill_ms: f64 = 0.0,
     last_draft_ms_sum: f64 = 0.0,
     last_verify_ms_sum: f64 = 0.0,
     last_ingest_ms_sum: f64 = 0.0,
     last_committed_gen: usize = 0,
     last_committed_next_tok: ?u32 = null,
-    res_scratch: samp_mod.ResidualScratch = .{},
 
     pub fn init(a: std.mem.Allocator, target: *Model, drafter: *ErgoDsparkDrafter) !ErgoDsparkDecoder {
         try drafter.cfg.validate();
@@ -51,23 +110,13 @@ pub const ErgoDsparkDecoder = struct {
         };
     }
 
-    pub fn deinit(self: *ErgoDsparkDecoder) void {
-        self.res_scratch.deinit(self.a);
-    }
+    pub fn deinit(_: *ErgoDsparkDecoder) void {}
 
     pub fn effectivePrefillChunk(self: *const ErgoDsparkDecoder) u32 {
         return @max(@as(u32, 1), @min(self.target.max_rows, @as(u32, 512)));
     }
 
-    fn buildTargetRowDist(m: *const Model, row: usize, params: samp_mod.SamplingParams) !samp_mod.SparseDist {
-        const greedy = m.out_tok_buf.slice(u32, row + 1)[row];
-        const max_v = m.out_val_buf.slice(f32, row + 1)[row];
-        const all_logits = m.logits_buf.slice(u16, (row + 1) * m.c.vocab_size);
-        const row_logits = all_logits[row * m.c.vocab_size ..][0..m.c.vocab_size];
-        return samp_mod.SparseDist.build(m.a, row_logits, greedy, max_v, params);
-    }
-
-    /// Generate up to max_tokens with exact greedy parity (T=0) or exact Leviathan/Chen sampling (T>0).
+    /// Generate up to max_tokens with exact-sequence parity to target-only decoding for T=0 and T>0.
     pub fn generate(
         self: *ErgoDsparkDecoder,
         prompt: []const u32,
@@ -165,7 +214,6 @@ pub const ErgoDsparkDecoder = struct {
 
         var kept_rows: [max_block_size + 1]u32 = undefined;
         for (0..kept_rows.len) |i| kept_rows[i] = @intCast(i);
-        var q_dists: [max_block_size]samp_mod.SparseDist = undefined;
 
         const cap_gamma: usize = @min(@as(usize, d.cfg.block_size), @max(@as(usize, 1), self.draft_max_gamma));
 
@@ -206,19 +254,19 @@ pub const ErgoDsparkDecoder = struct {
             const prefix_len = t.pos;
 
             const use_conf = (self.draft_conf_thresh > 0.0) and (d.conf_proj_w != null) and (gamma > 1);
-            var built_q: usize = 0;
-            defer for (0..built_q) |qi| q_dists[qi].deinit(d.a);
-
-            const prop = if (is_greedy)
+            const prop = if (is_greedy or self.draft_sample_mode == .argmax)
                 try d.proposeGreedy(self.shared, anchor, gamma, prefix_len, use_conf)
             else blk: {
-                const p = try d.proposeSampled(self.shared, anchor, gamma, prefix_len, sampling, &rng, q_dists[0..gamma], use_conf);
-                built_q = p.gamma;
+                // Clone target rng so CRN-coupled drafting never perturbs target's RNG stream.
+                var draft_rng = rng;
+                var q_dists: [max_block_size]samp_mod.SparseDist = undefined;
+                const p = try d.proposeSampled(self.shared, anchor, gamma, prefix_len, sampling, &draft_rng, q_dists[0..gamma], use_conf);
+                for (0..p.gamma) |qi| q_dists[qi].deinit(d.a);
                 break :blk p;
             };
             self.last_draft_ms_sum += prop.draft_ms;
 
-            // Truncate draft chain before the first low-confidence token; target distribution stays exact.
+            // Truncate draft chain before the first low-confidence token; target sequence stays exact.
             var eff_gamma: usize = prop.gamma;
             if (use_conf) {
                 for (1..prop.gamma) |ci| {
@@ -235,124 +283,60 @@ pub const ErgoDsparkDecoder = struct {
             const picks = try t.verifyChain(prop.verify_ids[0..n_rows]);
             self.last_verify_ms_sum += nowMs() - tv0;
 
-            var accepted_drafts: usize = 0;
-            var hit_eos = false;
-            var next_anchor: u32 = picks[0];
+            const RoundHooks = struct {
+                target: *Model,
+                picks: []const u32,
+                is_greedy: bool,
+                sampling: samp_mod.SamplingParams,
+                rng: *samp_mod.Rng,
+                stop_on_eos: bool,
+                out_ids: ?*std.ArrayList(u32),
+                out_alloc: std.mem.Allocator,
+                on_token: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
+                should_stop: ?*const fn (ctx: ?*anyopaque) bool,
+                cb_ctx: ?*anyopaque,
 
-            if (is_greedy) {
-                for (0..eff_gamma) |i| {
-                    const emitted = picks[i];
-                    if (stop_on_eos and t.c.isEos(emitted)) {
-                        hit_eos = true;
-                        break;
-                    }
-                    if (out_ids) |list| try list.append(out_alloc, emitted);
-                    if (on_token) |cb| cb(cb_ctx, emitted);
-                    stats.tokens_generated += 1;
-                    if (should_stop) |ss| if (ss(cb_ctx)) {
-                        hit_eos = true;
-                        break;
-                    };
-                    if (stats.tokens_generated >= max_tokens) {
-                        hit_eos = true;
-                        break;
-                    }
-                    if (emitted == prop.verify_ids[i + 1]) {
-                        accepted_drafts += 1;
-                        next_anchor = picks[i + 1];
-                    } else {
-                        next_anchor = emitted;
-                        break;
-                    }
+                pub fn draw(h: *@This(), row: usize) !u32 {
+                    return if (h.is_greedy) h.picks[row] else h.target.sampleRow(row, h.sampling, h.rng);
                 }
-                if (!hit_eos and accepted_drafts == eff_gamma and stats.tokens_generated < max_tokens) {
-                    const bonus = picks[eff_gamma];
-                    if (stop_on_eos and t.c.isEos(bonus)) {
-                        hit_eos = true;
-                    } else {
-                        if (out_ids) |list| try list.append(out_alloc, bonus);
-                        if (on_token) |cb| cb(cb_ctx, bonus);
-                        stats.tokens_generated += 1;
-                        if (should_stop) |ss| if (ss(cb_ctx)) {
-                            hit_eos = true;
-                        };
-                        next_anchor = bonus;
-                    }
-                }
-            } else {
-                for (0..eff_gamma) |i| {
-                    var p_dist = try buildTargetRowDist(t, i, sampling);
-                    defer p_dist.deinit(t.a);
 
-                    const cand = prop.verify_ids[i + 1];
-                    const px = p_dist.probOf(cand);
-                    const qx = q_dists[i].probOf(cand);
-                    const accept = (qx > 0.0) and (px >= qx or rng.nextF64() * qx < px);
-
-                    if (accept) {
-                        if (stop_on_eos and t.c.isEos(cand)) {
-                            hit_eos = true;
-                            break;
-                        }
-                        if (out_ids) |list| try list.append(out_alloc, cand);
-                        if (on_token) |cb| cb(cb_ctx, cand);
-                        stats.tokens_generated += 1;
-                        accepted_drafts += 1;
-                        if (should_stop) |ss| if (ss(cb_ctx)) {
-                            hit_eos = true;
-                            break;
-                        };
-                        if (stats.tokens_generated >= max_tokens) {
-                            hit_eos = true;
-                            break;
-                        }
-                    } else {
-                        const corr = try samp_mod.sampleResidualWithScratch(self.a, &self.res_scratch, &p_dist, &q_dists[i], &rng);
-                        if (stop_on_eos and t.c.isEos(corr)) {
-                            hit_eos = true;
-                            break;
-                        }
-                        if (out_ids) |list| try list.append(out_alloc, corr);
-                        if (on_token) |cb| cb(cb_ctx, corr);
-                        stats.tokens_generated += 1;
-                        next_anchor = corr;
-                        if (should_stop) |ss| if (ss(cb_ctx)) {
-                            hit_eos = true;
-                        };
-                        if (stats.tokens_generated >= max_tokens) hit_eos = true;
-                        break;
-                    }
+                pub fn isEos(h: *@This(), tok: u32) bool {
+                    return h.stop_on_eos and h.target.c.isEos(tok);
                 }
-                if (!hit_eos and accepted_drafts == eff_gamma and stats.tokens_generated < max_tokens) {
-                    var bonus_dist = try buildTargetRowDist(t, eff_gamma, sampling);
-                    defer bonus_dist.deinit(t.a);
-                    const bonus = bonus_dist.sample(&rng);
-                    if (stop_on_eos and t.c.isEos(bonus)) {
-                        hit_eos = true;
-                    } else {
-                        if (out_ids) |list| try list.append(out_alloc, bonus);
-                        if (on_token) |cb| cb(cb_ctx, bonus);
-                        stats.tokens_generated += 1;
-                        if (should_stop) |ss| if (ss(cb_ctx)) {
-                            hit_eos = true;
-                        };
-                        next_anchor = bonus;
-                    }
-                }
-            }
 
-            stats.drafts_accepted += accepted_drafts;
+                pub fn onEmit(h: *@This(), tok: u32) !bool {
+                    if (h.out_ids) |list| try list.append(h.out_alloc, tok);
+                    if (h.on_token) |cb| cb(h.cb_ctx, tok);
+                    return if (h.should_stop) |ss| ss(h.cb_ctx) else false;
+                }
+            };
+            var hooks = RoundHooks{
+                .target = t,
+                .picks = picks,
+                .is_greedy = is_greedy,
+                .sampling = sampling,
+                .rng = &rng,
+                .stop_on_eos = stop_on_eos,
+                .out_ids = out_ids,
+                .out_alloc = out_alloc,
+                .on_token = on_token,
+                .should_stop = should_stop,
+                .cb_ctx = cb_ctx,
+            };
+            const vr = try verifyExactChain(prop.verify_ids[1 .. 1 + eff_gamma], rem_budget, &hooks);
+            stats.tokens_generated += vr.emitted;
+            stats.drafts_accepted += vr.accepted_drafts;
 
             // Keep draft context KV in lockstep with target.pos for multi-turn prefix checkpoints.
-            const keep_len = 1 + accepted_drafts;
+            const keep_len = 1 + vr.accepted_drafts;
             try t.commitKeep(kept_rows[0..keep_len]);
             try d.ingestFromModel(t, kept_rows[0..keep_len], prefix_len);
             self.last_ingest_ms_sum += d.last_ingest_ms;
             self.last_committed_gen += keep_len;
-            self.last_committed_next_tok = picks[accepted_drafts];
+            self.last_committed_next_tok = picks[vr.accepted_drafts];
 
-            anchor = next_anchor;
-            if (hit_eos) break;
+            anchor = vr.next_anchor;
+            if (vr.hit_stop) break;
         }
 
         stats.decode_ms = nowMs() - td0;

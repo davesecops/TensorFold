@@ -298,6 +298,7 @@ test "QA R4 P2: per-request draft false->true->false toggle, canonical token_sha
     defer a.free(dr_sa_t_r);
     const dr_sa_t = try parseReplyMeta(a, dr_sa_t_r, true);
     try std.testing.expect(dr_sa_t.drafts and dr_sa_t.drafted > 0);
+    try std.testing.expectEqualStrings(&ref_sa.token_sha256, &dr_sa_t.token_sha256);
 
     const dr_sa_f2_r = try postEndpoint(a, &srv_dr, "/v1/chat/completions", seed_a_f);
     defer a.free(dr_sa_f2_r);

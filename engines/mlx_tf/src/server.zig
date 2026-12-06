@@ -249,6 +249,10 @@ pub const ServerEngine = struct {
         return if (self.ctx) |c| c.has_tensor_ops else false;
     }
 
+    fn draftSampleModeName(self: *const ServerEngine) []const u8 {
+        return if (self.ergo_dspark_dec) |ed| ed.draft_sample_mode.name() else "none";
+    }
+
     pub fn deinit(self: *ServerEngine) void {
         if (self.prefix_cache) |*pc| pc.deinit();
         if (self.fork_engine) |*fe| fe.deinit();
@@ -284,8 +288,8 @@ pub const ServerEngine = struct {
         if (bind(srv_fd, &addr, @sizeOf(SockAddrIn)) < 0) return error.BindFailed;
         if (listen(srv_fd, 64) < 0) return error.ListenFailed;
 
-        std.debug.print("TensorFold mlx_tf HTTP server listening on http://{s}:{d} (model={s}, arch={s}, chat={s}, vision={}, draft={s}, m5_tensor_ops={}, max_context={d}, max_streams={d}, prompt_cache_bytes={d})\n", .{
-            host, port, self.model_name, self.arch(), @tagName(self.tok.chat_style), self.vision != null, @tagName(self.draft_kind), self.tensorOps(), self.maxContext(), self.max_streams, self.promptCacheAllocatedBytes(),
+        std.debug.print("TensorFold mlx_tf HTTP server listening on http://{s}:{d} (model={s}, arch={s}, chat={s}, vision={}, draft={s}, draft_sample_mode={s}, m5_tensor_ops={}, max_context={d}, max_streams={d}, prompt_cache_bytes={d})\n", .{
+            host, port, self.model_name, self.arch(), @tagName(self.tok.chat_style), self.vision != null, @tagName(self.draft_kind), self.draftSampleModeName(), self.tensorOps(), self.maxContext(), self.max_streams, self.promptCacheAllocatedBytes(),
         });
 
         while (true) {
@@ -342,8 +346,8 @@ pub const ServerEngine = struct {
         }
 
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
-            const txt = try std.fmt.allocPrint(self.a, "{{\"status\":\"ok\",\"engine\":\"tensorfold-mlx_tf\",\"version\":\"0.4.0\",\"device\":\"{s}\",\"arch\":\"{s}\",\"chat_style\":\"{s}\",\"vision\":{},\"m5_tensor_ops\":{},\"model\":\"{s}\",\"drafter\":\"{s}\",\"max_context\":{d},\"max_streams\":{d}}}", .{
-                self.deviceName(), self.arch(), @tagName(self.tok.chat_style), self.vision != null, self.tensorOps(), self.model_name, @tagName(self.draft_kind), self.maxContext(), self.max_streams,
+            const txt = try std.fmt.allocPrint(self.a, "{{\"status\":\"ok\",\"engine\":\"tensorfold-mlx_tf\",\"version\":\"0.4.0\",\"device\":\"{s}\",\"arch\":\"{s}\",\"chat_style\":\"{s}\",\"vision\":{},\"m5_tensor_ops\":{},\"model\":\"{s}\",\"drafter\":\"{s}\",\"draft_sample_mode\":\"{s}\",\"max_context\":{d},\"max_streams\":{d}}}", .{
+                self.deviceName(), self.arch(), @tagName(self.tok.chat_style), self.vision != null, self.tensorOps(), self.model_name, @tagName(self.draft_kind), self.draftSampleModeName(), self.maxContext(), self.max_streams,
             });
             defer self.a.free(txt);
             sendJson(fd, 200, txt);

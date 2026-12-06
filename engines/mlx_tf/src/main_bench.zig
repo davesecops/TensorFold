@@ -18,12 +18,20 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
     var warmup: usize = 16;
     var sweep_apis = false;
     var draft_dir: ?[]const u8 = null;
-    var draft_conf_thresh: f32 = 0.0;
-    var draft_max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var draft_opts = ergo_dspark_mod.DsparkDecodeOpts{};
     var sp = samp_mod.SamplingParams{};
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
+        if (draft_opts.consumeArg(rest, i)) |adv_opt| {
+            if (adv_opt) |adv| {
+                i += adv;
+                continue;
+            }
+        } else |err| {
+            ergo_dspark_mod.DsparkDecodeOpts.reportArgError(err, rest, i);
+            return 2;
+        }
         if (std.mem.eql(u8, rest[i], "--prompt-len") and i + 1 < rest.len) {
             i += 1;
             prompt_len = try std.fmt.parseInt(usize, rest[i], 10);
@@ -36,12 +44,6 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
         } else if ((std.mem.eql(u8, rest[i], "--draft") or std.mem.eql(u8, rest[i], "-d")) and i + 1 < rest.len) {
             i += 1;
             draft_dir = rest[i];
-        } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
-            i += 1;
-            draft_conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
-        } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
-            i += 1;
-            draft_max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         } else if ((std.mem.eql(u8, rest[i], "--temp") or std.mem.eql(u8, rest[i], "--temperature")) and i + 1 < rest.len) {
             i += 1;
             sp.temperature = try std.fmt.parseFloat(f32, rest[i]);
@@ -72,11 +74,12 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
 
     const prompt = try a.alloc(u32, prompt_len);
     defer a.free(prompt);
-    for (prompt, 0..) |*t, idx| t.* = @intCast((idx * 131 + 42) % 30000);
+    const tok_cap: usize = @min(m.c.vocab_size, 30000);
+    for (prompt, 0..) |*t, idx| t.* = @intCast((idx * 131 + 42) % tok_cap);
 
     if (draft_dir) |ddir| {
         if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir)) {
-            return main_draft_check.runBenchErgoDspark(a, ctx, &m, ddir, prompt, gen_tokens, warmup, bench_ctx, sp, draft_conf_thresh, draft_max_gamma);
+            return main_draft_check.runBenchErgoDspark(a, ctx, &m, ddir, prompt, gen_tokens, warmup, bench_ctx, sp, draft_opts);
         }
     }
 
