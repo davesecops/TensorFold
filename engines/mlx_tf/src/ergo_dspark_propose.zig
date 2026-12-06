@@ -445,7 +445,7 @@ pub const Methods = struct {
         return prop;
     }
 
-    /// Propose gamma sampled tokens and exact FP32 proposal distributions for Leviathan/Chen rejection sampling.
+    /// Propose gamma sampled tokens from FP32 draft logits, optionally retaining each step's SparseDist.
     pub fn proposeSampled(
         self: *ErgoDsparkDrafter,
         shared: SharedTargetRefs,
@@ -454,14 +454,14 @@ pub const Methods = struct {
         prefix_len: u32,
         sampling: samp_mod.SamplingParams,
         rng: *samp_mod.Rng,
-        q_dists_out: []samp_mod.SparseDist,
+        q_dists_out: ?[]samp_mod.SparseDist,
         compute_conf: bool,
     ) !DraftProposal {
         const t0 = nowMs();
         const cfg = self.cfg;
         if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
         const gamma: u32 = @intCast(@max(@as(usize, 1), @min(gamma_req, cfg.block_size)));
-        std.debug.assert(q_dists_out.len >= gamma);
+        if (q_dists_out) |qd| std.debug.assert(qd.len >= gamma);
         const V: u32 = cfg.vocab_size;
         const chunks: u32 = (V + 255) / 256;
 
@@ -479,7 +479,9 @@ pub const Methods = struct {
         }
 
         var built: usize = 0;
-        errdefer for (0..built) |qi| q_dists_out[qi].deinit(self.a);
+        errdefer if (q_dists_out) |qd| {
+            for (0..built) |qi| qd[qi].deinit(self.a);
+        };
 
         const toks_slice = self.markov_toks_buf.slice(u32, gamma + 1);
         const step_logits = self.step_logits_buf.slice(f32, V);
@@ -522,9 +524,15 @@ pub const Methods = struct {
 
             const greedy_id = toks_slice[s + 1];
             const max_val = self.out_max_buf.slice(f32, 1)[0];
-            q_dists_out[s] = try samp_mod.SparseDist.buildF32(self.a, step_logits, greedy_id, max_val, sampling);
-            built += 1;
-            toks_slice[s + 1] = q_dists_out[s].sample(rng);
+            var dist = try samp_mod.SparseDist.buildF32(self.a, step_logits, greedy_id, max_val, sampling);
+            if (q_dists_out) |qd| {
+                qd[s] = dist;
+                built += 1;
+                toks_slice[s + 1] = qd[s].sample(rng);
+            } else {
+                defer dist.deinit(self.a);
+                toks_slice[s + 1] = dist.sample(rng);
+            }
         }
 
         if (compute_conf and self.conf_proj_w != null) {

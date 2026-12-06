@@ -383,7 +383,7 @@ pub const Methods = struct {
             if (req_draft_sample_mode) |rm| ed.draft_sample_mode = rm;
             defer ed.draft_sample_mode = prev_mode;
             active_sample_mode = ed.draft_sample_mode;
-            const need_logits = (sampling.temperature > 1e-6);
+            const need_logits = !sampling.isGreedy();
             const NonStreamStop = struct {
                 a: std.mem.Allocator,
                 tok: *Tokenizer,
@@ -423,7 +423,7 @@ pub const Methods = struct {
 
         // Use token-by-token loop when drafting is disabled or images, stops, penalties, Nemotron-H, or sampling apply.
         const use_direct_loop = self.qwen4 == null and (!allow_draft or has_images or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo) or has_penalties or (stop_matcher.count > 0) or
-            (sampling.temperature > 1e-6 and self.cross_dec == null));
+            (!sampling.isGreedy() and self.cross_dec == null));
         const used_drafts = ran_ergo_dspark or (self.qwen4 == null and !use_direct_loop);
 
         if (self.qwen4) |q| {
@@ -431,7 +431,7 @@ pub const Methods = struct {
             stats = try q.generate(q.ctx, prompt_ids, max_tokens_clamped, &sink);
         } else if (ran_ergo_dspark) {
             // Completed via ErgoDsparkDecoder above.
-        } else if (!use_direct_loop and sampling.temperature <= 1e-6) {
+        } else if (!use_direct_loop and sampling.isGreedy()) {
             if (self.dflash_dec) |dd| {
                 if (self.prefix_cache) |*pc| pc.invalidate();
                 stats = try dd.generate(prompt_ids, max_tokens_clamped, true, &out_ids, self.a, cb, &sse_ctx);
@@ -454,7 +454,7 @@ pub const Methods = struct {
         } else {
             // Direct prefill + token loop supporting penalties, stop sequences, sampling, Nemotron-H, and prefix cache!
             var rng = samp_mod.Rng.init(sampling.seed);
-            const need_logits = (sampling.temperature > 1e-6) or has_penalties;
+            const need_logits = !sampling.isGreedy() or has_penalties;
             var counts = std.AutoHashMap(u32, u32).init(self.a);
             defer counts.deinit();
             if (has_penalties) {

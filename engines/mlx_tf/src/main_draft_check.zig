@@ -429,9 +429,10 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         const ids = try tok.encode(a, chat);
         defer a.free(ids);
 
+        const case_max = @min(max_toks, if (ids.len < target.max_context) @as(usize, target.max_context) - ids.len else 0);
         var spec_ids: std.ArrayList(u32) = .empty;
         defer spec_ids.deinit(a);
-        const stats = try dec.generate(ids, max_toks, true, .{ .temperature = 0.0 }, &spec_ids, a, null, null);
+        const stats = try dec.generate(ids, case_max, true, .{ .temperature = 0.0 }, &spec_ids, a, null, null);
         const g_phase = dec.lastPhaseTimings();
 
         target.reset();
@@ -439,9 +440,9 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         defer ref_ids.deinit(a);
         var cur = try target.prefill(ids, 128);
         const t_ref0 = nowMs();
-        if (max_toks > 0 and !target.c.isEos(cur)) {
+        if (case_max > 0 and !target.c.isEos(cur)) {
             try ref_ids.append(a, cur);
-            while (ref_ids.items.len < max_toks) {
+            while (ref_ids.items.len < case_max) {
                 cur = try target.step(cur);
                 if (target.c.isEos(cur)) break;
                 try ref_ids.append(a, cur);
@@ -476,10 +477,11 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     defer a.free(samp_chat);
     const samp_ids = try tok.encode(a, samp_chat);
     defer a.free(samp_ids);
+    const samp_max = @min(max_toks, if (samp_ids.len < target.max_context) @as(usize, target.max_context) - samp_ids.len else 0);
     const sp = samp_mod.SamplingParams{ .temperature = 1.0, .top_p = 0.99, .min_p = 0.0, .seed = 42 };
     var spec_samp_ids: std.ArrayList(u32) = .empty;
     defer spec_samp_ids.deinit(a);
-    const s_stats = try dec.generate(samp_ids, max_toks, true, sp, &spec_samp_ids, a, null, null);
+    const s_stats = try dec.generate(samp_ids, samp_max, true, sp, &spec_samp_ids, a, null, null);
     const s_phase = dec.lastPhaseTimings();
 
     target.reset();
@@ -489,9 +491,9 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     _ = try target.prefill(samp_ids, 128);
     var s_cur = try target.sampleRow(0, sp, &samp_rng);
     const ts_ref0 = nowMs();
-    if (max_toks > 0 and !target.c.isEos(s_cur)) {
+    if (samp_max > 0 and !target.c.isEos(s_cur)) {
         try ref_samp_ids.append(a, s_cur);
-        while (ref_samp_ids.items.len < max_toks) {
+        while (ref_samp_ids.items.len < samp_max) {
             _ = try target.stepWithLogits(s_cur);
             s_cur = try target.sampleRow(0, sp, &samp_rng);
             if (target.c.isEos(s_cur)) break;

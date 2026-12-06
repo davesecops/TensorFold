@@ -36,6 +36,10 @@ pub fn compareExactSequence(ref: []const u32, got: []const u32) ExactSeqMatch {
 /// Verify a proposed draft chain sequentially with 1:1 target draws, stopping on EOS, stop hook, budget, or mismatch.
 pub fn verifyExactChain(draft_tokens: []const u32, rem_budget: usize, hooks: anytype) !VerifyRoundResult {
     var res = VerifyRoundResult{};
+    if (rem_budget == 0) {
+        res.hit_stop = true;
+        return res;
+    }
     for (draft_tokens, 0..) |draft_tok, i| {
         const emitted = try hooks.draw(i);
         if (hooks.isEos(emitted)) {
@@ -157,7 +161,7 @@ pub const ErgoDsparkDecoder = struct {
         t.reset();
         d.reset();
 
-        const is_greedy = (sampling.temperature <= 1e-6);
+        const is_greedy = sampling.isGreedy();
 
         const tp0 = nowMs();
         const chunk_cap: usize = @intCast(self.effectivePrefillChunk());
@@ -202,7 +206,7 @@ pub const ErgoDsparkDecoder = struct {
         self.last_committed_next_tok = initial_greedy_anchor;
 
         var stats = spec_mod.SpecStats{};
-        const is_greedy = (sampling.temperature <= 1e-6);
+        const is_greedy = sampling.isGreedy();
         var rng = samp_mod.Rng.init(sampling.seed);
 
         var anchor: u32 = initial_greedy_anchor;
@@ -268,10 +272,7 @@ pub const ErgoDsparkDecoder = struct {
             else blk: {
                 // Clone target rng so CRN-coupled drafting never perturbs target's RNG stream.
                 var draft_rng = rng;
-                var q_dists: [max_block_size]samp_mod.SparseDist = undefined;
-                const p = try d.proposeSampled(self.shared, anchor, gamma, prefix_len, sampling, &draft_rng, q_dists[0..gamma], use_conf);
-                for (0..p.gamma) |qi| q_dists[qi].deinit(d.a);
-                break :blk p;
+                break :blk try d.proposeSampled(self.shared, anchor, gamma, prefix_len, sampling, &draft_rng, null, use_conf);
             };
             self.last_draft_ms_sum += prop.draft_ms;
 

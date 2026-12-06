@@ -470,10 +470,20 @@ pub const DsparkDecodeOpts = struct {
             idx.* += 1;
             return true;
         }
+        const conf_prefix = "--draft-conf-thresh=";
+        if (std.mem.startsWith(u8, arg, conf_prefix)) {
+            self.conf_thresh = try parseDraftConfThresh(arg[conf_prefix.len..]);
+            return true;
+        }
         if (std.mem.eql(u8, arg, "--draft-max-gamma")) {
             if (idx.* + 1 >= args.len) return error.InvalidDraftMaxGamma;
             self.max_gamma = try parseDraftMaxGamma(args[idx.* + 1]);
             idx.* += 1;
+            return true;
+        }
+        const gamma_prefix = "--draft-max-gamma=";
+        if (std.mem.startsWith(u8, arg, gamma_prefix)) {
+            self.max_gamma = try parseDraftMaxGamma(arg[gamma_prefix.len..]);
             return true;
         }
         return false;
@@ -481,13 +491,13 @@ pub const DsparkDecodeOpts = struct {
 };
 
 pub fn parseDraftConfThresh(raw: []const u8) !f32 {
-    const v = try std.fmt.parseFloat(f32, raw);
+    const v = std.fmt.parseFloat(f32, raw) catch return error.InvalidDraftConfThresh;
     if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return error.InvalidDraftConfThresh;
     return v;
 }
 
 pub fn parseDraftMaxGamma(raw: []const u8) !usize {
-    const g = try std.fmt.parseInt(usize, raw, 10);
+    const g = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidDraftMaxGamma;
     if (g == 0 or g > max_block_size) return error.InvalidDraftMaxGamma;
     return g;
 }

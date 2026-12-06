@@ -54,16 +54,23 @@ const HttpSpecMeta = struct {
     accepted: usize,
     drafts_proposed: usize,
     drafts_accepted: usize,
+    cached_tokens: usize = 0,
     tokens_per_round: f64,
     draft_ms: f64,
     verify_ms: f64,
     ingest_ms: f64,
     mode_buf: [16]u8 = @splat(0),
     mode_len: usize = 0,
+    finish_buf: [16]u8 = @splat(0),
+    finish_len: usize = 0,
     token_sha256: [64]u8,
 
     fn mode(self: *const HttpSpecMeta) []const u8 {
         return self.mode_buf[0..self.mode_len];
+    }
+
+    fn finishReason(self: *const HttpSpecMeta) []const u8 {
+        return self.finish_buf[0..self.finish_len];
     }
 };
 
@@ -98,11 +105,33 @@ fn parseHttpSpecMeta(a: std.mem.Allocator, resp: []const u8, is_stream: bool) !H
 
     const parsed = try std.json.parseFromSlice(std.json.Value, a, last_json, .{});
     defer parsed.deinit();
-    const tf = parsed.value.object.get("tensorfold").?.object;
+    const root = parsed.value.object;
+    const tf = root.get("tensorfold").?.object;
     const sp = tf.get("speculative").?.object;
     const sha_s = tf.get("token_sha256").?.string;
     const mode_s = sp.get("draft_sample_mode").?.string;
     try std.testing.expectEqual(@as(usize, 64), sha_s.len);
+
+    var cached_toks: usize = 0;
+    if (root.get("usage")) |uv| {
+        if (uv == .object) {
+            if (uv.object.get("prompt_tokens_details")) |dv| {
+                if (dv == .object) {
+                    if (dv.object.get("cached_tokens")) |cv| {
+                        if (cv == .integer and cv.integer >= 0) cached_toks = @intCast(cv.integer);
+                    }
+                }
+            }
+        }
+    }
+    var fin_s: []const u8 = "";
+    if (root.get("choices")) |chv| {
+        if (chv == .array and chv.array.items.len > 0 and chv.array.items[0] == .object) {
+            if (chv.array.items[0].object.get("finish_reason")) |fv| {
+                if (fv == .string) fin_s = fv.string;
+            }
+        }
+    }
 
     var out = HttpSpecMeta{
         .drafts = tf.get("drafts").?.bool,
@@ -111,6 +140,7 @@ fn parseHttpSpecMeta(a: std.mem.Allocator, resp: []const u8, is_stream: bool) !H
         .accepted = @intCast(sp.get("accepted").?.integer),
         .drafts_proposed = @intCast(sp.get("drafts_proposed").?.integer),
         .drafts_accepted = @intCast(sp.get("drafts_accepted").?.integer),
+        .cached_tokens = cached_toks,
         .tokens_per_round = try jsonF64(sp.get("tokens_per_round").?),
         .draft_ms = try jsonF64(sp.get("draft_ms").?),
         .verify_ms = try jsonF64(sp.get("verify_ms").?),
@@ -120,6 +150,8 @@ fn parseHttpSpecMeta(a: std.mem.Allocator, resp: []const u8, is_stream: bool) !H
     @memcpy(&out.token_sha256, sha_s);
     out.mode_len = @min(mode_s.len, out.mode_buf.len);
     @memcpy(out.mode_buf[0..out.mode_len], mode_s[0..out.mode_len]);
+    out.finish_len = @min(fin_s.len, out.finish_buf.len);
+    @memcpy(out.finish_buf[0..out.finish_len], fin_s[0..out.finish_len]);
     return out;
 }
 
@@ -248,7 +280,7 @@ test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, an
     defer a.free(bad_comp);
     try std.testing.expect(std.mem.startsWith(u8, bad_comp, "HTTP/1.1 400 Bad Request"));
 
-    // Server configured with crn default + prefix cache keeps exact parity across mode switches.
+    // Server configured with crn default + prefix cache achieves real cached_tokens>0 hits across mode switches.
     dec.draft_sample_mode = .crn;
     var srv_crn_cached = try ServerEngine.init(a, &ctx, &m_dr, &tok, "ergo", null, &dec, null, null, 1);
     defer srv_crn_cached.deinit();
@@ -257,29 +289,152 @@ test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, an
     defer a.free(h_crn);
     try std.testing.expect(std.mem.indexOf(u8, h_crn, "\"draft_sample_mode\":\"crn\"") != null);
 
-    const rc1 = try postJson(a, &srv_crn_cached, "/v1/chat/completions", req_def_a);
+    // 1. Seed shared prefix P=[5,11,23,7,42,99,13,17] at T=0.8 (checkpoints P and commits sampled reply).
+    const p_seed_crn = "{\"prompt\":[5,11,23,7,42,99,13,17],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"draft\":true}";
+    const p_seed_ref = "{\"prompt\":[5,11,23,7,42,99,13,17],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"draft\":false}";
+    const rs_ref = try postJson(a, &srv_ref, "/v1/completions", p_seed_ref);
+    defer a.free(rs_ref);
+    const ms_ref = try parseHttpSpecMeta(a, rs_ref, false);
+
+    const rs_crn = try postJson(a, &srv_crn_cached, "/v1/completions", p_seed_crn);
+    defer a.free(rs_crn);
+    const ms_crn = try parseHttpSpecMeta(a, rs_crn, false);
+    try std.testing.expectEqualStrings("crn", ms_crn.mode());
+    try std.testing.expectEqual(@as(usize, 0), ms_crn.cached_tokens);
+    try std.testing.expectEqualStrings(&ms_ref.token_sha256, &ms_crn.token_sha256);
+
+    // 2. Extended prompt P+[201,202] must reuse all 8 cached prefix tokens across crn -> argmax -> draft=false -> crn.
+    const ext_ref_b = "{\"prompt\":[5,11,23,7,42,99,13,17,201,202],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"draft\":false}";
+    const ext_def_b = "{\"prompt\":[5,11,23,7,42,99,13,17,201,202],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"draft\":true}";
+    const ext_arg_b = "{\"prompt\":[5,11,23,7,42,99,13,17,201,202],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"draft\":true,\"draft_sample_mode\":\"argmax\"}";
+
+    const re_ref = try postJson(a, &srv_ref, "/v1/completions", ext_ref_b);
+    defer a.free(re_ref);
+    const me_ref = try parseHttpSpecMeta(a, re_ref, true);
+
+    const rc1 = try postJson(a, &srv_crn_cached, "/v1/completions", ext_def_b);
     defer a.free(rc1);
     const mc1 = try parseHttpSpecMeta(a, rc1, true);
     try std.testing.expectEqualStrings("crn", mc1.mode());
-    try std.testing.expectEqualStrings(&m_ref_a.token_sha256, &mc1.token_sha256);
+    try std.testing.expectEqual(@as(usize, 8), mc1.cached_tokens);
+    try std.testing.expectEqualStrings(&me_ref.token_sha256, &mc1.token_sha256);
 
-    const rc2 = try postJson(a, &srv_crn_cached, "/v1/chat/completions", req_arg_a);
+    const rc2 = try postJson(a, &srv_crn_cached, "/v1/completions", ext_arg_b);
     defer a.free(rc2);
     const mc2 = try parseHttpSpecMeta(a, rc2, true);
     try std.testing.expectEqualStrings("argmax", mc2.mode());
-    try std.testing.expectEqualStrings(&m_ref_a.token_sha256, &mc2.token_sha256);
+    try std.testing.expectEqual(@as(usize, 8), mc2.cached_tokens);
+    try std.testing.expectEqualStrings(&me_ref.token_sha256, &mc2.token_sha256);
 
-    const rc3 = try postJson(a, &srv_crn_cached, "/v1/chat/completions", req_ref_a);
+    const rc3 = try postJson(a, &srv_crn_cached, "/v1/completions", ext_ref_b);
     defer a.free(rc3);
     const mc3 = try parseHttpSpecMeta(a, rc3, true);
     try std.testing.expect(!mc3.drafts);
-    try std.testing.expectEqualStrings(&m_ref_a.token_sha256, &mc3.token_sha256);
+    try std.testing.expectEqual(@as(usize, 8), mc3.cached_tokens);
+    try std.testing.expectEqualStrings(&me_ref.token_sha256, &mc3.token_sha256);
 
-    const rc4 = try postJson(a, &srv_crn_cached, "/v1/chat/completions", req_def_a);
+    const rc4 = try postJson(a, &srv_crn_cached, "/v1/completions", ext_def_b);
     defer a.free(rc4);
     const mc4 = try parseHttpSpecMeta(a, rc4, true);
     try std.testing.expectEqualStrings("crn", mc4.mode());
-    try std.testing.expectEqualStrings(&m_ref_a.token_sha256, &mc4.token_sha256);
+    try std.testing.expectEqual(@as(usize, 8), mc4.cached_tokens);
+    try std.testing.expectEqualStrings(&me_ref.token_sha256, &mc4.token_sha256);
+
+    // 3. Multi-turn follow-up reusing tokens committed by the sampled drafted turn (cached_tokens > 10).
+    {
+        const pc = &srv_crn_cached.prefix_cache.?;
+        try std.testing.expect(pc.live_tokens.items.len > 10);
+        const reuse_n = pc.live_tokens.items.len;
+        var fup: std.ArrayList(u8) = .empty;
+        defer fup.deinit(a);
+        try fup.appendSlice(a, "{\"prompt\":[");
+        for (pc.live_tokens.items, 0..) |tid, k| {
+            if (k > 0) try fup.append(a, ',');
+            const s = try std.fmt.allocPrint(a, "{d}", .{tid});
+            defer a.free(s);
+            try fup.appendSlice(a, s);
+        }
+        try fup.appendSlice(a, ",205]");
+        const fup_ref_b = try std.fmt.allocPrint(a, "{s},\"max_tokens\":8,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"draft\":false}}", .{fup.items});
+        defer a.free(fup_ref_b);
+        const fup_crn_b = try std.fmt.allocPrint(a, "{s},\"max_tokens\":8,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"draft\":true}}", .{fup.items});
+        defer a.free(fup_crn_b);
+        const rf_ref = try postJson(a, &srv_ref, "/v1/completions", fup_ref_b);
+        defer a.free(rf_ref);
+        const mf_ref = try parseHttpSpecMeta(a, rf_ref, false);
+        const rf_crn = try postJson(a, &srv_crn_cached, "/v1/completions", fup_crn_b);
+        defer a.free(rf_crn);
+        const mf_crn = try parseHttpSpecMeta(a, rf_crn, false);
+        try std.testing.expectEqual(reuse_n, mf_crn.cached_tokens);
+        try std.testing.expectEqualStrings(&mf_ref.token_sha256, &mf_crn.token_sha256);
+    }
+
+    // 4. T>0 stop-sequence parity across draft=false, argmax, and crn (streaming and non-streaming).
+    {
+        const ref_json_off = std.mem.indexOf(u8, rs_ref, "\r\n\r\n").? + 4;
+        const rp = try std.json.parseFromSlice(std.json.Value, a, rs_ref[ref_json_off..], .{});
+        defer rp.deinit();
+        const full_txt = rp.value.object.get("choices").?.array.items[0].object.get("text").?.string;
+        const stop_slice = full_txt[@min(3, full_txt.len)..@min(6, full_txt.len)];
+        var stop_esc: std.ArrayList(u8) = .empty;
+        defer stop_esc.deinit(a);
+        try srv_mod.appendJsonEscaped(a, &stop_esc, stop_slice);
+        const st_ref_b = try std.fmt.allocPrint(a, "{{\"prompt\":[5,11,23,7,42,99,13,17],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"stop\":\"{s}\",\"draft\":false}}", .{stop_esc.items});
+        defer a.free(st_ref_b);
+        const st_arg_b = try std.fmt.allocPrint(a, "{{\"prompt\":[5,11,23,7,42,99,13,17],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"stop\":\"{s}\",\"draft\":true,\"draft_sample_mode\":\"argmax\"}}", .{stop_esc.items});
+        defer a.free(st_arg_b);
+        const st_crn_b = try std.fmt.allocPrint(a, "{{\"prompt\":[5,11,23,7,42,99,13,17],\"max_tokens\":12,\"temperature\":0.8,\"top_p\":0.95,\"top_k\":40,\"seed\":424242,\"stop\":\"{s}\",\"draft\":true,\"draft_sample_mode\":\"crn\"}}", .{stop_esc.items});
+        defer a.free(st_crn_b);
+        const rst_f = try postJson(a, &srv_ref, "/v1/completions", st_ref_b);
+        defer a.free(rst_f);
+        const mst_f = try parseHttpSpecMeta(a, rst_f, false);
+        const rst_a = try postJson(a, &srv_dr, "/v1/completions", st_arg_b);
+        defer a.free(rst_a);
+        const mst_a = try parseHttpSpecMeta(a, rst_a, false);
+        const rst_c = try postJson(a, &srv_dr, "/v1/completions", st_crn_b);
+        defer a.free(rst_c);
+        const mst_c = try parseHttpSpecMeta(a, rst_c, false);
+        try std.testing.expectEqualStrings("stop", mst_f.finishReason());
+        try std.testing.expectEqualStrings("stop", mst_a.finishReason());
+        try std.testing.expectEqualStrings("stop", mst_c.finishReason());
+        try std.testing.expectEqualStrings(&mst_f.token_sha256, &mst_a.token_sha256);
+        try std.testing.expectEqualStrings(&mst_f.token_sha256, &mst_c.token_sha256);
+    }
+
+    // 5. HTTP OOM unwind after per-request draft_sample_mode override restores server default and residency.
+    {
+        dec.draft_sample_mode = .argmax;
+        ctx.commitResidency();
+        const res_before = ctx.residencyAllocationCount();
+        var hit_oom = false;
+        var fail_idx: usize = 1;
+        while (fail_idx < 64) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            srv_dr.a = fa.allocator();
+            var fds: [2]c_int = undefined;
+            if (socketpair(1, 1, 0, &fds) != 0) return error.SocketFailed;
+            defer _ = close(fds[0]);
+            const err = srv_dr.handleCompletion(fds[1], req_crn_a, true);
+            _ = close(fds[1]);
+            srv_dr.a = a;
+            if (err) |_| {
+                break;
+            } else |e| {
+                try std.testing.expectEqual(error.OutOfMemory, e);
+                try std.testing.expectEqual(dspark.DraftSampleMode.argmax, dec.draft_sample_mode);
+                hit_oom = true;
+            }
+        }
+        try std.testing.expect(hit_oom);
+        try std.testing.expectEqual(dspark.DraftSampleMode.argmax, dec.draft_sample_mode);
+        ctx.commitResidency();
+        try std.testing.expectEqual(res_before, ctx.residencyAllocationCount());
+        const r_after = try postJson(a, &srv_dr, "/v1/chat/completions", req_def_a);
+        defer a.free(r_after);
+        const m_after = try parseHttpSpecMeta(a, r_after, true);
+        try std.testing.expectEqualStrings("argmax", m_after.mode());
+        try std.testing.expectEqualStrings(&m_ref_a.token_sha256, &m_after.token_sha256);
+    }
 
     // Cold-cache TFQ5 server with default max_rows=128 and 68-token prompt (aligns 128-row prefill chunk across arms).
     try tmp.dir.createDirPath(std.Options.debug_io, "target_tfq5");

@@ -309,7 +309,7 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
     var tok = try Tokenizer.load(a, model_dir);
     defer tok.deinit();
     const is_dspark = if (draft_dir) |ddir| ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir) else false;
-    const need_taps = draft_dir != null and image_paths.items.len == 0 and (sp.temperature <= 1e-6 or is_dspark);
+    const need_taps = draft_dir != null and image_paths.items.len == 0 and (sp.isGreedy() or is_dspark);
     var m = try Model.init(a, ctx, model_dir, .{ .max_context = max_context, .capture_taps = need_taps });
     defer m.deinit();
 
@@ -345,7 +345,7 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         var rng = samp_mod.Rng.init(sp.seed);
         const tp0 = nowMs();
         var next_tok = try m.prefillWithEmbeddings(prompt_ids, vis_embs.items, ve.c.image_token_id, 128);
-        if (sp.temperature > 1e-6) next_tok = try m.sampleRow(0, sp, &rng);
+        if (!sp.isGreedy()) next_tok = try m.sampleRow(0, sp, &rng);
         const pp_ms = nowMs() - tp0;
 
         var generated: usize = 0;
@@ -355,7 +355,7 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
             writeStdout(tok.decodeToken(next_tok));
             generated += 1;
             if (generated >= max_tokens) break;
-            if (sp.temperature > 1e-6) {
+            if (!sp.isGreedy()) {
                 _ = try m.stepWithLogits(next_tok);
                 next_tok = try m.sampleRow(0, sp, &rng);
             } else {
@@ -394,7 +394,7 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         var dec = try cross_mod.CrossModelDecoder.init(a, &m, &dm, 5);
         defer dec.deinit();
         const tp0 = nowMs();
-        const stats = if (sp.temperature <= 1e-6)
+        const stats = if (sp.isGreedy())
             try dec.generate(prompt_ids, max_tokens, true, null, a, streamTokCb, &tok)
         else
             try dec.generateSampled(prompt_ids, max_tokens, true, sp, null, a, streamTokCb, &tok);
@@ -412,7 +412,7 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         }
     }
 
-    if (sp.temperature <= 1e-6) {
+    if (sp.isGreedy()) {
         if (draft_dir) |ddir| {
             var dr = try draft_mod.Drafter.init(a, ctx, &m, ddir);
             defer dr.deinit();
@@ -459,7 +459,7 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         writeStdout(tok.decodeToken(next_tok));
         generated += 1;
         if (generated >= max_tokens) break;
-        if (sp.temperature > 1e-6) {
+        if (!sp.isGreedy()) {
             _ = try m.stepWithLogits(next_tok);
             next_tok = try m.sampleRow(0, sp, &rng);
         } else {

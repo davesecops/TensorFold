@@ -5,6 +5,7 @@ const verify = @import("ergo_dspark_verify.zig");
 const model_mod = @import("model.zig");
 const samp_mod = @import("sampler.zig");
 const synth = @import("ergo_dspark_test_synth.zig");
+const tfq5_shared = @import("ergo_tfq5_shared_test.zig");
 
 const Model = model_mod.Model;
 const ErgoDsparkDrafter = dspark.ErgoDsparkDrafter;
@@ -80,6 +81,75 @@ test "DraftSampleMode parses argmax/crn and DsparkDecodeOpts rejects invalid or 
     const argv_missing_gamma = [_][]const u8{"--draft-max-gamma"};
     idx = 0;
     try std.testing.expectError(error.InvalidDraftMaxGamma, opts.consumeArg(&argv_missing_gamma, &idx));
+
+    // Verify `=` forms and non-numeric/out-of-range rejection for conf-thresh and max-gamma.
+    const argv_eq_ok = [_][]const u8{ "--draft-conf-thresh=0.45", "--draft-max-gamma=6" };
+    idx = 0;
+    try std.testing.expect(try opts.consumeArg(&argv_eq_ok, &idx));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), opts.conf_thresh, 1e-6);
+    idx = 1;
+    try std.testing.expect(try opts.consumeArg(&argv_eq_ok, &idx));
+    try std.testing.expectEqual(@as(usize, 6), opts.max_gamma);
+
+    for ([_][]const u8{ "--draft-conf-thresh=", "--draft-conf-thresh=abc", "--draft-conf-thresh=1.5", "--draft-conf-thresh=nan" }) |bad| {
+        const av = [_][]const u8{bad};
+        idx = 0;
+        try std.testing.expectError(error.InvalidDraftConfThresh, opts.consumeArg(&av, &idx));
+    }
+    for ([_][]const u8{ "--draft-max-gamma=", "--draft-max-gamma=abc", "--draft-max-gamma=0", "--draft-max-gamma=9" }) |bad| {
+        const av = [_][]const u8{bad};
+        idx = 0;
+        try std.testing.expectError(error.InvalidDraftMaxGamma, opts.consumeArg(&av, &idx));
+    }
+
+    // SamplingParams.isGreedy treats non-finite (NaN/Inf) and <=1e-6 consistently across all paths.
+    try std.testing.expect((samp_mod.SamplingParams{ .temperature = 0.0 }).isGreedy());
+    try std.testing.expect((samp_mod.SamplingParams{ .temperature = 1e-6 }).isGreedy());
+    try std.testing.expect((samp_mod.SamplingParams{ .temperature = -1.0 }).isGreedy());
+    try std.testing.expect((samp_mod.SamplingParams{ .temperature = std.math.nan(f32) }).isGreedy());
+    try std.testing.expect((samp_mod.SamplingParams{ .temperature = std.math.inf(f32) }).isGreedy());
+    try std.testing.expect(!(samp_mod.SamplingParams{ .temperature = 0.2 }).isGreedy());
+
+    // verifyExactChain boundaries: rem_budget==0, drafted EOS, bonus EOS, and stop_now mid-chain.
+    const MockHooks = struct {
+        draws: []const u32,
+        eos: u32 = 999,
+        stop_tok: u32 = 998,
+        draw_calls: usize = 0,
+        emitted: [8]u32 = @splat(0),
+        emitted_len: usize = 0,
+        pub fn draw(h: *@This(), row: usize) !u32 {
+            h.draw_calls += 1;
+            return h.draws[row];
+        }
+        pub fn isEos(h: *@This(), tok: u32) bool {
+            return tok == h.eos;
+        }
+        pub fn onEmit(h: *@This(), tok: u32) !bool {
+            h.emitted[h.emitted_len] = tok;
+            h.emitted_len += 1;
+            return tok == h.stop_tok;
+        }
+    };
+    {
+        var h0 = MockHooks{ .draws = &.{ 10, 20 } };
+        const r0 = try verify.verifyExactChain(&.{10}, 0, &h0);
+        try std.testing.expect(r0.hit_stop and r0.emitted == 0 and r0.accepted_drafts == 0 and h0.draw_calls == 0);
+
+        var h_eos_d = MockHooks{ .draws = &.{ 10, 999, 30 } };
+        const r_eos_d = try verify.verifyExactChain(&.{ 10, 20 }, 8, &h_eos_d);
+        try std.testing.expect(r_eos_d.hit_stop and r_eos_d.emitted == 1 and r_eos_d.accepted_drafts == 1);
+        try std.testing.expectEqualSlices(u32, &.{10}, h_eos_d.emitted[0..h_eos_d.emitted_len]);
+
+        var h_eos_b = MockHooks{ .draws = &.{ 10, 20, 999 } };
+        const r_eos_b = try verify.verifyExactChain(&.{ 10, 20 }, 8, &h_eos_b);
+        try std.testing.expect(r_eos_b.hit_stop and r_eos_b.emitted == 2 and r_eos_b.accepted_drafts == 2);
+
+        var h_stop = MockHooks{ .draws = &.{ 10, 998, 30 } };
+        const r_stop = try verify.verifyExactChain(&.{ 10, 998 }, 8, &h_stop);
+        try std.testing.expect(r_stop.hit_stop and r_stop.emitted == 2 and r_stop.accepted_drafts == 1);
+        try std.testing.expectEqualSlices(u32, &.{ 10, 998 }, h_stop.emitted[0..h_stop.emitted_len]);
+    }
 
     // compareExactSequence must accept equal slices and reject value or length mismatches.
     const eq = verify.compareExactSequence(&.{ 1, 2, 3 }, &.{ 1, 2, 3 });
@@ -317,8 +387,9 @@ test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.
     try collectTargetSampled(&m_ref, &prompt, sp_t08_b, &ref_t08_b);
     try collectTargetSampled(&m_ref, &prompt, sp_t10, &ref_t10);
 
-    // Negative controls: distinct seeds diverge from each other and from greedy.
+    // Negative controls: distinct seeds diverge from each other and from greedy (including T=0.2).
     try std.testing.expect(!std.mem.eql(u32, &ref_t08_a, &ref_t08_b));
+    try std.testing.expect(!std.mem.eql(u32, &ref_greedy, &ref_t02));
     try std.testing.expect(!std.mem.eql(u32, &ref_greedy, &ref_t08_a));
     try std.testing.expect(!std.mem.eql(u32, &ref_greedy, &ref_t08_b));
     try std.testing.expect(!std.mem.eql(u32, &ref_greedy, &ref_t10));
@@ -395,5 +466,110 @@ test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.
         const st = try dec_tfq5.generate(prompt[0..8], ref_tfq5.len, false, sp_t08_a, &out, a, null, null);
         try std.testing.expectEqualSlices(u32, &ref_tfq5, out.items);
         try std.testing.expect(st.spec_rounds > 0 and st.drafts_proposed > 0);
+    }
+
+    // Mid-round EOS stop parity at T=0.8 across target-only, argmax, and crn.
+    {
+        const orig_eos = m_spec.c.eos_ids[0];
+        const orig_cnt = m_spec.c.eos_count;
+        defer {
+            m_spec.c.eos_ids[0] = orig_eos;
+            m_spec.c.eos_count = orig_cnt;
+        }
+        var eos_tok: u32 = ref_t08_a[1];
+        for (ref_t08_a[2..]) |tok| {
+            if (tok != ref_t08_a[0]) {
+                eos_tok = tok;
+                break;
+            }
+        }
+        var want_len: usize = 0;
+        while (want_len < ref_t08_a.len and ref_t08_a[want_len] != eos_tok) : (want_len += 1) {}
+        try std.testing.expect(want_len >= 1 and want_len < ref_t08_a.len);
+        m_spec.c.eos_ids[0] = eos_tok;
+        m_spec.c.eos_count = 1;
+        dec.draft_conf_thresh = 0.0;
+        dec.draft_max_gamma = 8;
+        for (modes) |mode| {
+            dec.draft_sample_mode = mode;
+            var out: std.ArrayList(u32) = .empty;
+            defer out.deinit(a);
+            _ = try dec.generate(&prompt, ref_t08_a.len, true, sp_t08_a, &out, a, null, null);
+            try std.testing.expectEqualSlices(u32, ref_t08_a[0..want_len], out.items);
+        }
+    }
+
+    // OOM unwind in CRN proposeSampled & out_ids.append leaves zero leaks and clean recovery.
+    {
+        dec.draft_sample_mode = .crn;
+        dec.draft_conf_thresh = 0.0;
+        dec.draft_max_gamma = 8;
+        const orig_dr_a = drafter.a;
+        var fail_dr = std.testing.FailingAllocator.init(a, .{ .fail_index = 2 });
+        drafter.a = fail_dr.allocator();
+        var oom_out: std.ArrayList(u32) = .empty;
+        defer oom_out.deinit(a);
+        const dr_err = dec.generate(&prompt, 12, false, sp_t08_a, &oom_out, a, null, null);
+        drafter.a = orig_dr_a;
+        try std.testing.expectError(error.OutOfMemory, dr_err);
+
+        var fail_out = std.testing.FailingAllocator.init(a, .{ .fail_index = 1, .resize_fail_index = 0 });
+        var oom_list: std.ArrayList(u32) = .empty;
+        try oom_list.ensureTotalCapacityPrecise(fail_out.allocator(), 1);
+        defer oom_list.deinit(fail_out.allocator());
+        const out_err = dec.generate(&prompt, 12, false, sp_t08_a, &oom_list, fail_out.allocator(), null, null);
+        try std.testing.expectError(error.OutOfMemory, out_err);
+
+        var rec_out: std.ArrayList(u32) = .empty;
+        defer rec_out.deinit(a);
+        _ = try dec.generate(&prompt, ref_t08_a.len, false, sp_t08_a, &rec_out, a, null, null);
+        try std.testing.expectEqualSlices(u32, &ref_t08_a, rec_out.items);
+    }
+
+    // End-to-end 3-arm T>0 parity on PR#2 TFQ5 routed MoE + TFQ5 shared experts target.
+    {
+        try tmp.dir.createDirPath(std.Options.debug_io, "target_moe");
+        try tmp.dir.createDirPath(std.Options.debug_io, "draft_moe");
+        const moe_dir = try std.fs.path.join(a, &.{ base_dir, "target_moe" });
+        defer a.free(moe_dir);
+        const moe_draft_dir = try std.fs.path.join(a, &.{ base_dir, "draft_moe" });
+        defer a.free(moe_draft_dir);
+
+        try tfq5_shared.writeSyntheticMoeErgo(a, moe_dir, .tfq5_shared);
+        try synth.writeSyntheticDsparkDraftCustom(a, moe_draft_dir, 64, 256, "[0, 1]", 2);
+
+        var m_moe = try Model.init(a, &ctx, moe_dir, .{ .max_rows = 32, .max_context = 128, .capture_taps = true });
+        defer m_moe.deinit();
+        try std.testing.expect(m_moe.w.layers[1].ergo.tfq5_moe != null);
+        try std.testing.expect(m_moe.w.layers[1].ergo.shared_up == .tfq5);
+        try std.testing.expect(m_moe.w.layers[1].ergo.shared_down == .tfq5);
+
+        var dr_moe = try ErgoDsparkDrafter.init(a, &ctx, moe_draft_dir, 128);
+        defer dr_moe.deinit();
+        var dec_moe = try ErgoDsparkDecoder.init(a, &m_moe, &dr_moe);
+        defer dec_moe.deinit();
+
+        const moe_prompt = [_]u32{ 5, 11, 23, 7, 42, 99, 13, 17 };
+        var ref_moe_a: [16]u32 = undefined;
+        var ref_moe_b: [16]u32 = undefined;
+        var ref_moe_t1: [16]u32 = undefined;
+        try collectTargetSampled(&m_moe, &moe_prompt, sp_t08_a, &ref_moe_a);
+        try collectTargetSampled(&m_moe, &moe_prompt, sp_t08_b, &ref_moe_b);
+        try collectTargetSampled(&m_moe, &moe_prompt, sp_t10, &ref_moe_t1);
+        try std.testing.expect(!std.mem.eql(u32, &ref_moe_a, &ref_moe_b));
+
+        for (modes) |mode| {
+            dec_moe.draft_sample_mode = mode;
+            for ([_]struct { sp: samp_mod.SamplingParams, ref: []const u32 }{
+                .{ .sp = sp_t08_a, .ref = &ref_moe_a },
+                .{ .sp = sp_t10, .ref = &ref_moe_t1 },
+            }) |cs| {
+                var out: std.ArrayList(u32) = .empty;
+                defer out.deinit(a);
+                const st = try dec_moe.generate(&moe_prompt, cs.ref.len, false, cs.sp, &out, a, null, null);
+                try std.testing.expectEqualSlices(u32, cs.ref, out.items);
+                try std.testing.expect(st.spec_rounds > 0 and st.drafts_proposed > 0);
+            }
+        }
     }
 }

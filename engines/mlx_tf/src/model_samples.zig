@@ -31,7 +31,7 @@ pub const Methods = struct {
         const has_pen = seen_counts != null and
             ((params.repetition_penalty != 1.0 and params.repetition_penalty > 0.0) or
                 params.frequency_penalty != 0.0 or params.presence_penalty != 0.0);
-        if (params.temperature <= 1e-6 and !has_pen) return greedy;
+        if (params.isGreedy() and !has_pen) return greedy;
         const max_v = self.out_val_buf.slice(f32, row + 1)[row];
         const all_logits = self.logits_buf.slice(u16, (row + 1) * self.c.vocab_size);
         const row_logits = all_logits[row * self.c.vocab_size ..][0..self.c.vocab_size];

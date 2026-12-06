@@ -321,12 +321,24 @@ pub fn writeSyntheticErgoTarget(a: std.mem.Allocator, dir_path: []const u8) !voi
 }
 
 pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sliding_window: u32) !void {
+    return writeSyntheticDsparkDraftCustom(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5);
+}
+
+/// Write a synthetic DSpark drafter with custom vocab size and target tap layers (for dense or MoE targets).
+pub fn writeSyntheticDsparkDraftCustom(
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    sliding_window: u32,
+    vocab_size: usize,
+    target_layers_json: []const u8,
+    num_taps: usize,
+) !void {
     const H: usize = 256;
     const inter: usize = 512;
     const nh: usize = 4;
     const nkv: usize = 2;
     const hd: usize = 128;
-    const V: usize = 512;
+    const V: usize = vocab_size;
     const R: usize = 32;
     const n_layers: usize = 2;
 
@@ -341,7 +353,7 @@ pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sli
         \\  "num_attention_heads": 4,
         \\  "num_key_value_heads": 2,
         \\  "head_dim": 128,
-        \\  "vocab_size": 512,
+        \\  "vocab_size": {d},
         \\  "rms_norm_eps": 1e-12,
         \\  "rope_theta": 1000000,
         \\  "sliding_window": {d},
@@ -353,13 +365,13 @@ pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sli
         \\  "dflash_config": {{
         \\    "mask_token_id": 4,
         \\    "projector_type": "dspark",
-        \\    "target_layer_ids": [0, 1, 3, 5, 7],
+        \\    "target_layer_ids": {s},
         \\    "markov_rank": 32,
         \\    "enable_confidence_head": true,
         \\    "confidence_head_with_markov": true
         \\  }}
         \\}}
-    , .{sliding_window});
+    , .{ V, sliding_window, target_layers_json });
     defer a.free(cfg_json);
 
     const cfg_path = try std.fs.path.join(a, &.{ dir_path, "config.json" });
@@ -402,7 +414,7 @@ pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sli
     defer a.free(s_1);
     const s_cw = try a.dupe(usize, &.{ 1, H + R });
     defer a.free(s_cw);
-    const s_fc = try a.dupe(usize, &.{ H, 5 * H });
+    const s_fc = try a.dupe(usize, &.{ H, num_taps * H });
     defer a.free(s_fc);
     const s_h = try a.dupe(usize, &.{H});
     defer a.free(s_h);
