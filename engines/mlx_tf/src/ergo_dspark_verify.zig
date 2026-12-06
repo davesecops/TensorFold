@@ -4,6 +4,7 @@ const std = owner.std;
 const spec_mod = owner.spec_mod;
 const samp_mod = owner.samp_mod;
 const DraftSampleMode = owner.DraftSampleMode;
+const PhaseTimings = owner.PhaseTimings;
 const ErgoDsparkDrafter = owner.ErgoDsparkDrafter;
 const Model = owner.Model;
 const SharedTargetRefs = owner.SharedTargetRefs;
@@ -114,6 +115,14 @@ pub const ErgoDsparkDecoder = struct {
 
     pub fn effectivePrefillChunk(self: *const ErgoDsparkDecoder) u32 {
         return @max(@as(u32, 1), @min(self.target.max_rows, @as(u32, 512)));
+    }
+
+    pub fn lastPhaseTimings(self: *const ErgoDsparkDecoder) PhaseTimings {
+        return .{
+            .draft_ms = self.last_draft_ms_sum,
+            .verify_ms = self.last_verify_ms_sum,
+            .ingest_ms = self.last_ingest_ms_sum,
+        };
     }
 
     /// Generate up to max_tokens with exact-sequence parity to target-only decoding for T=0 and T>0.

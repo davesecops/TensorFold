@@ -427,6 +427,12 @@ pub const DraftSampleMode = enum {
     }
 };
 
+pub const PhaseTimings = struct {
+    draft_ms: f64 = 0.0,
+    verify_ms: f64 = 0.0,
+    ingest_ms: f64 = 0.0,
+};
+
 pub fn parseDraftSampleMode(raw: []const u8) !DraftSampleMode {
     if (std.mem.eql(u8, raw, "argmax")) return .argmax;
     if (std.mem.eql(u8, raw, "crn")) return .crn;
@@ -444,45 +450,33 @@ pub const DsparkDecodeOpts = struct {
         dec.draft_sample_mode = self.sample_mode;
     }
 
-    /// Parse `--draft-sample-mode`, `--draft-conf-thresh`, or `--draft-max-gamma` at `args[idx]`.
-    pub fn consumeArg(self: *DsparkDecodeOpts, args: anytype, idx: usize) !?usize {
-        const arg: []const u8 = args[idx];
+    /// Consume `--draft-sample-mode`, `--draft-conf-thresh`, or `--draft-max-gamma` at `args[idx.*]`.
+    pub fn consumeArg(self: *DsparkDecodeOpts, args: anytype, idx: *usize) !bool {
+        const arg: []const u8 = args[idx.*];
         if (std.mem.eql(u8, arg, "--draft-sample-mode")) {
-            if (idx + 1 >= args.len) return error.MissingDraftSampleMode;
-            self.sample_mode = try parseDraftSampleMode(args[idx + 1]);
-            return 1;
+            if (idx.* + 1 >= args.len) return error.MissingDraftSampleMode;
+            self.sample_mode = try parseDraftSampleMode(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
         }
         const mode_prefix = "--draft-sample-mode=";
         if (std.mem.startsWith(u8, arg, mode_prefix)) {
             self.sample_mode = try parseDraftSampleMode(arg[mode_prefix.len..]);
-            return 0;
+            return true;
         }
         if (std.mem.eql(u8, arg, "--draft-conf-thresh")) {
-            if (idx + 1 >= args.len) return error.InvalidDraftConfThresh;
-            self.conf_thresh = try parseDraftConfThresh(args[idx + 1]);
-            return 1;
+            if (idx.* + 1 >= args.len) return error.InvalidDraftConfThresh;
+            self.conf_thresh = try parseDraftConfThresh(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
         }
         if (std.mem.eql(u8, arg, "--draft-max-gamma")) {
-            if (idx + 1 >= args.len) return error.InvalidDraftMaxGamma;
-            self.max_gamma = try parseDraftMaxGamma(args[idx + 1]);
-            return 1;
+            if (idx.* + 1 >= args.len) return error.InvalidDraftMaxGamma;
+            self.max_gamma = try parseDraftMaxGamma(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
         }
-        return null;
-    }
-
-    pub fn reportArgError(err: anyerror, args: anytype, idx: usize) void {
-        const arg: []const u8 = args[idx];
-        switch (err) {
-            error.MissingDraftSampleMode => std.debug.print("Error: --draft-sample-mode requires a value ('argmax' or 'crn')\n", .{}),
-            error.InvalidDraftSampleMode => {
-                const pfx = "--draft-sample-mode=";
-                const val: []const u8 = if (std.mem.startsWith(u8, arg, pfx)) arg[pfx.len..] else if (idx + 1 < args.len) args[idx + 1] else "";
-                std.debug.print("Error: invalid --draft-sample-mode '{s}' (expected 'argmax' or 'crn')\n", .{val});
-            },
-            error.InvalidDraftConfThresh => std.debug.print("Error: invalid --draft-conf-thresh (expected finite float in [0.0, 1.0])\n", .{}),
-            error.InvalidDraftMaxGamma => std.debug.print("Error: invalid --draft-max-gamma (expected integer in 1..{d})\n", .{max_block_size}),
-            else => std.debug.print("Error: invalid drafter option '{s}': {}\n", .{ arg, err }),
-        }
+        return false;
     }
 };
 

@@ -37,33 +37,49 @@ test "DraftSampleMode parses argmax/crn and DsparkDecodeOpts rejects invalid or 
         "--draft-max-gamma",
         "4",
     };
-    try std.testing.expectEqual(@as(?usize, null), try opts.consumeArg(&argv_ok, 0));
-    try std.testing.expectEqual(@as(?usize, 1), try opts.consumeArg(&argv_ok, 1));
+    var idx: usize = 0;
+    try std.testing.expect(!try opts.consumeArg(&argv_ok, &idx));
+    try std.testing.expectEqual(@as(usize, 0), idx);
+    idx = 1;
+    try std.testing.expect(try opts.consumeArg(&argv_ok, &idx));
+    try std.testing.expectEqual(@as(usize, 2), idx);
     try std.testing.expectEqual(dspark.DraftSampleMode.crn, opts.sample_mode);
-    try std.testing.expectEqual(@as(?usize, 0), try opts.consumeArg(&argv_ok, 3));
+    idx = 3;
+    try std.testing.expect(try opts.consumeArg(&argv_ok, &idx));
+    try std.testing.expectEqual(@as(usize, 3), idx);
     try std.testing.expectEqual(dspark.DraftSampleMode.argmax, opts.sample_mode);
-    try std.testing.expectEqual(@as(?usize, 1), try opts.consumeArg(&argv_ok, 4));
+    idx = 4;
+    try std.testing.expect(try opts.consumeArg(&argv_ok, &idx));
+    try std.testing.expectEqual(@as(usize, 5), idx);
     try std.testing.expectApproxEqAbs(@as(f32, 0.35), opts.conf_thresh, 1e-6);
-    try std.testing.expectEqual(@as(?usize, 1), try opts.consumeArg(&argv_ok, 6));
+    idx = 6;
+    try std.testing.expect(try opts.consumeArg(&argv_ok, &idx));
+    try std.testing.expectEqual(@as(usize, 7), idx);
     try std.testing.expectEqual(@as(usize, 4), opts.max_gamma);
 
     const argv_missing = [_][]const u8{"--draft-sample-mode"};
-    try std.testing.expectError(error.MissingDraftSampleMode, opts.consumeArg(&argv_missing, 0));
+    idx = 0;
+    try std.testing.expectError(error.MissingDraftSampleMode, opts.consumeArg(&argv_missing, &idx));
 
     const argv_bad_sep = [_][]const u8{ "--draft-sample-mode", "bogus" };
-    try std.testing.expectError(error.InvalidDraftSampleMode, opts.consumeArg(&argv_bad_sep, 0));
+    idx = 0;
+    try std.testing.expectError(error.InvalidDraftSampleMode, opts.consumeArg(&argv_bad_sep, &idx));
 
     const argv_bad_eq = [_][]const u8{"--draft-sample-mode=bogus"};
-    try std.testing.expectError(error.InvalidDraftSampleMode, opts.consumeArg(&argv_bad_eq, 0));
+    idx = 0;
+    try std.testing.expectError(error.InvalidDraftSampleMode, opts.consumeArg(&argv_bad_eq, &idx));
 
     const argv_bad_empty_eq = [_][]const u8{"--draft-sample-mode="};
-    try std.testing.expectError(error.InvalidDraftSampleMode, opts.consumeArg(&argv_bad_empty_eq, 0));
+    idx = 0;
+    try std.testing.expectError(error.InvalidDraftSampleMode, opts.consumeArg(&argv_bad_empty_eq, &idx));
 
     const argv_missing_conf = [_][]const u8{"--draft-conf-thresh"};
-    try std.testing.expectError(error.InvalidDraftConfThresh, opts.consumeArg(&argv_missing_conf, 0));
+    idx = 0;
+    try std.testing.expectError(error.InvalidDraftConfThresh, opts.consumeArg(&argv_missing_conf, &idx));
 
     const argv_missing_gamma = [_][]const u8{"--draft-max-gamma"};
-    try std.testing.expectError(error.InvalidDraftMaxGamma, opts.consumeArg(&argv_missing_gamma, 0));
+    idx = 0;
+    try std.testing.expectError(error.InvalidDraftMaxGamma, opts.consumeArg(&argv_missing_gamma, &idx));
 
     // compareExactSequence must accept equal slices and reject value or length mismatches.
     const eq = verify.compareExactSequence(&.{ 1, 2, 3 }, &.{ 1, 2, 3 });
@@ -327,13 +343,14 @@ test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.
             const cb_delta = ctx.stats.command_buffers - cb_before;
             try std.testing.expectEqualSlices(u32, cs.ref, out.items);
             try std.testing.expect(st.rounds > 0 and st.spec_rounds > 0 and st.drafts_proposed > 0);
-            try std.testing.expect(dec.last_draft_ms_sum > 0.0 and dec.last_verify_ms_sum > 0.0 and dec.last_ingest_ms_sum > 0.0);
+            const phase = dec.lastPhaseTimings();
+            try std.testing.expect(phase.draft_ms > 0.0 and phase.verify_ms > 0.0 and phase.ingest_ms > 0.0);
             if (ci == Cases.len - 1) {
                 t10_cbs_per_round[mi] = @as(f64, @floatFromInt(cb_delta)) / @as(f64, @floatFromInt(st.spec_rounds));
             }
         }
 
-        // Confidence-head truncation and reduced draft_max_gamma preserve exact-sequence parity.
+        // Confidence-head truncation and reduced draft_max_gamma preserve exact parity at T=0.2, 0.8, 1.0.
         const cfg_matrix = [_]dspark.DsparkDecodeOpts{
             .{ .conf_thresh = 0.35, .max_gamma = 8, .sample_mode = mode },
             .{ .conf_thresh = 0.99, .max_gamma = 8, .sample_mode = mode },
@@ -343,6 +360,7 @@ test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.
         for (cfg_matrix) |opts| {
             opts.apply(&dec);
             for ([_]struct { sp: samp_mod.SamplingParams, ref: []const u32 }{
+                .{ .sp = sp_t02, .ref = &ref_t02 },
                 .{ .sp = sp_t08_a, .ref = &ref_t08_a },
                 .{ .sp = sp_t10, .ref = &ref_t10 },
             }) |cs| {
@@ -352,6 +370,9 @@ test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.
                 try std.testing.expectEqualSlices(u32, cs.ref, out.items);
                 try std.testing.expect(st.spec_rounds > 0 and st.drafts_proposed > 0);
                 try std.testing.expect(st.drafts_proposed <= opts.max_gamma * st.spec_rounds);
+                if (opts.conf_thresh >= 0.99) {
+                    try std.testing.expectEqual(st.spec_rounds, st.drafts_proposed);
+                }
             }
         }
     }

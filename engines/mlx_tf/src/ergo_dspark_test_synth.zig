@@ -464,3 +464,33 @@ pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sli
     defer a.free(st_path);
     try writeSafetensorsFile(a, st_path, specs.items);
 }
+
+/// Write a synthetic BPE tokenizer mapping printable ASCII 32..126 to IDs 32..126 for chat prompts.
+pub fn writeAsciiTokenizer(a: std.mem.Allocator, dir_path: []const u8, vocab_size: usize) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "{\"version\":\"1.0\",\"added_tokens\":[],\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (0..vocab_size) |i| {
+        if (i > 0) try buf.append(a, ',');
+        if (i >= 32 and i <= 126) {
+            const ch: u8 = @intCast(i);
+            const entry = switch (ch) {
+                '"' => try std.fmt.allocPrint(a, "\"\\\"\":{d}", .{i}),
+                '\\' => try std.fmt.allocPrint(a, "\"\\\\\":{d}", .{i}),
+                else => try std.fmt.allocPrint(a, "\"{c}\":{d}", .{ ch, i }),
+            };
+            defer a.free(entry);
+            try buf.appendSlice(a, entry);
+        } else {
+            const entry = try std.fmt.allocPrint(a, "\"t{d}\":{d}", .{ i, i });
+            defer a.free(entry);
+            try buf.appendSlice(a, entry);
+        }
+    }
+    try buf.appendSlice(a, "},\"merges\":[]}}");
+    const path = try std.fs.path.join(a, &.{ dir_path, "tokenizer.json" });
+    defer a.free(path);
+    const f = try std.Io.Dir.cwd().createFile(std.Options.debug_io, path, .{});
+    defer f.close(std.Options.debug_io);
+    try f.writeStreamingAll(std.Options.debug_io, buf.items);
+}

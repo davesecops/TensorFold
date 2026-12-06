@@ -252,6 +252,32 @@ pub fn cmdCrossCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []cons
     return if (all_ok) 0 else 1;
 }
 
+pub const CliArgResult = enum { unmatched, matched, err };
+
+fn reportDsparkArgError(err: anyerror, args: []const [:0]const u8, idx: usize) void {
+    const arg: []const u8 = args[idx];
+    switch (err) {
+        error.MissingDraftSampleMode => std.debug.print("Error: --draft-sample-mode requires a value ('argmax' or 'crn')\n", .{}),
+        error.InvalidDraftSampleMode => {
+            const pfx = "--draft-sample-mode=";
+            const val: []const u8 = if (std.mem.startsWith(u8, arg, pfx)) arg[pfx.len..] else if (idx + 1 < args.len) args[idx + 1] else "";
+            std.debug.print("Error: invalid --draft-sample-mode '{s}' (expected 'argmax' or 'crn')\n", .{val});
+        },
+        error.InvalidDraftConfThresh => std.debug.print("Error: invalid --draft-conf-thresh (expected finite float in [0.0, 1.0])\n", .{}),
+        error.InvalidDraftMaxGamma => std.debug.print("Error: invalid --draft-max-gamma (expected integer in 1..{d})\n", .{ergo_dspark_mod.max_block_size}),
+        else => std.debug.print("Error: invalid drafter option '{s}': {}\n", .{ arg, err }),
+    }
+}
+
+/// Consume an Ergo-dspark CLI option at `args[idx.*]`, reporting invalid values to stderr.
+pub fn consumeDsparkCliArg(opts: *ergo_dspark_mod.DsparkDecodeOpts, args: []const [:0]const u8, idx: *usize) CliArgResult {
+    const matched = opts.consumeArg(args, idx) catch |err| {
+        reportDsparkArgError(err, args, idx.*);
+        return .err;
+    };
+    return if (matched) .matched else .unmatched;
+}
+
 pub fn runGenerateErgoDspark(
     a: std.mem.Allocator,
     ctx: *mtl.Context,
@@ -352,14 +378,10 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
-        if (draft_opts.consumeArg(rest, i)) |adv_opt| {
-            if (adv_opt) |adv| {
-                i += adv;
-                continue;
-            }
-        } else |err| {
-            ergo_dspark_mod.DsparkDecodeOpts.reportArgError(err, rest, i);
-            return 2;
+        switch (consumeDsparkCliArg(&draft_opts, rest, &i)) {
+            .matched => continue,
+            .err => return 2,
+            .unmatched => {},
         }
         if ((std.mem.eql(u8, rest[i], "--max-tokens") or std.mem.eql(u8, rest[i], "-m")) and i + 1 < rest.len) {
             i += 1;
@@ -410,16 +432,14 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         var spec_ids: std.ArrayList(u32) = .empty;
         defer spec_ids.deinit(a);
         const stats = try dec.generate(ids, max_toks, true, .{ .temperature = 0.0 }, &spec_ids, a, null, null);
-        const g_draft_ms = dec.last_draft_ms_sum;
-        const g_verify_ms = dec.last_verify_ms_sum;
-        const g_ingest_ms = dec.last_ingest_ms_sum;
+        const g_phase = dec.lastPhaseTimings();
 
         target.reset();
         var ref_ids: std.ArrayList(u32) = .empty;
         defer ref_ids.deinit(a);
         var cur = try target.prefill(ids, 128);
         const t_ref0 = nowMs();
-        if (!target.c.isEos(cur)) {
+        if (max_toks > 0 and !target.c.isEos(cur)) {
             try ref_ids.append(a, cur);
             while (ref_ids.items.len < max_toks) {
                 cur = try target.step(cur);
@@ -440,9 +460,9 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
             stats.avgTokensPerRound(),
             stats.drafts_accepted,
             stats.drafts_proposed,
-            g_draft_ms,
-            g_verify_ms,
-            g_ingest_ms,
+            g_phase.draft_ms,
+            g_phase.verify_ms,
+            g_phase.ingest_ms,
             ref_tps,
             stats.tokPerSec() / @max(ref_tps, 1e-6),
             cmp.matched,
@@ -460,9 +480,7 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     var spec_samp_ids: std.ArrayList(u32) = .empty;
     defer spec_samp_ids.deinit(a);
     const s_stats = try dec.generate(samp_ids, max_toks, true, sp, &spec_samp_ids, a, null, null);
-    const s_draft_ms = dec.last_draft_ms_sum;
-    const s_verify_ms = dec.last_verify_ms_sum;
-    const s_ingest_ms = dec.last_ingest_ms_sum;
+    const s_phase = dec.lastPhaseTimings();
 
     target.reset();
     var ref_samp_ids: std.ArrayList(u32) = .empty;
@@ -471,7 +489,7 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     _ = try target.prefill(samp_ids, 128);
     var s_cur = try target.sampleRow(0, sp, &samp_rng);
     const ts_ref0 = nowMs();
-    if (!target.c.isEos(s_cur)) {
+    if (max_toks > 0 and !target.c.isEos(s_cur)) {
         try ref_samp_ids.append(a, s_cur);
         while (ref_samp_ids.items.len < max_toks) {
             _ = try target.stepWithLogits(s_cur);
@@ -492,9 +510,9 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         s_stats.avgTokensPerRound(),
         s_stats.drafts_accepted,
         s_stats.drafts_proposed,
-        s_draft_ms,
-        s_verify_ms,
-        s_ingest_ms,
+        s_phase.draft_ms,
+        s_phase.verify_ms,
+        s_phase.ingest_ms,
         s_ref_tps,
         s_stats.tokPerSec() / @max(s_ref_tps, 1e-6),
         s_cmp.matched,

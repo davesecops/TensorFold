@@ -50,10 +50,8 @@ fn formatTensorfoldJson(
     used_drafts: bool,
     tok_sha256: *const [64]u8,
     stats: spec_mod.SpecStats,
-    draft_ms: f64,
-    verify_ms: f64,
-    ingest_ms: f64,
-    sample_mode: []const u8,
+    phase: ergo_dspark_mod.PhaseTimings,
+    sample_mode: ?ergo_dspark_mod.DraftSampleMode,
 ) ![]u8 {
     return std.fmt.allocPrint(
         a,
@@ -68,10 +66,10 @@ fn formatTensorfoldJson(
             stats.drafts_proposed,
             stats.drafts_accepted,
             stats.avgTokensPerRound(),
-            draft_ms,
-            verify_ms,
-            ingest_ms,
-            sample_mode,
+            phase.draft_ms,
+            phase.verify_ms,
+            phase.ingest_ms,
+            if (sample_mode) |m| m.name() else "none",
         },
     );
 }
@@ -374,10 +372,8 @@ pub const Methods = struct {
         var stats = spec_mod.SpecStats{};
         var cached_tokens: usize = 0;
         var hit_stop_seq = false;
-        var draft_ms: f64 = 0.0;
-        var verify_ms: f64 = 0.0;
-        var ingest_ms: f64 = 0.0;
-        var active_sample_mode: []const u8 = "none";
+        var phase = ergo_dspark_mod.PhaseTimings{};
+        var active_sample_mode: ?ergo_dspark_mod.DraftSampleMode = null;
 
         // Fast Ergo-dspark path supporting greedy T=0, exact-sequence T>0 (argmax/crn), and HybridPrefixCache.
         const ran_ergo_dspark = (self.qwen4 == null and allow_draft and self.ergo_dspark_dec != null and !has_images and !has_penalties);
@@ -386,7 +382,7 @@ pub const Methods = struct {
             const prev_mode = ed.draft_sample_mode;
             if (req_draft_sample_mode) |rm| ed.draft_sample_mode = rm;
             defer ed.draft_sample_mode = prev_mode;
-            active_sample_mode = ed.draft_sample_mode.name();
+            active_sample_mode = ed.draft_sample_mode;
             const need_logits = (sampling.temperature > 1e-6);
             const NonStreamStop = struct {
                 a: std.mem.Allocator,
@@ -421,9 +417,7 @@ pub const Methods = struct {
             } else {
                 stats = try ed.generateWithStop(prompt_ids, max_tokens_clamped, true, sampling, &out_ids, self.a, tok_cb, stop_cb, cb_ptr);
             }
-            draft_ms = ed.last_draft_ms_sum;
-            verify_ms = ed.last_verify_ms_sum;
-            ingest_ms = ed.last_ingest_ms_sum;
+            phase = ed.lastPhaseTimings();
             if ((stream and sse_ctx.hit_stop) or (!stream and ns.hit)) hit_stop_seq = true;
         }
 
@@ -532,7 +526,7 @@ pub const Methods = struct {
 
         const finish_reason: []const u8 = if (hit_stop_seq or stats.tokens_generated < max_tokens_clamped) "stop" else "length";
         const tok_sha256 = tokenSha256(out_ids.items);
-        const tf_meta = try formatTensorfoldJson(self.a, used_drafts, &tok_sha256, stats, draft_ms, verify_ms, ingest_ms, active_sample_mode);
+        const tf_meta = try formatTensorfoldJson(self.a, used_drafts, &tok_sha256, stats, phase, active_sample_mode);
         defer self.a.free(tf_meta);
 
         if (stream) {

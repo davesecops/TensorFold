@@ -17,35 +17,6 @@ extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 extern "c" fn close(fd: c_int) c_int;
 
-fn writeAsciiTokenizer(a: std.mem.Allocator, dir_path: []const u8, vocab_size: usize) !void {
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(a);
-    try buf.appendSlice(a, "{\"version\":\"1.0\",\"added_tokens\":[],\"model\":{\"type\":\"BPE\",\"vocab\":{");
-    for (0..vocab_size) |i| {
-        if (i > 0) try buf.append(a, ',');
-        if (i >= 32 and i <= 126) {
-            const ch: u8 = @intCast(i);
-            const entry = switch (ch) {
-                '"' => try std.fmt.allocPrint(a, "\"\\\"\":{d}", .{i}),
-                '\\' => try std.fmt.allocPrint(a, "\"\\\\\":{d}", .{i}),
-                else => try std.fmt.allocPrint(a, "\"{c}\":{d}", .{ ch, i }),
-            };
-            defer a.free(entry);
-            try buf.appendSlice(a, entry);
-        } else {
-            const entry = try std.fmt.allocPrint(a, "\"t{d}\":{d}", .{ i, i });
-            defer a.free(entry);
-            try buf.appendSlice(a, entry);
-        }
-    }
-    try buf.appendSlice(a, "},\"merges\":[]}}");
-    const path = try std.fs.path.join(a, &.{ dir_path, "tokenizer.json" });
-    defer a.free(path);
-    const f = try std.Io.Dir.cwd().createFile(std.Options.debug_io, path, .{});
-    defer f.close(std.Options.debug_io);
-    try f.writeStreamingAll(std.Options.debug_io, buf.items);
-}
-
 fn sendHttp(a: std.mem.Allocator, srv: *ServerEngine, raw_req: []const u8) ![]u8 {
     var fds: [2]c_int = undefined;
     if (socketpair(1, 1, 0, &fds) != 0) return error.SocketFailed;
@@ -169,7 +140,7 @@ test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, an
     defer a.free(draft_dir);
 
     try synth.writeSyntheticErgoTarget(a, target_dir);
-    try writeAsciiTokenizer(a, target_dir, 512);
+    try synth.writeAsciiTokenizer(a, target_dir, 512);
     try synth.writeSyntheticDsparkDraft(a, draft_dir, 64);
 
     var m_ref = try Model.init(a, &ctx, target_dir, .{ .max_rows = 32, .max_context = 256, .capture_taps = false });
@@ -315,7 +286,7 @@ test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, an
     const tfq5_dir = try std.fs.path.join(a, &.{ base_dir, "target_tfq5" });
     defer a.free(tfq5_dir);
     try synth.writeSyntheticErgoTarget(a, tfq5_dir);
-    try writeAsciiTokenizer(a, tfq5_dir, 512);
+    try synth.writeAsciiTokenizer(a, tfq5_dir, 512);
     var prng = std.Random.DefaultPrng.init(0x7F05BEEF);
     try synth.writeSyntheticTfq5DenseShard(a, tfq5_dir, &.{
         .{ .name = "layers.0.attention.wqkv", .rows = 1024, .cols = 256, .rate_x2 = 9, .scale = 0.08 },

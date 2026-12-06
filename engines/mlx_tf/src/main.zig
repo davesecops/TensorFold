@@ -258,14 +258,10 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
-        if (draft_opts.consumeArg(rest, i)) |adv_opt| {
-            if (adv_opt) |adv| {
-                i += adv;
-                continue;
-            }
-        } else |err| {
-            ergo_dspark_mod.DsparkDecodeOpts.reportArgError(err, rest, i);
-            return 2;
+        switch (main_draft_check.consumeDsparkCliArg(&draft_opts, rest, &i)) {
+            .matched => continue,
+            .err => return 2,
+            .unmatched => {},
         }
         if ((std.mem.eql(u8, rest[i], "--prompt") or std.mem.eql(u8, rest[i], "-p")) and i + 1 < rest.len) {
             i += 1;
@@ -502,14 +498,10 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
-        if (draft_opts.consumeArg(rest, i)) |adv_opt| {
-            if (adv_opt) |adv| {
-                i += adv;
-                continue;
-            }
-        } else |err| {
-            ergo_dspark_mod.DsparkDecodeOpts.reportArgError(err, rest, i);
-            return 2;
+        switch (main_draft_check.consumeDsparkCliArg(&draft_opts, rest, &i)) {
+            .matched => continue,
+            .err => return 2,
+            .unmatched => {},
         }
         if (std.mem.eql(u8, rest[i], "--host") and i + 1 < rest.len) {
             i += 1;

@@ -249,8 +249,12 @@ pub const ServerEngine = struct {
         return if (self.ctx) |c| c.has_tensor_ops else false;
     }
 
+    fn draftSampleMode(self: *const ServerEngine) ?ergo_dspark_mod.DraftSampleMode {
+        return if (self.ergo_dspark_dec) |ed| ed.draft_sample_mode else null;
+    }
+
     fn draftSampleModeName(self: *const ServerEngine) []const u8 {
-        return if (self.ergo_dspark_dec) |ed| ed.draft_sample_mode.name() else "none";
+        return if (self.draftSampleMode()) |m| m.name() else "none";
     }
 
     pub fn deinit(self: *ServerEngine) void {
