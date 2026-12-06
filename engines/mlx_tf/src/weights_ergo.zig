@@ -247,6 +247,13 @@ pub fn loadErgo(
             const dn_ck2 = std.fmt.bufPrint(&kbuf3, "{s}layers.{d}.feed_forward.w_down.weight", .{ prefix, li }) catch return error.NameTooLong;
             el.dense_down = try loadErgoLinear(w, ctx, ckpt, t5_ptr, dn_mod, &.{ dn_ck0, dn_ck1, dn_ck2 }, H, D0);
         } else {
+            const store = t5_ptr orelse return error.MissingErgoRoutedExperts;
+            const routed = store.findMoeLayer(li) orelse return error.MissingErgoRoutedExperts;
+            if (routed.has_gate or routed.num_experts != E or routed.hidden_size != H or routed.moe_inter != c.moe_intermediate_size) {
+                return error.Tfq5BadMoeShard;
+            }
+            el.tfq5_moe = routed;
+
             // Router (`gate_kernel [H, E]` -> TRANSPOSE to `[E, H]` BF16, `router_bias` -> F32)
             const gk_t = getLayerOpt(ckpt, &kbuf0, prefix, li, "feed_forward.gate_kernel") orelse
                 try getLayer(ckpt, &kbuf0, prefix, li, "feed_forward.gate_kernel.weight");
@@ -273,16 +280,6 @@ pub fn loadErgo(
             const sdn_ck0 = std.fmt.bufPrint(&kbuf1, "{s}layers.{d}.feed_forward.shared_down_proj", .{ prefix, li }) catch return error.NameTooLong;
             const sdn_ck1 = std.fmt.bufPrint(&kbuf2, "{s}layers.{d}.feed_forward.shared_down_proj.weight", .{ prefix, li }) catch return error.NameTooLong;
             el.shared_down = try loadErgoTransposedLinear(w, ctx, ckpt, t5_ptr, sdn_mod, &.{ sdn_ck0, sdn_ck1 }, H, S);
-
-            // Zero-copy TFQ5 2-projection routed experts (`moe_L{ll}.tffp5`)
-            if (t5_ptr) |t5| {
-                if (t5.findMoeLayer(li)) |ml| {
-                    if (ml.has_gate or ml.num_experts != E or ml.hidden_size != H or ml.moe_inter != c.moe_intermediate_size) {
-                        return error.Tfq5BadMoeShard;
-                    }
-                    el.tfq5_moe = ml;
-                }
-            }
         }
     }
 }

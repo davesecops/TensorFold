@@ -342,12 +342,11 @@ pub const Store = struct {
         return store;
     }
 
-    pub fn findChecked(self: *const Store, module: []const u8, expected_n: usize, expected_k: usize) !?Matrix {
+    fn lookup(self: *const Store, module: []const u8) ?Matrix {
         const key = canonicalModule(module);
         const e = self.index.get(key) orelse return null;
         const sh = &self.shards.items[e.shard_idx];
         const m = &sh.metas[e.meta_idx];
-        if (m.orig_R != expected_n or m.orig_C != expected_k) return error.InvalidShape;
         return .{
             .words = sh.weights_buf.view(@intCast(m.word_off * 4)),
             .scales = sh.scales_buf.view(@as(usize, m.sc_off) * 2),
@@ -365,8 +364,17 @@ pub const Store = struct {
         };
     }
 
+    pub fn findChecked(self: *const Store, module: []const u8, expected_n: usize, expected_k: usize) !?Matrix {
+        const m = self.lookup(module) orelse return null;
+        if (m.orig_n != expected_n or m.orig_k != expected_k) return error.InvalidShape;
+        return m;
+    }
+
     pub fn find(self: *const Store, module: []const u8, expected_n: usize, expected_k: usize) ?Matrix {
-        return self.findChecked(module, expected_n, expected_k) catch null;
+        const m = self.lookup(module) orelse return null;
+        if (m.orig_n == expected_n and m.orig_k == expected_k) return m;
+        if (m.n == expected_n and m.k == expected_k) return m;
+        return null;
     }
 
     pub fn findMoeLayer(self: *const Store, layer_idx: usize) ?*const MoeLayer {

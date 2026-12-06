@@ -10,6 +10,13 @@ const tables = @import("tfq5_tables.zig");
 const f32ToBf16 = ergo.f32ToBf16;
 const bf16ToF32 = ergo.bf16ToF32;
 
+pub fn testContext(capacity: usize) !mtl.Context {
+    return mtl.Context.init(capacity) catch |err| switch (err) {
+        error.NoMetalDevice => error.SkipZigTest,
+        else => err,
+    };
+}
+
 const StEntry = struct {
     name: []const u8,
     dtype: []const u8,
@@ -64,6 +71,7 @@ const Tfp5Spec = struct {
     name: []const u8,
     R: u32,
     C: u32,
+    orig_rows: ?u32 = null,
     rate_x2: u32,
     words: []const u32,
     scales: []const u16,
@@ -108,7 +116,7 @@ fn writeTfp5Shard(a: std.mem.Allocator, path: []const u8, specs: []const Tfp5Spe
         @memcpy(meta.name[0..s.name.len], s.name);
         meta.R = s.R;
         meta.C = s.C;
-        meta.orig_R = s.R;
+        meta.orig_R = s.orig_rows orelse s.R;
         meta.orig_C = s.C;
         meta.rate_x2 = s.rate_x2;
         meta.sc_off = sc_cur;
@@ -194,6 +202,7 @@ pub const SharedMode = enum {
     bad_gate_shape,
     bad_gate_dtype_i32,
     bad_tfq5_swapped,
+    bad_tfq5_padded,
     bad_norm_shape,
 };
 
@@ -235,18 +244,28 @@ pub fn writeSyntheticMoeErgo(a: std.mem.Allocator, dir_path: []const u8, mode: S
     const up_scales = [_]u16{ sc_val, sc_val };
     const dn_scales = [_]u16{ sc_val, sc_val };
 
-    if (mode == .tfq5_shared or mode == .bad_tfq5_swapped) {
-        const pw = tfq5.buildCanonicalPwV5();
-        const pw_path = try std.fs.path.join(a, &.{ dir_path, tfq5.tables_filename });
-        defer a.free(pw_path);
-        try writeFile(pw_path, std.mem.asBytes(&pw));
+    const pw = tfq5.buildCanonicalPwV5();
+    const pw_path = try std.fs.path.join(a, &.{ dir_path, tfq5.tables_filename });
+    defer a.free(pw_path);
+    try writeFile(pw_path, std.mem.asBytes(&pw));
 
+    const routed_path = try std.fs.path.join(a, &.{ dir_path, "moe_L01.tffp5" });
+    defer a.free(routed_path);
+    var experts: [E * 2]Tfp5Spec = undefined;
+    inline for (0..E) |i| {
+        experts[2 * i] = .{ .name = std.fmt.comptimePrint("e{d}.up", .{i}), .R = S, .C = H, .rate_x2 = rate_x2, .words = up_words, .scales = &up_scales };
+        experts[2 * i + 1] = .{ .name = std.fmt.comptimePrint("e{d}.down", .{i}), .R = H, .C = S, .rate_x2 = rate_x2, .words = dn_words, .scales = &dn_scales };
+    }
+    try writeTfp5Shard(a, routed_path, &experts);
+
+    const shared_shard = mode == .tfq5_shared or mode == .bad_tfq5_swapped or mode == .bad_tfq5_padded;
+    if (shared_shard) {
         const shard_path = try std.fs.path.join(a, &.{ dir_path, "dense.tffp5" });
         defer a.free(shard_path);
         const up_r: u32 = if (mode == .bad_tfq5_swapped) H else S;
         const up_c: u32 = if (mode == .bad_tfq5_swapped) S else H;
         try writeTfp5Shard(a, shard_path, &.{
-            .{ .name = "layers.1.feed_forward.shared_up_proj", .R = up_r, .C = up_c, .rate_x2 = rate_x2, .words = up_words, .scales = &up_scales },
+            .{ .name = "layers.1.feed_forward.shared_up_proj", .R = up_r, .C = up_c, .orig_rows = if (mode == .bad_tfq5_padded) S - 1 else null, .rate_x2 = rate_x2, .words = up_words, .scales = &up_scales },
             .{ .name = "layers.1.feed_forward.shared_down_proj", .R = H, .C = S, .rate_x2 = rate_x2, .words = dn_words, .scales = &dn_scales },
         });
     }
@@ -383,7 +402,7 @@ pub fn writeSyntheticMoeErgo(a: std.mem.Allocator, dir_path: []const u8, mode: S
                     }
                     try specs.append(a, .{ .name = item.name, .dtype = dt, .shape = item.shape, .data = raw });
                 }
-            } else if (mode != .tfq5_shared and mode != .bad_tfq5_swapped) {
+            } else if (!shared_shard) {
                 try addZero(a, &specs, &bufs, "layers.1.feed_forward.shared_down_proj", "BF16", &s_sh, S * H * 2);
                 const up_name = "layers.1.feed_forward.shared_up_proj";
                 switch (mode) {
@@ -404,7 +423,7 @@ pub fn writeSyntheticMoeErgo(a: std.mem.Allocator, dir_path: []const u8, mode: S
 }
 
 test "bf16_linear_mm matches bf16_linear_mv1 with 0-ULP parity across rows 2..17 including cancellation" {
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = try testContext(32);
     defer ctx.deinit();
 
     const lib = try ctx.compileSource(shaders.affine_any, .fast);
@@ -483,7 +502,7 @@ test "bf16_linear_mm matches bf16_linear_mv1 with 0-ULP parity across rows 2..17
 
 test "Ergo TFQ5 shared experts match dequantized BF16 and stay 0-ULP exact across verifyChain rows 2..9" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(128) catch return;
+    var ctx = try testContext(128);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});

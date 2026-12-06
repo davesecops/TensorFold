@@ -1,7 +1,6 @@
 //! Preflight adversarial tests: 4-lane bf16_linear_mm FMA/add_res/strided, F16/F32 shared experts, refusal & unwind.
 const std = @import("std");
 const ergo = @import("ergo.zig");
-const mtl = @import("metal4.zig");
 const model_mod = @import("model.zig");
 const shaders = @import("shaders");
 const shared_test = @import("ergo_tfq5_shared_test.zig");
@@ -10,7 +9,7 @@ const f32ToBf16 = ergo.f32ToBf16;
 const bf16ToF32 = ergo.bf16ToF32;
 
 test "bf16_linear_mm matches bf16_linear_mv1 on all 4 tile lanes, add_res=1, odd K/N, and unaligned ldx/ldo" {
-    var ctx = mtl.Context.init(32) catch return;
+    var ctx = try shared_test.testContext(32);
     defer ctx.deinit();
 
     const lib = try ctx.compileSource(shaders.affine_any, .fast);
@@ -101,7 +100,7 @@ test "bf16_linear_mm matches bf16_linear_mv1 on all 4 tile lanes, add_res=1, odd
 
 test "Ergo shared-expert loader admits F16 and F32 dtypes matching BF16 reference" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(128) catch return;
+    var ctx = try shared_test.testContext(128);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -154,7 +153,7 @@ test "Ergo shared-expert loader admits F16 and F32 dtypes matching BF16 referenc
 
 test "Ergo loader refuses malformed tensors and unwinds Metal residency cleanly on error and OOM" {
     const a = std.testing.allocator;
-    var ctx = mtl.Context.init(128) catch return;
+    var ctx = try shared_test.testContext(128);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -172,6 +171,7 @@ test "Ergo loader refuses malformed tensors and unwinds Metal residency cleanly 
         .{ .name = "gate_shape", .mode = .bad_gate_shape, .expected = error.InvalidShape },
         .{ .name = "gate_i32", .mode = .bad_gate_dtype_i32, .expected = error.UnsupportedDType },
         .{ .name = "tfq5_swapped", .mode = .bad_tfq5_swapped, .expected = error.InvalidShape },
+        .{ .name = "padded", .mode = .bad_tfq5_padded, .expected = error.InvalidShape },
         .{ .name = "norm_shape", .mode = .bad_norm_shape, .expected = error.InvalidShape },
     };
 
@@ -221,4 +221,87 @@ test "Ergo loader refuses malformed tensors and unwinds Metal residency cleanly 
     try std.testing.expect(m_retry.w.layers[1].ergo.shared_up == .tfq5);
     const tok = try m_retry.prefill(&.{ 5, 17, 42 }, 64);
     try std.testing.expect(tok < m_retry.c.vocab_size);
+}
+
+test "Ergo shared expert prefill and subsequent decode are bit-exact across chunk sizes" {
+    const a = std.testing.allocator;
+    var ctx = try shared_test.testContext(128);
+    defer ctx.deinit();
+
+    const prompt = [_]u32{ 210, 195, 52, 41, 234, 142, 126, 184 };
+    for ([_]shared_test.SharedMode{ .bf16_dequant, .tfq5_shared }) |mode| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer a.free(path);
+        try shared_test.writeSyntheticMoeErgo(a, path, mode);
+        var m = try model_mod.Model.init(a, &ctx, path, .{ .max_context = 64 });
+        defer m.deinit();
+        try std.testing.expect(m.w.layers[1].ergo.tfq5_moe != null);
+        const vocab = m.c.vocab_size;
+        const pick = try m.prefill(&prompt, 1);
+        const prompt_logits = try a.dupe(u16, m.logits_buf.slice(u16, vocab));
+        defer a.free(prompt_logits);
+        const next = try m.stepWithLogits(pick);
+        const decode_logits = try a.dupe(u16, m.logits_buf.slice(u16, vocab));
+        defer a.free(decode_logits);
+        for ([_]u32{ 2, 3, 8 }) |chunk| {
+            m.reset();
+            try std.testing.expectEqual(pick, try m.prefill(&prompt, chunk));
+            try std.testing.expectEqualSlices(u16, prompt_logits, m.logits_buf.slice(u16, vocab));
+            try std.testing.expectEqual(next, try m.stepWithLogits(pick));
+            try std.testing.expectEqualSlices(u16, decode_logits, m.logits_buf.slice(u16, vocab));
+        }
+    }
+}
+
+test "Ergo requires routed experts with BF16 and TFQ5 shared weights and admits a repaired checkpoint" {
+    const a = std.testing.allocator;
+    const io = std.Options.debug_io;
+    var ctx = try shared_test.testContext(128);
+    defer ctx.deinit();
+    const baseline = ctx.residencyAllocationCount();
+    for ([_]shared_test.SharedMode{ .bf16_dequant, .tfq5_shared }) |mode| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer a.free(path);
+        try shared_test.writeSyntheticMoeErgo(a, path, mode);
+        const tfq5 = @import("tfq5.zig");
+        const faults = [_][2][]const u8{
+            .{ tfq5.tables_filename, "absent.bin" },
+            .{ "moe_L01.tffp5", "moe_L02.tffp5" },
+        };
+        for (faults) |names| {
+            try tmp.dir.rename(names[0], tmp.dir, names[1], io);
+            try std.testing.expectError(error.MissingErgoRoutedExperts, model_mod.Model.init(a, &ctx, path, .{ .max_context = 64 }));
+            try std.testing.expectEqual(baseline, ctx.residencyAllocationCount());
+            try tmp.dir.rename(names[1], tmp.dir, names[0], io);
+            var m = try model_mod.Model.init(a, &ctx, path, .{ .max_context = 64 });
+            defer m.deinit();
+            try std.testing.expectEqual(@as(u32, 4), m.w.layers[1].ergo.tfq5_moe.?.num_experts);
+            _ = try m.prefill(&.{ 5, 17, 42 }, 2);
+        }
+        try std.testing.expectEqual(baseline, ctx.residencyAllocationCount());
+    }
+}
+
+test "TFQ5 lookup preserves padded generic shapes and checks logical Ergo shapes" {
+    const a = std.testing.allocator;
+    var ctx = try shared_test.testContext(32);
+    defer ctx.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(path);
+    try shared_test.writeSyntheticMoeErgo(a, path, .bad_tfq5_padded);
+    var store = (try @import("tfq5.zig").Store.open(a, &ctx, path)).?;
+    defer store.deinit();
+    const key = "layers.1.feed_forward.shared_up_proj";
+    const padded = store.find(key, 128, 256) orelse return error.MissingPaddedMatrix;
+    try std.testing.expectEqual(@as(u32, 127), padded.orig_n);
+    try std.testing.expect((try store.findChecked(key, 127, 256)) != null);
+    try std.testing.expectError(error.InvalidShape, store.findChecked(key, 128, 256));
+    try std.testing.expect(store.find(key, 126, 256) == null);
+    try std.testing.expect((try store.findChecked("absent", 128, 256)) == null);
 }
