@@ -1,6 +1,7 @@
 //! HTTP SSE, per-phase timing breakdown, and draft_sample_mode validation tests for Ergo-dspark.
 const std = @import("std");
 const dspark = @import("ergo_dspark.zig");
+const mtl = @import("metal4.zig");
 const model_mod = @import("model.zig");
 const srv_mod = @import("server.zig");
 const tok_mod = @import("tokenizer.zig");
@@ -17,7 +18,7 @@ extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 extern "c" fn close(fd: c_int) c_int;
 
-fn sendHttp(a: std.mem.Allocator, srv: *ServerEngine, raw_req: []const u8) ![]u8 {
+pub fn sendHttp(a: std.mem.Allocator, srv: *ServerEngine, raw_req: []const u8) ![]u8 {
     var fds: [2]c_int = undefined;
     if (socketpair(1, 1, 0, &fds) != 0) return error.SocketFailed;
     defer _ = close(fds[0]);
@@ -37,7 +38,7 @@ fn sendHttp(a: std.mem.Allocator, srv: *ServerEngine, raw_req: []const u8) ![]u8
     return resp.toOwnedSlice(a);
 }
 
-fn postJson(a: std.mem.Allocator, srv: *ServerEngine, path: []const u8, body: []const u8) ![]u8 {
+pub fn postJson(a: std.mem.Allocator, srv: *ServerEngine, path: []const u8, body: []const u8) ![]u8 {
     const req = try std.fmt.allocPrint(
         a,
         "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
@@ -47,7 +48,7 @@ fn postJson(a: std.mem.Allocator, srv: *ServerEngine, path: []const u8, body: []
     return sendHttp(a, srv, req);
 }
 
-const HttpSpecMeta = struct {
+pub const HttpSpecMeta = struct {
     drafts: bool,
     rounds: usize,
     drafted: usize,
@@ -65,11 +66,11 @@ const HttpSpecMeta = struct {
     finish_len: usize = 0,
     token_sha256: [64]u8,
 
-    fn mode(self: *const HttpSpecMeta) []const u8 {
+    pub fn mode(self: *const HttpSpecMeta) []const u8 {
         return self.mode_buf[0..self.mode_len];
     }
 
-    fn finishReason(self: *const HttpSpecMeta) []const u8 {
+    pub fn finishReason(self: *const HttpSpecMeta) []const u8 {
         return self.finish_buf[0..self.finish_len];
     }
 };
@@ -82,7 +83,7 @@ fn jsonF64(val: std.json.Value) !f64 {
     };
 }
 
-fn parseHttpSpecMeta(a: std.mem.Allocator, resp: []const u8, is_stream: bool) !HttpSpecMeta {
+pub fn parseHttpSpecMeta(a: std.mem.Allocator, resp: []const u8, is_stream: bool) !HttpSpecMeta {
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
     const body_off = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return error.InvalidHttpResponse;
     const body = resp[body_off + 4 ..];
@@ -155,9 +156,9 @@ fn parseHttpSpecMeta(a: std.mem.Allocator, resp: []const u8, is_stream: bool) !H
     return out;
 }
 
-test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, and HTTP 400 mode validation" {
+pub fn runHttpSse3ArmParity(init_fn: *const fn (usize) mtl.Error!mtl.Context) !void {
     const a = std.testing.allocator;
-    var ctx = synth.initTestContext(64) catch return;
+    var ctx = try synth.initTestContextWith(64, init_fn);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -482,4 +483,8 @@ test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, an
 
     try std.testing.expectEqualStrings(&m68_f.token_sha256, &m68_a.token_sha256);
     try std.testing.expectEqualStrings(&m68_f.token_sha256, &m68_c.token_sha256);
+}
+
+test "HTTP SSE /v1/chat/completions 3-arm prose_seeded parity, phase timings, and HTTP 400 mode validation" {
+    try runHttpSse3ArmParity(mtl.Context.init);
 }

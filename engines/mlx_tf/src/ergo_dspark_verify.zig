@@ -23,6 +23,27 @@ pub const ExactSeqMatch = struct {
     matched: usize,
 };
 
+pub const DsparkCheckStatus = enum {
+    pass,
+    unexercised,
+    diff,
+
+    pub fn label(self: DsparkCheckStatus) []const u8 {
+        return switch (self) {
+            .pass => "100% BIT-EXACT",
+            .unexercised => "UNEXERCISED (0 proposals)",
+            .diff => "DIFF",
+        };
+    }
+};
+
+/// Qualify a dspark-check case: mismatches fail, and 0 proposals cannot certify speculative mode parity.
+pub fn qualifyDsparkCheck(exact: bool, drafts_proposed: usize) DsparkCheckStatus {
+    if (!exact) return .diff;
+    if (drafts_proposed == 0) return .unexercised;
+    return .pass;
+}
+
 /// Compare two token sequences element-by-element and report exact equality plus matched count.
 pub fn compareExactSequence(ref: []const u32, got: []const u32) ExactSeqMatch {
     var exact = (ref.len == got.len);
@@ -48,13 +69,13 @@ pub fn verifyExactChain(draft_tokens: []const u32, rem_budget: usize, hooks: any
         }
         const stop_now = try hooks.onEmit(emitted);
         res.emitted += 1;
+        const matched = (emitted == draft_tok);
+        if (matched) res.accepted_drafts += 1;
         if (stop_now or res.emitted >= rem_budget) {
             res.hit_stop = true;
             break;
         }
-        if (emitted == draft_tok) {
-            res.accepted_drafts += 1;
-        } else {
+        if (!matched) {
             res.next_anchor = emitted;
             break;
         }

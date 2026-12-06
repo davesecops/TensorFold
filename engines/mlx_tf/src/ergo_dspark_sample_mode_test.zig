@@ -1,6 +1,7 @@
 //! Tests for selectable argmax/crn exact-sequence T>0 Ergo-dspark speculative decoding.
 const std = @import("std");
 const dspark = @import("ergo_dspark.zig");
+const mtl = @import("metal4.zig");
 const verify = @import("ergo_dspark_verify.zig");
 const model_mod = @import("model.zig");
 const samp_mod = @import("sampler.zig");
@@ -13,6 +14,7 @@ const ErgoDsparkDecoder = dspark.ErgoDsparkDecoder;
 
 test {
     _ = @import("ergo_dspark_sample_mode_http_test.zig");
+    _ = @import("ergo_dspark_sample_qa_test.zig");
 }
 
 test "DraftSampleMode parses argmax/crn and DsparkDecodeOpts rejects invalid or missing CLI flags" {
@@ -147,8 +149,13 @@ test "DraftSampleMode parses argmax/crn and DsparkDecodeOpts rejects invalid or 
 
         var h_stop = MockHooks{ .draws = &.{ 10, 998, 30 } };
         const r_stop = try verify.verifyExactChain(&.{ 10, 998 }, 8, &h_stop);
-        try std.testing.expect(r_stop.hit_stop and r_stop.emitted == 2 and r_stop.accepted_drafts == 1);
+        try std.testing.expect(r_stop.hit_stop and r_stop.emitted == 2 and r_stop.accepted_drafts == 2);
         try std.testing.expectEqualSlices(u32, &.{ 10, 998 }, h_stop.emitted[0..h_stop.emitted_len]);
+
+        var h_stop_miss = MockHooks{ .draws = &.{ 10, 998, 30 } };
+        const r_stop_miss = try verify.verifyExactChain(&.{ 10, 777 }, 8, &h_stop_miss);
+        try std.testing.expect(r_stop_miss.hit_stop and r_stop_miss.emitted == 2 and r_stop_miss.accepted_drafts == 1);
+        try std.testing.expectEqualSlices(u32, &.{ 10, 998 }, h_stop_miss.emitted[0..h_stop_miss.emitted_len]);
     }
 
     // compareExactSequence must accept equal slices and reject value or length mismatches.
@@ -313,7 +320,7 @@ test "CRN achieves 100% acceptance vs argmax P(argmax) on matching Q=P with iden
     try std.testing.expectEqualSlices(u32, &ref_out, &crn_skew);
 }
 
-fn collectTargetSampled(m: *Model, prompt: []const u32, sp: samp_mod.SamplingParams, out: []u32) !void {
+pub fn collectTargetSampled(m: *Model, prompt: []const u32, sp: samp_mod.SamplingParams, out: []u32) !void {
     m.reset();
     var rng = samp_mod.Rng.init(sp.seed);
     const first = try m.prefill(prompt, 64);
@@ -328,9 +335,9 @@ fn collectTargetSampled(m: *Model, prompt: []const u32, sp: samp_mod.SamplingPar
     }
 }
 
-test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.8/1.0, conf-head, gamma, and TFQ5" {
+pub fn runGpu3ArmParity(init_fn: *const fn (usize) mtl.Error!mtl.Context) !void {
     const a = std.testing.allocator;
-    var ctx = synth.initTestContext(64) catch return;
+    var ctx = try synth.initTestContextWith(64, init_fn);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -572,4 +579,8 @@ test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.
             }
         }
     }
+}
+
+test "Metal GPU 3-arm parity: target-only, argmax, and crn match across T=0.2/0.8/1.0, conf-head, gamma, and TFQ5" {
+    try runGpu3ArmParity(mtl.Context.init);
 }

@@ -5,13 +5,27 @@ const mtl = @import("metal4.zig");
 const tfq5 = @import("tfq5.zig");
 const test_options = @import("test_options");
 
-pub fn initTestContext(residency_capacity: usize) !mtl.Context {
-    var ctx = try mtl.Context.init(residency_capacity);
+pub fn mapMetalInitError(err: mtl.Error) anyerror {
+    return switch (err) {
+        error.NoMetalDevice => error.SkipZigTest,
+        else => err,
+    };
+}
+
+pub fn initTestContextWith(
+    residency_capacity: usize,
+    init_fn: *const fn (usize) mtl.Error!mtl.Context,
+) !mtl.Context {
+    var ctx = init_fn(residency_capacity) catch |err| return mapMetalInitError(err);
     if (test_options.force_simd) {
         ctx.force_simd = true;
         ctx.api = .metal3_serial;
     }
     return ctx;
+}
+
+pub fn initTestContext(residency_capacity: usize) !mtl.Context {
+    return initTestContextWith(residency_capacity, mtl.Context.init);
 }
 
 pub const Tfq5DenseSpec = struct {
@@ -172,6 +186,10 @@ fn fillDetF32(buf: []f32, seed: u64, scale: f32) void {
 }
 
 fn fillDetBf16(buf: []u16, seed: u64, scale: f32) void {
+    if (scale == 0.0) {
+        @memset(buf, 0);
+        return;
+    }
     var x: u64 = seed ^ 0xA0761D6478BD642F;
     for (buf) |*dst| {
         x ^= x >> 12;
@@ -184,6 +202,15 @@ fn fillDetBf16(buf: []u16, seed: u64, scale: f32) void {
 }
 
 pub fn writeSyntheticErgoTarget(a: std.mem.Allocator, dir_path: []const u8) !void {
+    return writeSyntheticErgoTargetInner(a, dir_path, 0.15);
+}
+
+/// Write a synthetic Ergo target with zeroed output.weight so target logits are exact Uniform(512).
+pub fn writeUniformErgoTarget(a: std.mem.Allocator, dir_path: []const u8) !void {
+    return writeSyntheticErgoTargetInner(a, dir_path, 0.0);
+}
+
+fn writeSyntheticErgoTargetInner(a: std.mem.Allocator, dir_path: []const u8, output_scale: f32) !void {
     const H: usize = 256;
     const D0: usize = 512;
     const nh: usize = 4;
@@ -281,7 +308,7 @@ pub fn writeSyntheticErgoTarget(a: std.mem.Allocator, dir_path: []const u8) !voi
 
     try addF32(a, &specs, &bufs_to_free, "tok_embeddings.weight", s_emb, 101, 0.5, 0.0);
     try addF32(a, &specs, &bufs_to_free, "norm.weight", s_h, 102, 0.1, 1.0);
-    try addBf16(a, &specs, &bufs_to_free, "output.weight", s_emb, 103, 0.15);
+    try addBf16(a, &specs, &bufs_to_free, "output.weight", s_emb, 103, output_scale);
 
     for (0..n_layers) |li| {
         const base: u64 = 1000 + li * 37;
@@ -321,7 +348,12 @@ pub fn writeSyntheticErgoTarget(a: std.mem.Allocator, dir_path: []const u8) !voi
 }
 
 pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sliding_window: u32) !void {
-    return writeSyntheticDsparkDraftCustom(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5);
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.15);
+}
+
+/// Write a synthetic DSpark drafter with zeroed markov_w2 so coupled uniform targets give exact Q = P = Uniform(512).
+pub fn writeUniformDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sliding_window: u32) !void {
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.0);
 }
 
 /// Write a synthetic DSpark drafter with custom vocab size and target tap layers (for dense or MoE targets).
@@ -332,6 +364,18 @@ pub fn writeSyntheticDsparkDraftCustom(
     vocab_size: usize,
     target_layers_json: []const u8,
     num_taps: usize,
+) !void {
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, vocab_size, target_layers_json, num_taps, 0.15);
+}
+
+fn writeSyntheticDsparkDraftInner(
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    sliding_window: u32,
+    vocab_size: usize,
+    target_layers_json: []const u8,
+    num_taps: usize,
+    markov_w2_scale: f32,
 ) !void {
     const H: usize = 256;
     const inter: usize = 512;
@@ -440,7 +484,7 @@ pub fn writeSyntheticDsparkDraftCustom(
     try addBf16(a, &specs, &bufs_to_free, "hidden_norm.weight", s_h, 204, 0.1, 1.0);
     try addBf16(a, &specs, &bufs_to_free, "norm.weight", s_h, 205, 0.1, 1.0);
     try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w1.weight", s_mk, 206, 0.15, 0.0);
-    try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w2.weight", s_mk, 207, 0.15, 0.0);
+    try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w2.weight", s_mk, 207, markov_w2_scale, 0.0);
 
     for (0..n_layers) |li| {
         const base: u64 = 3000 + li * 29;

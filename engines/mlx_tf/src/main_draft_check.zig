@@ -452,7 +452,8 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         const ref_tps = @as(f64, @floatFromInt(ref_ids.items.len)) / @max(ref_ms / 1e3, 1e-6);
 
         const cmp = ergo_dspark_verify.compareExactSequence(ref_ids.items, spec_ids.items);
-        if (!cmp.exact) all_ok = false;
+        const status = ergo_dspark_verify.qualifyDsparkCheck(cmp.exact, stats.drafts_proposed);
+        if (status != .pass) all_ok = false;
 
         std.debug.print("  [{s:<14}] Ergo-dspark: {d:6.1} tok/s (rounds={d}, tokens_per_round={d:.2}, drafts_accepted={d}, drafts_proposed={d}, draft_ms={d:.3}, verify_ms={d:.3}, ingest_ms={d:.3}) vs Plain: {d:5.1} tok/s -> {d:.2}x | Parity: {d}/{d} ({s})\n", .{
             cs.name,
@@ -468,7 +469,7 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
             stats.tokPerSec() / @max(ref_tps, 1e-6),
             cmp.matched,
             ref_ids.items.len,
-            if (cmp.exact) "100% BIT-EXACT" else "DIFF",
+            status.label(),
         });
     }
 
@@ -502,7 +503,8 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     }
     const s_ref_tps = @as(f64, @floatFromInt(ref_samp_ids.items.len)) / @max((nowMs() - ts_ref0) / 1e3, 1e-6);
     const s_cmp = ergo_dspark_verify.compareExactSequence(ref_samp_ids.items, spec_samp_ids.items);
-    if (!s_cmp.exact) all_ok = false;
+    const s_status = ergo_dspark_verify.qualifyDsparkCheck(s_cmp.exact, s_stats.drafts_proposed);
+    if (s_status != .pass) all_ok = false;
 
     std.debug.print("  [rejection_math] Leviathan/Chen 200k-draw TVD = {d:.5} ({s})\n", .{ tvd, if (tvd < 0.005) "EXACT PASS" else "FAIL" });
     std.debug.print("  [sampled T=1.0 ] Ergo-dspark ({s}): {d:6.1} tok/s (rounds={d}, tokens_per_round={d:.2}, drafts_accepted={d}, drafts_proposed={d}, draft_ms={d:.3}, verify_ms={d:.3}, ingest_ms={d:.3}) vs Plain: {d:5.1} tok/s -> {d:.2}x | Parity: {d}/{d} ({s})\n", .{
@@ -519,7 +521,7 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         s_stats.tokPerSec() / @max(s_ref_tps, 1e-6),
         s_cmp.matched,
         ref_samp_ids.items.len,
-        if (s_cmp.exact) "100% BIT-EXACT" else "DIFF",
+        s_status.label(),
     });
     if (tvd >= 0.005) all_ok = false;
 
