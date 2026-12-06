@@ -36,7 +36,7 @@ fn dotDepth(shape: c.Shape) usize {
     return (shape.k + 31) / 32 + 5;
 }
 fn valuesDepth(shape: c.Shape) usize {
-    return 2 * @min(shape.k, 1024) + 16;
+    return 2 * @as(usize, @min(shape.k, 1024)) + 16;
 }
 fn mergeDepth(shape: c.Shape) usize {
     return 2 * ((shape.k + shape.rows + 4095) / 4096) + 8;

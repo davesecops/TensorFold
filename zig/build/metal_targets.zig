@@ -474,7 +474,29 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
     engine.addImport("inkling2_small_ops_plan", inkling2_small_ops_plan);
     engine.addImport("engram_hash_core", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize }));
     engine.addImport("config_number", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig") }));
+    addLfm3Shims(b, engine, target, optimize);
     return .{ .metal = metal, .lanes = lanes, .fabric = fabric, .sources = sources, .engine = engine, .living = living, .qwen27 = qwen27_build.engineModules(b, target, metal, sources, engine) };
+}
+
+pub fn addLfm3Shims(b: *std.Build, core: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const shims = b.addWriteFiles();
+    const st = shims.add("safetensors.zig",
+        \\const st = @import("core").safetensors;
+        \\pub const DType = st.DType;
+        \\pub const Entry = st.Entry;
+        \\pub const Header = st.Header;
+        \\pub const max_rank = st.max_rank;
+        \\pub const parseHeaderPrefixes = st.parseHeaderPrefixes;
+        \\
+    );
+    const rope = shims.add("rope_freq.zig",
+        \\const r = @import("core").rope_freq;
+        \\pub const inverseFrequencies = r.inverseFrequencies;
+        \\pub const proportional = r.proportional;
+        \\
+    );
+    core.addImport("safetensors", b.createModule(.{ .root_source_file = st, .target = target, .optimize = optimize, .imports = &.{.{ .name = "core", .module = core }} }));
+    core.addImport("rope_freq", b.createModule(.{ .root_source_file = rope, .target = target, .optimize = optimize, .imports = &.{.{ .name = "core", .module = core }} }));
 }
 
 pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_ids: *std.Build.Module, build_options: *std.Build.Step.Options, sdk: []const u8) *std.Build.Step.Compile {

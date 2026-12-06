@@ -283,7 +283,7 @@ pub const Pair = struct {
                 beat = now_beat;
                 heard = t;
             } else if (bound == .peer_alive and beat != 0 and t -% heard > p.silent_ms * std.time.ns_per_ms) {
-                std.log.err("pair rank {d}: the peer's beat stopped {d} s ago (beat {d}): it is gone or its link is wedged; restart both processes", .{ p.rank, p.silent_ms / 1000, beat });
+                if (!@import("builtin").is_test) std.log.err("pair rank {d}: the peer's beat stopped {d} s ago (beat {d}): it is gone or its link is wedged; restart both processes", .{ p.rank, p.silent_ms / 1000, beat });
                 failure.note(p, error.PairPeerSilent);
                 return error.PairPeerSilent;
             }

@@ -4,6 +4,7 @@ const engine = @import("src/tensorfold.zig");
 pub const gpu_profile = engine.gpu_profile;
 pub const sys = @import("sys");
 pub const rope_freq = engine.rope_freq;
+pub const safetensors = engine.safetensors;
 pub const weight_only = engine.weight_only;
 
 test {

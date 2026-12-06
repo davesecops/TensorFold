@@ -519,5 +519,6 @@ test "TFQ5 Metal: Split-K heuristic saturates cores on small-R projections" {
     try std.testing.expectEqual(@as(u32, 4), pickSplitK(4096, 14336, 1));
     try std.testing.expectEqual(@as(u32, 4), pickSplitK(4096, 14336, 4));
     try std.testing.expectEqual(@as(u32, 2), pickSplitK(8192, 14336, 1));
-    try std.testing.expectEqual(@as(u32, 1), pickSplitK(14336, 4096, 4));
+    // 14336 / 128 = 112 active groups < 128 target -> ceil(128 / 112) = 2 splits.
+    try std.testing.expectEqual(@as(u32, 2), pickSplitK(14336, 4096, 4));
 }

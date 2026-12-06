@@ -400,7 +400,7 @@ pub const Pair = struct {
                 last_beat = p.heartbeats();
                 heard = t;
             } else if (limit_ms == 0 and last_beat != 0 and t -% heard > p.silent_ms * ticks_per_ms) {
-                std.log.err("pair rank {d}: the peer's beat stopped {d} s ago (beat {d}): it is gone or its link is wedged; restart both processes", .{ p.rank, p.silent_ms / 1000, last_beat });
+                if (!@import("builtin").is_test) std.log.err("pair rank {d}: the peer's beat stopped {d} s ago (beat {d}): it is gone or its link is wedged; restart both processes", .{ p.rank, p.silent_ms / 1000, last_beat });
                 p.broken.store(true, .release);
                 return error.PairPeerSilent;
             }

@@ -42,8 +42,10 @@ pub const Probe = struct {
         return .{ .a = a, .rig = .{ .a = a, .device = d, .queue = q }, .arena = .init(a), .pipe = pipe, .old = old, .slots = slots, .bad = bad, .precision_bad = precision_bad, .name = name };
     }
 
+    const vt = g.hooks(Probe);
+
     pub fn kernel(p: *Probe) g.Kernel {
-        return .{ .ctx = p, .vt = &g.hooks(Probe), .control = if (p.precision_bad) .sums else if (p.bad) .shapes else null, .spec = .{
+        return .{ .ctx = p, .vt = &vt, .control = if (p.precision_bad) .sums else if (p.bad) .shapes else null, .spec = .{
             .name = p.name,
             .accum = .f32,
             .out = .bf16,

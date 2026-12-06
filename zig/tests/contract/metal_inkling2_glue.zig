@@ -286,6 +286,16 @@ pub const Probe = struct {
             self.base_out[1] = try self.rig.scratch(half_bytes);
         } else {
             self.out = try self.rig.output(bytes);
+            if (self.kind == .conv_dynamic and self.segmented) {
+                const rr: u32 = @intCast(r);
+                const split = @max(1, rr / 2);
+                const R = self.refs;
+                const y = at(self.out);
+                self.refs[4] = try self.rig.input(std.mem.sliceAsBytes(&[_]host.InkConvDynSeg{
+                    .{ .taps = R[0].buf.gpuAddress() + R[0].off, .input = R[1].buf.gpuAddress() + R[1].off, .out = y.buf.gpuAddress() + y.off, .row0 = 0, .rows = split },
+                    .{ .taps = R[0].buf.gpuAddress() + R[0].off + split * @as(u32, @intCast(n)) * 2, .input = R[1].buf.gpuAddress() + R[1].off + split * p.hidden * 2, .out = y.buf.gpuAddress() + y.off + split * @as(u32, @intCast(n)) * 2, .row0 = split, .rows = rr - split },
+                }));
+            }
         }
         return true;
     }
@@ -303,14 +313,9 @@ pub const Probe = struct {
             .ar => host.ar(pl, e, at(R[0]), at(R[1]), at(R[2]), y, r, 2, .{ .rows = ar_batch, .blocks_stride = ar_blocks, .partial_stride = p.hidden, .out_stride = 2 * p.hidden }),
             .conv_static => host.convStatic(pl, e, at(R[0]), at(R[1]), y, r, n),
             .conv_dynamic => if (self.segmented) {
-                const split = @max(1, r / 2);
-                const seg_count: usize = if (r == 1) 1 else 2;
-                const table = try self.rig.input(std.mem.sliceAsBytes(&[_]host.InkConvDynSeg{
-                    .{ .taps = R[0].buf.gpuAddress() + R[0].off, .input = R[1].buf.gpuAddress() + R[1].off, .out = y.buf.gpuAddress() + y.off, .row0 = 0, .rows = split },
-                    .{ .taps = R[0].buf.gpuAddress() + R[0].off + split * n * 2, .input = R[1].buf.gpuAddress() + R[1].off + split * p.hidden * 2, .out = y.buf.gpuAddress() + y.off + split * n * 2, .row0 = split, .rows = r - split },
-                }));
+                const seg_count: u32 = if (r == 1) 1 else 2;
                 e.useResources(&.{ R[0].buf.id, R[1].buf.id, y.buf.id }, mtl.ResourceUsage.read | mtl.ResourceUsage.write);
-                host.convDynamicSegs(pl, e, at(table), at(R[2]), at(R[3]), @intCast(seg_count), r, n);
+                host.convDynamicSegs(pl, e, at(R[4]), at(R[2]), at(R[3]), seg_count, r, n);
             } else host.convDynamic(pl, e, at(R[0]), at(R[1]), at(R[2]), at(R[3]), y, r, n),
             .kv_conv_static => host.convStaticKv(pl, e, at(R[0]), at(R[1]), y, at(R[2]), at(R[3]), at(self.out_v), r, n),
             .kv_conv_dynamic => host.convDynamicKv(pl, e, at(R[0]), at(R[1]), at(R[2]), at(R[3]), y, at(R[4]), at(R[5]), at(R[6]), at(R[7]), at(self.out_v), r, n),

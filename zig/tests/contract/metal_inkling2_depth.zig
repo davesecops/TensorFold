@@ -99,8 +99,9 @@ pub const Probe = struct {
         p.po = try p.rig.scratch(24 * slots * 128 * 4);
         p.pml = try p.rig.scratch(24 * slots * 8);
         if (p.empty) {
-            @memset(p.base.kc[0 .. @min(s.k, 1024) * 128], 0x7fc0);
-            const first = std.mem.sliceAsBytes(p.base.kc[0 .. @min(s.k, 1024) * 128]);
+            const empty_elems = @as(usize, @min(s.k, 1024)) * 128;
+            @memset(p.base.kc[0..empty_elems], 0x7fc0);
+            const first = std.mem.sliceAsBytes(p.base.kc[0..empty_elems]);
             @memcpy(p.rig.bytes(p.base.refs[1], first.len), first);
         }
         return true;

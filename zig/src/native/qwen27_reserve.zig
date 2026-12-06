@@ -69,6 +69,7 @@ pub fn budget(a: std.mem.Allocator, io: std.Io, dir: []const u8, weights: u64, c
     var problem: q.config.Problem = .{};
     const c = try q.model.parseServed(a, text, null, &problem);
     if (context == 0 or context > c.max_position) return error.ContextFull;
+    try q.model.supported(c);
     const dev = try mtl.Device.init();
     defer dev.deinit();
     const units = dev.tensorUnits();
