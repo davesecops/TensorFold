@@ -3,6 +3,7 @@ const main_mod = @import("main.zig");
 const cross_mod = @import("cross_draft.zig");
 const draft_mod = @import("drafter.zig");
 const ergo_dspark_mod = @import("ergo_dspark.zig");
+const ergo_dspark_verify = @import("ergo_dspark_verify.zig");
 const mtl = @import("metal4.zig");
 const samp_mod = @import("sampler.zig");
 const std = @import("std");
@@ -251,6 +252,32 @@ pub fn cmdCrossCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []cons
     return if (all_ok) 0 else 1;
 }
 
+pub const CliArgResult = enum { unmatched, matched, err };
+
+fn reportDsparkArgError(err: anyerror, args: []const [:0]const u8, idx: usize) void {
+    const arg: []const u8 = args[idx];
+    switch (err) {
+        error.MissingDraftSampleMode => std.debug.print("Error: --draft-sample-mode requires a value ('argmax' or 'crn')\n", .{}),
+        error.InvalidDraftSampleMode => {
+            const pfx = "--draft-sample-mode=";
+            const val: []const u8 = if (std.mem.startsWith(u8, arg, pfx)) arg[pfx.len..] else if (idx + 1 < args.len) args[idx + 1] else "";
+            std.debug.print("Error: invalid --draft-sample-mode '{s}' (expected 'argmax' or 'crn')\n", .{val});
+        },
+        error.InvalidDraftConfThresh => std.debug.print("Error: invalid --draft-conf-thresh (expected finite float in [0.0, 1.0])\n", .{}),
+        error.InvalidDraftMaxGamma => std.debug.print("Error: invalid --draft-max-gamma (expected integer in 1..{d})\n", .{ergo_dspark_mod.max_block_size}),
+        else => std.debug.print("Error: invalid drafter option '{s}': {}\n", .{ arg, err }),
+    }
+}
+
+/// Consume an Ergo-dspark CLI option at `args[idx.*]`, reporting invalid values to stderr.
+pub fn consumeDsparkCliArg(opts: *ergo_dspark_mod.DsparkDecodeOpts, args: []const [:0]const u8, idx: *usize) CliArgResult {
+    const matched = opts.consumeArg(args, idx) catch |err| {
+        reportDsparkArgError(err, args, idx.*);
+        return .err;
+    };
+    return if (matched) .matched else .unmatched;
+}
+
 pub fn runGenerateErgoDspark(
     a: std.mem.Allocator,
     ctx: *mtl.Context,
@@ -261,8 +288,7 @@ pub fn runGenerateErgoDspark(
     max_tokens: usize,
     max_context: u32,
     sp: samp_mod.SamplingParams,
-    draft_conf_thresh: f32,
-    draft_max_gamma: usize,
+    draft_opts: ergo_dspark_mod.DsparkDecodeOpts,
     t0: f64,
 ) !u8 {
     var dr = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, draft_dir, max_context);
@@ -270,22 +296,23 @@ pub fn runGenerateErgoDspark(
     const load_ms = nowMs() - t0;
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, m, &dr);
     defer dec.deinit();
-    dec.draft_conf_thresh = draft_conf_thresh;
-    dec.draft_max_gamma = draft_max_gamma;
+    draft_opts.apply(&dec);
     const tp0 = nowMs();
     const stats = try dec.generate(prompt_ids, max_tokens, true, sp, null, a, main_mod.streamTokCb, tok);
     const total_ms = nowMs() - tp0;
     main_mod.writeStdout("\n");
-    std.debug.print("==========\nLoad (target+Ergo-dspark): {d:.0} ms | Prompt: {d} tok ({d:.1} tok/s, {d:.0} ms) | Gen: {d} tok ({d:.1} tok/s, {d:.2} tok/rnd, {d}/{d} drafts accepted, temp={d:.2}, draft={d:.0}ms verify={d:.0}ms ingest={d:.0}ms, wall {d:.0} ms)\n", .{
+    std.debug.print("==========\nLoad (target+Ergo-dspark): {d:.0} ms | Prompt: {d} tok ({d:.1} tok/s, {d:.2} ms) | Gen: {d} tok ({d:.1} tok/s, rounds={d}, tokens_per_round={d:.2}, drafts_accepted={d}, drafts_proposed={d}, draft_sample_mode={s}, temp={d:.2}, draft_ms={d:.3}, verify_ms={d:.3}, ingest_ms={d:.3}, wall {d:.0} ms)\n", .{
         load_ms,
         prompt_ids.len,
         @as(f64, @floatFromInt(prompt_ids.len)) / @max(dec.last_prefill_ms / 1e3, 1e-6),
         dec.last_prefill_ms,
         stats.tokens_generated,
         stats.tokPerSec(),
+        stats.rounds,
         stats.avgTokensPerRound(),
         stats.drafts_accepted,
         stats.drafts_proposed,
+        dec.draft_sample_mode.name(),
         sp.temperature,
         dec.last_draft_ms_sum,
         dec.last_verify_ms_sum,
@@ -305,15 +332,13 @@ pub fn runBenchErgoDspark(
     warmup: usize,
     bench_ctx: u32,
     sp: samp_mod.SamplingParams,
-    draft_conf_thresh: f32,
-    draft_max_gamma: usize,
+    draft_opts: ergo_dspark_mod.DsparkDecodeOpts,
 ) !u8 {
     var dr = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, draft_dir, bench_ctx);
     defer dr.deinit();
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, m, &dr);
     defer dec.deinit();
-    dec.draft_conf_thresh = draft_conf_thresh;
-    dec.draft_max_gamma = draft_max_gamma;
+    draft_opts.apply(&dec);
 
     if (warmup > 0) {
         _ = try dec.generate(prompt, warmup, false, sp, null, a, null, null);
@@ -327,16 +352,18 @@ pub fn runBenchErgoDspark(
     std.debug.print("Prefill: {d} tok in {d:.2} ms ({d:.1} tok/s)\n", .{
         prompt.len, dec.last_prefill_ms, @as(f64, @floatFromInt(prompt.len)) / @max(dec.last_prefill_ms / 1e3, 1e-6),
     });
-    std.debug.print("Decode : {d} tok in {d:.2} ms ({d:.1} tok/s, {d:.2} tok/rnd, {d}/{d} accepted, draft={d:.0}ms verify={d:.0}ms ingest={d:.0}ms, temp={d:.2}, conf_thresh={d:.2}, max_gamma={d})\n", .{
+    std.debug.print("Decode : {d} tok in {d:.2} ms ({d:.1} tok/s, rounds={d}, tokens_per_round={d:.2}, drafts_accepted={d}, drafts_proposed={d}, draft_ms={d:.3}, verify_ms={d:.3}, ingest_ms={d:.3}, draft_sample_mode={s}, temp={d:.2}, conf_thresh={d:.2}, max_gamma={d})\n", .{
         stats.tokens_generated,
         stats.decode_ms,
         stats.tokPerSec(),
+        stats.rounds,
         stats.avgTokensPerRound(),
         stats.drafts_accepted,
         stats.drafts_proposed,
         dec.last_draft_ms_sum,
         dec.last_verify_ms_sum,
         dec.last_ingest_ms_sum,
+        dec.draft_sample_mode.name(),
         sp.temperature,
         dec.draft_conf_thresh,
         @min(dec.draft_max_gamma, @as(usize, dr.cfg.block_size)),
@@ -347,23 +374,21 @@ pub fn runBenchErgoDspark(
 pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []const u8, draft_dir: []const u8, rest: []const [:0]const u8) !u8 {
     var max_toks: usize = 64;
     var max_context: u32 = 4096;
-    var conf_thresh: f32 = 0.0;
-    var max_gamma: usize = ergo_dspark_mod.max_block_size;
+    var draft_opts = ergo_dspark_mod.DsparkDecodeOpts{};
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
+        switch (consumeDsparkCliArg(&draft_opts, rest, &i)) {
+            .matched => continue,
+            .err => return 2,
+            .unmatched => {},
+        }
         if ((std.mem.eql(u8, rest[i], "--max-tokens") or std.mem.eql(u8, rest[i], "-m")) and i + 1 < rest.len) {
             i += 1;
             max_toks = try std.fmt.parseInt(usize, rest[i], 10);
         } else if (std.mem.eql(u8, rest[i], "--max-context") and i + 1 < rest.len) {
             i += 1;
             max_context = try std.fmt.parseInt(u32, rest[i], 10);
-        } else if (std.mem.eql(u8, rest[i], "--draft-conf-thresh") and i + 1 < rest.len) {
-            i += 1;
-            conf_thresh = try ergo_dspark_mod.parseDraftConfThresh(rest[i]);
-        } else if (std.mem.eql(u8, rest[i], "--draft-max-gamma") and i + 1 < rest.len) {
-            i += 1;
-            max_gamma = try ergo_dspark_mod.parseDraftMaxGamma(rest[i]);
         }
     }
 
@@ -378,18 +403,18 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     var drafter = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, draft_dir, max_context);
     defer drafter.deinit();
     const t_draft = nowMs() - td0;
-    std.debug.print("Loaded Ergo ({d:.1} MiB, {d:.0} ms) + Ergo-dspark ({d:.1} MiB, {d:.0} ms) on {s}\n", .{
+    std.debug.print("Loaded Ergo ({d:.1} MiB, {d:.0} ms) + Ergo-dspark ({d:.1} MiB, {d:.0} ms, draft_sample_mode={s}) on {s}\n", .{
         @as(f64, @floatFromInt(target.w.total_bytes)) / (1024.0 * 1024.0),
         t_target,
         @as(f64, @floatFromInt(drafter.total_weight_bytes)) / (1024.0 * 1024.0),
         t_draft,
+        draft_opts.sample_mode.name(),
         ctx.deviceName(),
     });
 
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, &target, &drafter);
     defer dec.deinit();
-    dec.draft_conf_thresh = conf_thresh;
-    dec.draft_max_gamma = max_gamma;
+    draft_opts.apply(&dec);
 
     const Case = struct { name: []const u8, prompt: []const u8 };
     const cases = [_]Case{
@@ -404,18 +429,20 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         const ids = try tok.encode(a, chat);
         defer a.free(ids);
 
+        const case_max = @min(max_toks, if (ids.len < target.max_context) @as(usize, target.max_context) - ids.len else 0);
         var spec_ids: std.ArrayList(u32) = .empty;
         defer spec_ids.deinit(a);
-        const stats = try dec.generate(ids, max_toks, true, .{ .temperature = 0.0 }, &spec_ids, a, null, null);
+        const stats = try dec.generate(ids, case_max, true, .{ .temperature = 0.0 }, &spec_ids, a, null, null);
+        const g_phase = dec.lastPhaseTimings();
 
         target.reset();
         var ref_ids: std.ArrayList(u32) = .empty;
         defer ref_ids.deinit(a);
         var cur = try target.prefill(ids, 128);
         const t_ref0 = nowMs();
-        if (!target.c.isEos(cur)) {
+        if (case_max > 0 and !target.c.isEos(cur)) {
             try ref_ids.append(a, cur);
-            while (ref_ids.items.len < max_toks) {
+            while (ref_ids.items.len < case_max) {
                 cur = try target.step(cur);
                 if (target.c.isEos(cur)) break;
                 try ref_ids.append(a, cur);
@@ -424,27 +451,25 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
         const ref_ms = nowMs() - t_ref0;
         const ref_tps = @as(f64, @floatFromInt(ref_ids.items.len)) / @max(ref_ms / 1e3, 1e-6);
 
-        var exact = (ref_ids.items.len == spec_ids.items.len);
-        var match_cnt: usize = 0;
-        for (0..@min(ref_ids.items.len, spec_ids.items.len)) |k| {
-            if (ref_ids.items[k] == spec_ids.items[k]) match_cnt += 1 else exact = false;
-        }
-        if (!exact) all_ok = false;
+        const cmp = ergo_dspark_verify.compareExactSequence(ref_ids.items, spec_ids.items);
+        const status = ergo_dspark_verify.qualifyDsparkCheck(cmp.exact, stats.drafts_proposed);
+        if (status != .pass) all_ok = false;
 
-        std.debug.print("  [{s:<14}] Ergo-dspark: {d:6.1} tok/s ({d:.2} tok/rnd, {d}/{d} acc, d={d:.0}ms v={d:.0}ms i={d:.0}ms) vs Plain: {d:5.1} tok/s -> {d:.2}x | Parity: {d}/{d} ({s})\n", .{
+        std.debug.print("  [{s:<14}] Ergo-dspark: {d:6.1} tok/s (rounds={d}, tokens_per_round={d:.2}, drafts_accepted={d}, drafts_proposed={d}, draft_ms={d:.3}, verify_ms={d:.3}, ingest_ms={d:.3}) vs Plain: {d:5.1} tok/s -> {d:.2}x | Parity: {d}/{d} ({s})\n", .{
             cs.name,
             stats.tokPerSec(),
+            stats.rounds,
             stats.avgTokensPerRound(),
             stats.drafts_accepted,
             stats.drafts_proposed,
-            dec.last_draft_ms_sum,
-            dec.last_verify_ms_sum,
-            dec.last_ingest_ms_sum,
+            g_phase.draft_ms,
+            g_phase.verify_ms,
+            g_phase.ingest_ms,
             ref_tps,
             stats.tokPerSec() / @max(ref_tps, 1e-6),
-            match_cnt,
+            cmp.matched,
             ref_ids.items.len,
-            if (exact) "100% BIT-EXACT" else "DIFF",
+            status.label(),
         });
     }
 
@@ -453,11 +478,50 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     defer a.free(samp_chat);
     const samp_ids = try tok.encode(a, samp_chat);
     defer a.free(samp_ids);
+    const samp_max = @min(max_toks, if (samp_ids.len < target.max_context) @as(usize, target.max_context) - samp_ids.len else 0);
     const sp = samp_mod.SamplingParams{ .temperature = 1.0, .top_p = 0.99, .min_p = 0.0, .seed = 42 };
-    const s_stats = try dec.generate(samp_ids, max_toks, true, sp, null, a, null, null);
+    var spec_samp_ids: std.ArrayList(u32) = .empty;
+    defer spec_samp_ids.deinit(a);
+    const s_stats = try dec.generate(samp_ids, samp_max, true, sp, &spec_samp_ids, a, null, null);
+    const s_phase = dec.lastPhaseTimings();
+
+    target.reset();
+    var ref_samp_ids: std.ArrayList(u32) = .empty;
+    defer ref_samp_ids.deinit(a);
+    var samp_rng = samp_mod.Rng.init(sp.seed);
+    _ = try target.prefill(samp_ids, 128);
+    var s_cur = try target.sampleRow(0, sp, &samp_rng);
+    const ts_ref0 = nowMs();
+    if (samp_max > 0 and !target.c.isEos(s_cur)) {
+        try ref_samp_ids.append(a, s_cur);
+        while (ref_samp_ids.items.len < samp_max) {
+            _ = try target.stepWithLogits(s_cur);
+            s_cur = try target.sampleRow(0, sp, &samp_rng);
+            if (target.c.isEos(s_cur)) break;
+            try ref_samp_ids.append(a, s_cur);
+        }
+    }
+    const s_ref_tps = @as(f64, @floatFromInt(ref_samp_ids.items.len)) / @max((nowMs() - ts_ref0) / 1e3, 1e-6);
+    const s_cmp = ergo_dspark_verify.compareExactSequence(ref_samp_ids.items, spec_samp_ids.items);
+    const s_status = ergo_dspark_verify.qualifyDsparkCheck(s_cmp.exact, s_stats.drafts_proposed);
+    if (s_status != .pass) all_ok = false;
+
     std.debug.print("  [rejection_math] Leviathan/Chen 200k-draw TVD = {d:.5} ({s})\n", .{ tvd, if (tvd < 0.005) "EXACT PASS" else "FAIL" });
-    std.debug.print("  [sampled T=1.0 ] Ergo-dspark: {d:6.1} tok/s ({d:.2} tok/rnd, {d}/{d} acc, {d} tok)\n", .{
-        s_stats.tokPerSec(), s_stats.avgTokensPerRound(), s_stats.drafts_accepted, s_stats.drafts_proposed, s_stats.tokens_generated,
+    std.debug.print("  [sampled T=1.0 ] Ergo-dspark ({s}): {d:6.1} tok/s (rounds={d}, tokens_per_round={d:.2}, drafts_accepted={d}, drafts_proposed={d}, draft_ms={d:.3}, verify_ms={d:.3}, ingest_ms={d:.3}) vs Plain: {d:5.1} tok/s -> {d:.2}x | Parity: {d}/{d} ({s})\n", .{
+        dec.draft_sample_mode.name(),
+        s_stats.tokPerSec(),
+        s_stats.rounds,
+        s_stats.avgTokensPerRound(),
+        s_stats.drafts_accepted,
+        s_stats.drafts_proposed,
+        s_phase.draft_ms,
+        s_phase.verify_ms,
+        s_phase.ingest_ms,
+        s_ref_tps,
+        s_stats.tokPerSec() / @max(s_ref_tps, 1e-6),
+        s_cmp.matched,
+        ref_samp_ids.items.len,
+        s_status.label(),
     });
     if (tvd >= 0.005) all_ok = false;
 

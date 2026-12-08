@@ -418,14 +418,86 @@ pub const ErgoDsparkDrafter = struct {
 
 pub const ErgoDsparkDecoder = @import("ergo_dspark_verify.zig").ErgoDsparkDecoder;
 
+pub const DraftSampleMode = enum {
+    argmax,
+    crn,
+
+    pub fn name(self: DraftSampleMode) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const PhaseTimings = struct {
+    draft_ms: f64 = 0.0,
+    verify_ms: f64 = 0.0,
+    ingest_ms: f64 = 0.0,
+};
+
+pub fn parseDraftSampleMode(raw: []const u8) !DraftSampleMode {
+    if (std.mem.eql(u8, raw, "argmax")) return .argmax;
+    if (std.mem.eql(u8, raw, "crn")) return .crn;
+    return error.InvalidDraftSampleMode;
+}
+
+pub const DsparkDecodeOpts = struct {
+    conf_thresh: f32 = 0.0,
+    max_gamma: usize = max_block_size,
+    sample_mode: DraftSampleMode = .argmax,
+
+    pub fn apply(self: DsparkDecodeOpts, dec: *ErgoDsparkDecoder) void {
+        dec.draft_conf_thresh = self.conf_thresh;
+        dec.draft_max_gamma = self.max_gamma;
+        dec.draft_sample_mode = self.sample_mode;
+    }
+
+    /// Consume `--draft-sample-mode`, `--draft-conf-thresh`, or `--draft-max-gamma` at `args[idx.*]`.
+    pub fn consumeArg(self: *DsparkDecodeOpts, args: anytype, idx: *usize) !bool {
+        const arg: []const u8 = args[idx.*];
+        if (std.mem.eql(u8, arg, "--draft-sample-mode")) {
+            if (idx.* + 1 >= args.len) return error.MissingDraftSampleMode;
+            self.sample_mode = try parseDraftSampleMode(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
+        }
+        const mode_prefix = "--draft-sample-mode=";
+        if (std.mem.startsWith(u8, arg, mode_prefix)) {
+            self.sample_mode = try parseDraftSampleMode(arg[mode_prefix.len..]);
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--draft-conf-thresh")) {
+            if (idx.* + 1 >= args.len) return error.InvalidDraftConfThresh;
+            self.conf_thresh = try parseDraftConfThresh(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
+        }
+        const conf_prefix = "--draft-conf-thresh=";
+        if (std.mem.startsWith(u8, arg, conf_prefix)) {
+            self.conf_thresh = try parseDraftConfThresh(arg[conf_prefix.len..]);
+            return true;
+        }
+        if (std.mem.eql(u8, arg, "--draft-max-gamma")) {
+            if (idx.* + 1 >= args.len) return error.InvalidDraftMaxGamma;
+            self.max_gamma = try parseDraftMaxGamma(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
+        }
+        const gamma_prefix = "--draft-max-gamma=";
+        if (std.mem.startsWith(u8, arg, gamma_prefix)) {
+            self.max_gamma = try parseDraftMaxGamma(arg[gamma_prefix.len..]);
+            return true;
+        }
+        return false;
+    }
+};
+
 pub fn parseDraftConfThresh(raw: []const u8) !f32 {
-    const v = try std.fmt.parseFloat(f32, raw);
+    const v = std.fmt.parseFloat(f32, raw) catch return error.InvalidDraftConfThresh;
     if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return error.InvalidDraftConfThresh;
     return v;
 }
 
 pub fn parseDraftMaxGamma(raw: []const u8) !usize {
-    const g = try std.fmt.parseInt(usize, raw, 10);
+    const g = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidDraftMaxGamma;
     if (g == 0 or g > max_block_size) return error.InvalidDraftMaxGamma;
     return g;
 }

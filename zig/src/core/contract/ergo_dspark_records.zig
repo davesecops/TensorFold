@@ -8,6 +8,8 @@ pub const records = [_]limits.MetalLaunch{
     .{ .name = "metal ergo dspark verify bf16_linear_mm", .threads = 128, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark ring ergo_kv_compact_gather_ring", .threads = 64, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark ring ergo_kv_compact_scatter_ring", .threads = 64, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "metal ergo dspark norm ergo_embed_norm_f32_bf16", .threads = 256, .tg_memory = 32, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "metal ergo dspark norm ergo_residual_norm_f32_bf16", .threads = 256, .tg_memory = 32, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark core dspark_embed_cast_bf16", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark core dspark_pack_taps_bf16", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark core dspark_rms_norm_bf16", .threads = 256, .tg_memory = 32, .m1 = 832, .m2 = 832 },

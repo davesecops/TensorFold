@@ -1,5 +1,6 @@
 //! A completion request (chat or text): parse, generate, and stream or return the reply.
 const server = @import("server.zig");
+const ergo_dspark_mod = @import("ergo_dspark.zig");
 const samp_mod = @import("sampler.zig");
 const spec_mod = @import("speculate.zig");
 const std = @import("std");
@@ -43,6 +44,36 @@ pub fn parsePromptTokenArray(a: std.mem.Allocator, items: []const std.json.Value
     return ids;
 }
 
+/// Format the `tensorfold` metadata JSON object including speculative counters and per-phase timings.
+fn formatTensorfoldJson(
+    a: std.mem.Allocator,
+    used_drafts: bool,
+    tok_sha256: *const [64]u8,
+    stats: spec_mod.SpecStats,
+    phase: ergo_dspark_mod.PhaseTimings,
+    sample_mode: ?ergo_dspark_mod.DraftSampleMode,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        a,
+        "\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"drafts_proposed\":{d},\"drafts_accepted\":{d},\"tokens_per_round\":{d:.2},\"draft_ms\":{d:.3},\"verify_ms\":{d:.3},\"ingest_ms\":{d:.3},\"draft_sample_mode\":\"{s}\"}}}}",
+        .{
+            used_drafts,
+            tok_sha256[0..12],
+            tok_sha256,
+            stats.rounds,
+            stats.drafts_proposed,
+            stats.drafts_accepted,
+            stats.drafts_proposed,
+            stats.drafts_accepted,
+            stats.avgTokensPerRound(),
+            phase.draft_ms,
+            phase.verify_ms,
+            phase.ingest_ms,
+            if (sample_mode) |m| m.name() else "none",
+        },
+    );
+}
+
 pub const Methods = struct {
     pub fn handleCompletion(self: *ServerEngine, fd: c_int, body: []const u8, is_chat: bool) !void {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.a, body, .{});
@@ -71,6 +102,12 @@ pub const Methods = struct {
         const has_penalties = (rep_pen != 1.0 and rep_pen > 0.0) or freq_pen != 0.0 or pres_pen != 0.0;
         const draft_disabled = if (obj.get("draft")) |dv| (dv == .bool and !dv.bool) else false;
         const allow_draft = !draft_disabled;
+        var req_draft_sample_mode: ?ergo_dspark_mod.DraftSampleMode = null;
+        if (obj.get("draft_sample_mode")) |mv| {
+            if (mv != .string) return sendError(fd, 400, "invalid_request_error", "draft_sample_mode must be 'argmax' or 'crn'");
+            req_draft_sample_mode = ergo_dspark_mod.parseDraftSampleMode(mv.string) catch
+                return sendError(fd, 400, "invalid_request_error", "invalid draft_sample_mode (expected 'argmax' or 'crn')");
+        }
 
         const sampling = samp_mod.SamplingParams{
             .temperature = getJsonF32(obj, "temperature", 0.0),
@@ -335,12 +372,18 @@ pub const Methods = struct {
         var stats = spec_mod.SpecStats{};
         var cached_tokens: usize = 0;
         var hit_stop_seq = false;
+        var phase = ergo_dspark_mod.PhaseTimings{};
+        var active_sample_mode: ?ergo_dspark_mod.DraftSampleMode = null;
 
-        // Fast Ergo-dspark path supporting greedy T=0, exact Leviathan/Chen T>0, and HybridPrefixCache.
+        // Fast Ergo-dspark path supporting greedy T=0, exact-sequence T>0 (argmax/crn), and HybridPrefixCache.
         const ran_ergo_dspark = (self.qwen4 == null and allow_draft and self.ergo_dspark_dec != null and !has_images and !has_penalties);
         if (ran_ergo_dspark) {
             const ed = self.ergo_dspark_dec.?;
-            const need_logits = (sampling.temperature > 1e-6);
+            const prev_mode = ed.draft_sample_mode;
+            if (req_draft_sample_mode) |rm| ed.draft_sample_mode = rm;
+            defer ed.draft_sample_mode = prev_mode;
+            active_sample_mode = ed.draft_sample_mode;
+            const need_logits = !sampling.isGreedy();
             const NonStreamStop = struct {
                 a: std.mem.Allocator,
                 tok: *Tokenizer,
@@ -374,12 +417,13 @@ pub const Methods = struct {
             } else {
                 stats = try ed.generateWithStop(prompt_ids, max_tokens_clamped, true, sampling, &out_ids, self.a, tok_cb, stop_cb, cb_ptr);
             }
+            phase = ed.lastPhaseTimings();
             if ((stream and sse_ctx.hit_stop) or (!stream and ns.hit)) hit_stop_seq = true;
         }
 
         // Use token-by-token loop when drafting is disabled or images, stops, penalties, Nemotron-H, or sampling apply.
         const use_direct_loop = self.qwen4 == null and (!allow_draft or has_images or (self.model.?.c.arch == .nemotron_h) or (self.model.?.c.arch == .ergo) or has_penalties or (stop_matcher.count > 0) or
-            (sampling.temperature > 1e-6 and self.cross_dec == null));
+            (!sampling.isGreedy() and self.cross_dec == null));
         const used_drafts = ran_ergo_dspark or (self.qwen4 == null and !use_direct_loop);
 
         if (self.qwen4) |q| {
@@ -387,7 +431,7 @@ pub const Methods = struct {
             stats = try q.generate(q.ctx, prompt_ids, max_tokens_clamped, &sink);
         } else if (ran_ergo_dspark) {
             // Completed via ErgoDsparkDecoder above.
-        } else if (!use_direct_loop and sampling.temperature <= 1e-6) {
+        } else if (!use_direct_loop and sampling.isGreedy()) {
             if (self.dflash_dec) |dd| {
                 if (self.prefix_cache) |*pc| pc.invalidate();
                 stats = try dd.generate(prompt_ids, max_tokens_clamped, true, &out_ids, self.a, cb, &sse_ctx);
@@ -410,7 +454,7 @@ pub const Methods = struct {
         } else {
             // Direct prefill + token loop supporting penalties, stop sequences, sampling, Nemotron-H, and prefix cache!
             var rng = samp_mod.Rng.init(sampling.seed);
-            const need_logits = (sampling.temperature > 1e-6) or has_penalties;
+            const need_logits = !sampling.isGreedy() or has_penalties;
             var counts = std.AutoHashMap(u32, u32).init(self.a);
             defer counts.deinit();
             if (has_penalties) {
@@ -431,7 +475,7 @@ pub const Methods = struct {
                 next_tok = pr.next_tok;
             } else {
                 self.model.?.reset();
-                next_tok = try self.model.?.prefill(prompt_ids, if (self.model.?.c.arch == .nemotron_h or self.model.?.c.arch == .ergo) 64 else 128);
+                next_tok = try self.model.?.prefill(prompt_ids, if (self.model.?.c.arch == .nemotron_h) 64 else 128);
             }
             if (need_logits) {
                 next_tok = try self.model.?.sampleRowWithPenalties(0, sampling, &rng, if (has_penalties) &counts else null);
@@ -482,18 +526,19 @@ pub const Methods = struct {
 
         const finish_reason: []const u8 = if (hit_stop_seq or stats.tokens_generated < max_tokens_clamped) "stop" else "length";
         const tok_sha256 = tokenSha256(out_ids.items);
-        const tok_sha12 = tok_sha256[0..12];
+        const tf_meta = try formatTensorfoldJson(self.a, used_drafts, &tok_sha256, stats, phase, active_sample_mode);
+        defer self.a.free(tf_meta);
 
         if (stream) {
             sse_ctx.flushRemainder();
             const obj_kind = if (is_chat) "chat.completion.chunk" else "text_completion";
             const done_chunk = if (include_usage)
-                try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1}}},\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"tokens_per_round\":{d:.2}}}}}}}\n\ndata: [DONE]\n\n", .{
-                    obj_kind, finish_reason, prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), used_drafts, tok_sha12, tok_sha256, stats.rounds, stats.drafts_proposed, stats.drafts_accepted, stats.avgTokensPerRound(),
+                try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1}}},{s}}}\n\ndata: [DONE]\n\n", .{
+                    obj_kind, finish_reason, prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), tf_meta,
                 })
             else
-                try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"tokens_per_round\":{d:.2}}}}}}}\n\ndata: [DONE]\n\n", .{
-                    obj_kind, finish_reason, used_drafts, tok_sha12, tok_sha256, stats.rounds, stats.drafts_proposed, stats.drafts_accepted, stats.avgTokensPerRound(),
+                try std.fmt.allocPrint(self.a, "data: {{\"id\":\"mlx_tf\",\"object\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],{s}}}\n\ndata: [DONE]\n\n", .{
+                    obj_kind, finish_reason, tf_meta,
                 });
             defer self.a.free(done_chunk);
             _ = writeAll(fd, done_chunk);
@@ -528,8 +573,8 @@ pub const Methods = struct {
             try json_buf.appendSlice(self.a, finish_reason);
             try json_buf.appendSlice(self.a, "\"}]");
         }
-        const usage = try std.fmt.allocPrint(self.a, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1},\"tok_per_round\":{d:.2}}},\"tensorfold\":{{\"drafts\":{},\"token_sha\":\"{s}\",\"token_sha256\":\"{s}\",\"speculative\":{{\"rounds\":{d},\"drafted\":{d},\"accepted\":{d},\"tokens_per_round\":{d:.2}}}}}}}", .{
-            prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), stats.avgTokensPerRound(), used_drafts, tok_sha12, tok_sha256, stats.rounds, stats.drafts_proposed, stats.drafts_accepted, stats.avgTokensPerRound(),
+        const usage = try std.fmt.allocPrint(self.a, ",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"tok_per_sec\":{d:.1},\"tok_per_round\":{d:.2}}},{s}}}", .{
+            prompt_ids.len, stats.tokens_generated, prompt_ids.len + stats.tokens_generated, cached_tokens, stats.tokPerSec(), stats.avgTokensPerRound(), tf_meta,
         });
         defer self.a.free(usage);
         try json_buf.appendSlice(self.a, usage);

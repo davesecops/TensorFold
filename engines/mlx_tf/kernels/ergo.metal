@@ -41,7 +41,9 @@ inline float ergo_tg_sum_256(float partial, threadgroup float* sg_buf, ushort sg
         if (lane == 0u) sg_buf[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sg_buf[0];
+    float out = sg_buf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return out;
 }
 
 // ============================================================================

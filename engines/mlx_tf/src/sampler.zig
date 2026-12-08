@@ -13,6 +13,10 @@ pub const SamplingParams = struct {
     repetition_penalty: f32 = 1.0,
     frequency_penalty: f32 = 0.0,
     presence_penalty: f32 = 0.0,
+
+    pub fn isGreedy(self: SamplingParams) bool {
+        return !std.math.isFinite(self.temperature) or self.temperature <= 1e-6;
+    }
 };
 
 pub const Rng = struct {
@@ -143,7 +147,7 @@ pub const SparseDist = struct {
         var dist = SparseDist{};
         errdefer dist.deinit(a);
 
-        if (params.temperature <= 1e-6 or !std.math.isFinite(max_val)) {
+        if (params.isGreedy() or !std.math.isFinite(max_val)) {
             try dist.cands.append(a, .{ .id = greedy_id, .prob = 1.0 });
             return dist;
         }
@@ -464,7 +468,7 @@ pub fn buildDistWithPenalties(
 
     var dist = SparseDist{};
     errdefer dist.deinit(a);
-    if (params.temperature <= 1e-6 or !std.math.isFinite(adj_max)) {
+    if (params.isGreedy() or !std.math.isFinite(adj_max)) {
         try dist.cands.append(a, .{ .id = adj_greedy, .prob = 1.0 });
         return dist;
     }
@@ -575,7 +579,7 @@ pub fn sampleLogits(
     params: SamplingParams,
     rng: *Rng,
 ) !u32 {
-    if (params.temperature <= 1e-6 or !std.math.isFinite(max_val)) {
+    if (params.isGreedy() or !std.math.isFinite(max_val)) {
         return greedy_id;
     }
     var dist = try SparseDist.build(a, logits_bf16, greedy_id, max_val, params);
