@@ -1,10 +1,11 @@
-//! Ergo-dspark drafter, bf16_linear_verify_mvm, and Ergo ring-compaction Metal launches with M1/M2 offline limits.
+//! Ergo-dspark drafter, bf16_linear_{mm,verify_mvm}, and Ergo ring-compaction Metal launches with M1/M2 offline limits.
 const std = @import("std");
 const limits = @import("limits.zig");
 const registry = @import("registry.zig");
 
 pub const records = [_]limits.MetalLaunch{
     .{ .name = "metal ergo dspark verify bf16_linear_verify_mvm", .threads = 128, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "metal ergo dspark verify bf16_linear_mm", .threads = 128, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark ring ergo_kv_compact_gather_ring", .threads = 64, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark ring ergo_kv_compact_scatter_ring", .threads = 64, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark core dspark_embed_cast_bf16", .threads = 256, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },

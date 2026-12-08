@@ -347,3 +347,36 @@ test "2-proj Ergo MoE shard discovery and 3-proj SwiGLU MoE shard parsing" {
     try std.testing.expectEqual(@as(u32, 8), parsed_3p.gate_descs.?[2].rate_x2);
     try std.testing.expectEqual(@as(u32, 6), parsed_3p.up_descs[2].rate_x2);
 }
+
+test "mixed-rate routed weight descriptors release both tables on allocation failure" {
+    var file: [32]u8 = @splat(0);
+    const words = try tfq5.writeRowblkMeta(&.{8}, 1, 1, file[8..]);
+    var m = std.mem.zeroes(tfq5.Tfp5TensorMeta);
+    m.R = 128;
+    m.C = 128;
+    m.orig_R = 128;
+    m.orig_C = 128;
+    m.flags = tfq5.flag_per_rowblk_rate;
+    m.block_meta_off = 8;
+    m.word_count = words;
+    var metas = [_]tfq5.Tfp5TensorMeta{ m, m };
+    @memcpy(metas[0].name[0..5], "e0.up");
+    @memcpy(metas[1].name[0..7], "e0.down");
+    var hdr = std.mem.zeroes(tfq5.Tfp5Header);
+    hdr.total_scale_halfs = 1;
+    hdr.total_weight_words = words;
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        if (tfq5.parseMoeShardMetas(fa.allocator(), &hdr, &file, &metas)) |v| {
+            var parsed = v;
+            parsed.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+    }
+    try std.testing.expect(fail_index > 0);
+}

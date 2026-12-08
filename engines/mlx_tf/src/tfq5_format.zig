@@ -377,6 +377,8 @@ pub fn parseMoeShardMetas(
         }
     }
 
+    const rates = try rb_rates.toOwnedSlice(a);
+    errdefer a.free(rates);
     return .{
         .num_experts = num_experts,
         .has_gate = saw_gate,
@@ -387,7 +389,7 @@ pub fn parseMoeShardMetas(
         .gate_descs = gate_descs,
         .up_descs = up_descs,
         .down_descs = down_descs,
-        .rb_rates = try rb_rates.toOwnedSlice(a),
+        .rb_rates = rates,
         .rb_woffs = try rb_woffs.toOwnedSlice(a),
     };
 }

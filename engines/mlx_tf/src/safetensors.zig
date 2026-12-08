@@ -105,7 +105,10 @@ pub const Checkpoint = struct {
 
     fn addShard(self: *Checkpoint, path: []const u8) !void {
         const file = try mapFile(self.a, path);
+        var file_owned = true;
+        errdefer if (file_owned) unmapFile(file);
         try self.maps.append(self.a, file);
+        file_owned = false;
         if (file.len < 8) return error.InvalidCheckpoint;
         const header_len = std.mem.readInt(u64, file[0..8], .little);
         if (header_len > file.len - 8) return error.InvalidCheckpoint;
@@ -149,7 +152,12 @@ pub const Checkpoint = struct {
             t.rank = shape_arr.len;
 
             const key_copy = try self.a.dupe(u8, entry.key_ptr.*);
-            try self.tensors.put(self.a, key_copy, t);
+            errdefer self.a.free(key_copy);
+            const gop = try self.tensors.getOrPut(self.a, key_copy);
+            if (gop.found_existing) {
+                self.a.free(key_copy);
+            }
+            gop.value_ptr.* = t;
         }
     }
 

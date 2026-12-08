@@ -107,15 +107,15 @@ pub const MoeLayer = struct {
     down_descs_buf: Buffer,
     lut_fp16: BufferRef,
 
-    pub fn deinit(self: *MoeLayer) void {
-        if (self.gate_descs_buf) |b| b.deinit();
-        self.down_descs_buf.deinit();
-        self.up_descs_buf.deinit();
-        self.rb_woffs_buf.deinit();
-        self.rb_rates_buf.deinit();
-        self.weights_buf.deinit();
-        self.su_sv_buf.deinit();
-        self.scales_buf.deinit();
+    pub fn deinit(self: *MoeLayer, ctx: *mtl.Context) void {
+        if (self.gate_descs_buf) |b| ctx.freeBuffer(b);
+        ctx.freeBuffer(self.down_descs_buf);
+        ctx.freeBuffer(self.up_descs_buf);
+        ctx.freeBuffer(self.rb_woffs_buf);
+        ctx.freeBuffer(self.rb_rates_buf);
+        ctx.freeBuffer(self.weights_buf);
+        ctx.freeBuffer(self.su_sv_buf);
+        ctx.freeBuffer(self.scales_buf);
         self.map.deinit();
     }
 };
@@ -135,7 +135,9 @@ pub fn listTffp5Files(a: std.mem.Allocator, dir: []const u8) ![][]u8 {
     while (std.c.readdir(dp)) |ent| {
         const name = ent.name[0..ent.namlen];
         if (std.mem.endsWith(u8, name, ".tffp5")) {
-            try out.append(a, try a.dupe(u8, name));
+            const dup = try a.dupe(u8, name);
+            errdefer a.free(dup);
+            try out.append(a, dup);
         }
     }
     std.mem.sort([]u8, out.items, {}, struct {
@@ -148,6 +150,7 @@ pub fn listTffp5Files(a: std.mem.Allocator, dir: []const u8) ![][]u8 {
 
 pub const Store = struct {
     a: std.mem.Allocator,
+    ctx: *mtl.Context,
     tables_map: MappedFile,
     tables_buf: Buffer,
     dummy_buf: Buffer,
@@ -161,6 +164,9 @@ pub const Store = struct {
         defer a.free(tbl_path);
         const tbl_opt = try MappedFile.map(a, tbl_path);
         if (tbl_opt == null) return null;
+        const tbl_map = tbl_opt.?;
+        var store_owned = false;
+        errdefer if (!store_owned) tbl_map.deinit();
 
         const names = try listTffp5Files(a, dir);
         defer {
@@ -168,27 +174,27 @@ pub const Store = struct {
             a.free(names);
         }
         if (names.len == 0) {
-            tbl_opt.?.deinit();
+            tbl_map.deinit();
             return null;
         }
 
-        const tbl_map = tbl_opt.?;
-        errdefer tbl_map.deinit();
         try validatePwV5Tables(tbl_map.bytes);
 
         const tbl_buf = try ctx.allocBufferNoCopy(tbl_map.bytes.ptr, align16K(tables_bytes));
-        errdefer tbl_buf.deinit();
+        errdefer if (!store_owned) ctx.freeBuffer(tbl_buf);
         const dummy_buf = try ctx.allocBuffer(64);
-        errdefer dummy_buf.deinit();
+        errdefer if (!store_owned) ctx.freeBuffer(dummy_buf);
         @memset(dummy_buf.ptr[0..64], 0);
 
         var store = Store{
             .a = a,
+            .ctx = ctx,
             .tables_map = tbl_map,
             .tables_buf = tbl_buf,
             .dummy_buf = dummy_buf,
             .total_bytes = tbl_map.bytes.len,
         };
+        store_owned = true;
         errdefer store.deinit();
 
         const lut_ref = store.tables_buf.view(lut_fp16_byte_offset);
@@ -197,12 +203,14 @@ pub const Store = struct {
             const path = try std.fs.path.join(a, &.{ dir, fname });
             defer a.free(path);
             const mf = (try MappedFile.map(a, path)) orelse continue;
-            errdefer mf.deinit();
+            var shard_owned = true;
+            errdefer if (shard_owned) mf.deinit();
 
             const hdr = try validateTfp5Header(mf.bytes);
             const meta_bytes = @as(usize, hdr.num_tensors) * @sizeOf(Tfp5TensorMeta);
             const metas = try a.alloc(Tfp5TensorMeta, hdr.num_tensors);
-            errdefer a.free(metas);
+            var metas_owned = true;
+            errdefer if (metas_owned) a.free(metas);
             @memcpy(std.mem.sliceAsBytes(metas), mf.bytes[@intCast(hdr.off_meta)..][0..meta_bytes]);
 
             const sc_off: usize = @intCast(hdr.off_scales);
@@ -214,30 +222,31 @@ pub const Store = struct {
             if (sc_off + sc_len > mf.bytes.len or wt_off + wt_len > mf.bytes.len) return error.Tfq5BadBounds;
 
             const sc_buf = try ctx.allocBufferNoCopy(mf.bytes.ptr + sc_off, sc_len);
-            errdefer sc_buf.deinit();
+            errdefer if (shard_owned) ctx.freeBuffer(sc_buf);
             const su_sv_buf = if (su_sv_raw_len >= page_size)
                 try ctx.allocBufferNoCopy(mf.bytes.ptr + su_sv_off, align16K(su_sv_raw_len))
             else
                 try ctx.allocBuffer(64);
-            errdefer su_sv_buf.deinit();
+            errdefer if (shard_owned) ctx.freeBuffer(su_sv_buf);
             const wt_buf = try ctx.allocBufferNoCopy(mf.bytes.ptr + wt_off, wt_len);
-            errdefer wt_buf.deinit();
+            errdefer if (shard_owned) ctx.freeBuffer(wt_buf);
 
             if (parseMoeLayerFilename(fname)) |layer_idx| {
                 var parsed = try parseMoeShardMetas(a, &hdr, mf.bytes, metas);
                 defer parsed.deinit(a);
+                metas_owned = false;
                 a.free(metas);
 
                 const rb_r_buf = try allocOrCopySlice(ctx, u8, parsed.rb_rates);
-                errdefer rb_r_buf.deinit();
+                errdefer if (shard_owned) ctx.freeBuffer(rb_r_buf);
                 const rb_w_buf = try allocOrCopySlice(ctx, u64, parsed.rb_woffs);
-                errdefer rb_w_buf.deinit();
+                errdefer if (shard_owned) ctx.freeBuffer(rb_w_buf);
                 const up_d_buf = try allocOrCopySlice(ctx, ExpertDesc, parsed.up_descs);
-                errdefer up_d_buf.deinit();
+                errdefer if (shard_owned) ctx.freeBuffer(up_d_buf);
                 const dn_d_buf = try allocOrCopySlice(ctx, ExpertDesc, parsed.down_descs);
-                errdefer dn_d_buf.deinit();
+                errdefer if (shard_owned) ctx.freeBuffer(dn_d_buf);
                 const gt_d_buf: ?Buffer = if (parsed.gate_descs) |gd| try allocOrCopySlice(ctx, ExpertDesc, gd) else null;
-                errdefer if (gt_d_buf) |b| b.deinit();
+                errdefer if (shard_owned) if (gt_d_buf) |b| ctx.freeBuffer(b);
 
                 const gop = try store.moe_layers.getOrPut(a, layer_idx);
                 if (gop.found_existing) return error.Tfq5DuplicateLayer;
@@ -260,6 +269,7 @@ pub const Store = struct {
                     .down_descs_buf = dn_d_buf,
                     .lut_fp16 = lut_ref,
                 };
+                shard_owned = false;
                 store.total_bytes += mf.bytes.len;
             } else {
                 var rb_rates: std.ArrayList(u8) = .empty;
@@ -293,9 +303,9 @@ pub const Store = struct {
                 }
 
                 const rb_r_buf = try allocOrCopySlice(ctx, u8, rb_rates.items);
-                errdefer rb_r_buf.deinit();
+                errdefer if (shard_owned) ctx.freeBuffer(rb_r_buf);
                 const rb_w_buf = try allocOrCopySlice(ctx, u64, rb_woffs.items);
-                errdefer rb_w_buf.deinit();
+                errdefer if (shard_owned) ctx.freeBuffer(rb_w_buf);
 
                 const si = store.shards.items.len;
                 try store.shards.append(a, .{
@@ -307,6 +317,8 @@ pub const Store = struct {
                     .rb_woffs_buf = rb_w_buf,
                     .metas = metas,
                 });
+                shard_owned = false;
+                metas_owned = false;
                 store.total_bytes += mf.bytes.len;
 
                 for (store.shards.items[si].metas, 0..) |*m, mi| {
@@ -330,14 +342,11 @@ pub const Store = struct {
         return store;
     }
 
-    pub fn find(self: *const Store, module: []const u8, expected_n: usize, expected_k: usize) ?Matrix {
+    fn lookup(self: *const Store, module: []const u8) ?Matrix {
         const key = canonicalModule(module);
         const e = self.index.get(key) orelse return null;
         const sh = &self.shards.items[e.shard_idx];
         const m = &sh.metas[e.meta_idx];
-        if (!((m.orig_R == expected_n and m.orig_C == expected_k) or (m.R == expected_n and m.C == expected_k))) {
-            return null;
-        }
         return .{
             .words = sh.weights_buf.view(@intCast(m.word_off * 4)),
             .scales = sh.scales_buf.view(@as(usize, m.sc_off) * 2),
@@ -355,6 +364,19 @@ pub const Store = struct {
         };
     }
 
+    pub fn findChecked(self: *const Store, module: []const u8, expected_n: usize, expected_k: usize) !?Matrix {
+        const m = self.lookup(module) orelse return null;
+        if (m.orig_n != expected_n or m.orig_k != expected_k) return error.InvalidShape;
+        return m;
+    }
+
+    pub fn find(self: *const Store, module: []const u8, expected_n: usize, expected_k: usize) ?Matrix {
+        const m = self.lookup(module) orelse return null;
+        if (m.orig_n == expected_n and m.orig_k == expected_k) return m;
+        if (m.n == expected_n and m.k == expected_k) return m;
+        return null;
+    }
+
     pub fn findMoeLayer(self: *const Store, layer_idx: usize) ?*const MoeLayer {
         return self.moe_layers.getPtr(@intCast(layer_idx));
     }
@@ -365,13 +387,13 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.index.deinit(self.a);
-        for (self.shards.items) |*sh| sh.deinit(self.a);
+        for (self.shards.items) |*sh| sh.deinit(self.ctx, self.a);
         self.shards.deinit(self.a);
         var it = self.moe_layers.valueIterator();
-        while (it.next()) |ml| ml.deinit();
+        while (it.next()) |ml| ml.deinit(self.ctx);
         self.moe_layers.deinit(self.a);
-        self.dummy_buf.deinit();
-        self.tables_buf.deinit();
+        self.ctx.freeBuffer(self.dummy_buf);
+        self.ctx.freeBuffer(self.tables_buf);
         self.tables_map.deinit();
     }
 };

@@ -26,9 +26,9 @@ fn dispatchErgoLinear(
     rows: u32,
     use_verify_mvm: bool,
 ) void {
-    if (use_verify_mvm and rows >= 2) {
+    if (rows >= 2) {
         switch (w) {
-            .bf16 => |m| if (rows <= 9) {
+            .bf16 => |m| if (use_verify_mvm and rows <= 9) {
                 self.dispatchBf16Verify(enc, x, m, y, m.k, m.n, rows, false);
                 return;
             },
@@ -165,7 +165,7 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();
 
-            // 2c. Feed-Forward (L00 Dense ReLU^2 or L01..L63 TFQ5 2-proj MoE + BF16 Shared Expert)
+            // 2c. Feed-Forward (L00 Dense ReLU^2 or L01..L63 TFQ5 2-proj MoE + Shared Expert)
             if (!el.is_moe) {
                 dispatchErgoLinear(self, &enc, self.normed_buf.view(0), el.dense_up, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, all_row_logits);
                 enc.barrier();
@@ -199,7 +199,8 @@ pub const Methods = struct {
                 enc.barrier();
 
                 // Routed Experts (TFQ5 2-proj: up + ReLU^2 -> parallel FP32 down -> per-expert RMSNorm + weighted sum)
-                if (el.tfq5_moe) |ml| {
+                {
+                    const ml = el.tfq5_moe.?;
                     const tp5 = self.p.tfq5.?;
                     const up_p = Tfq5MoeParams{
                         .rows = rows,
@@ -267,7 +268,7 @@ pub const Methods = struct {
                     enc.barrier();
                 }
 
-                // Shared Expert (BF16, transposed on load): shared_up -> ReLU^2 -> shared_down
+                // Shared expert: up projection, squared ReLU, down projection.
                 dispatchErgoLinear(self, &enc, self.normed_buf.view(0), el.shared_up, self.sums_buf.view(0), self.proj_big_buf.view(0), rows, all_row_logits);
                 enc.barrier();
 

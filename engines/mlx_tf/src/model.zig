@@ -304,16 +304,18 @@ pub const Model = struct {
         self.fence.deinit();
         self.p.deinit();
         self.w.deinit();
+        self.ctx.commitResidency();
     }
 
     pub fn allocScratch(self: *Model, len: usize) !Buffer {
         const b = try self.ctx.allocBuffer(len);
+        errdefer self.ctx.freeBuffer(b);
         try self.scratch_bufs.append(self.a, b);
         return b;
     }
 
     pub fn freeScratch(self: *Model) void {
-        for (self.scratch_bufs.items) |b| b.deinit();
+        for (self.scratch_bufs.items) |b| self.ctx.freeBuffer(b);
         self.scratch_bufs.deinit(self.a);
     }
 

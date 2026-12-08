@@ -1,7 +1,4 @@
 //! Clean-room Metal 4 runtime backend for Apple Silicon (M5 Max+).
-//!
-//! Owns the MTLDevice, MTL4CommandQueue, MTL4CommandAllocator, recycled MTL4CommandBuffers,
-//! MTL4ArgumentTable, constant-data bump ring, MTLResidencySet, and optional MTL4CounterHeap.
 const std = @import("std");
 const objc = @import("objc.zig");
 
@@ -11,6 +8,7 @@ extern "c" fn MTLCreateSystemDefaultDevice() ?Id;
 
 pub const Error = error{
     NoMetalDevice,
+    CommandQueueCreationFailed,
     NoMetal4Support,
     BufferAllocFailed,
     ResidencyFailed,
@@ -182,12 +180,13 @@ pub const Context = struct {
         defer pool.pop();
 
         const device = MTLCreateSystemDefaultDevice() orelse return error.NoMetalDevice;
-        const m3_queue = objc.send(?Id, device, "newCommandQueue", .{}) orelse return error.NoMetalDevice;
-
-        var ctx = Context{
-            .device = device,
-            .m3_queue = m3_queue,
+        const m3_queue = objc.send(?Id, device, "newCommandQueue", .{}) orelse {
+            objc.release(device);
+            return error.CommandQueueCreationFailed;
         };
+
+        var ctx = Context{ .device = device, .m3_queue = m3_queue };
+        errdefer ctx.deinit();
 
         // Optional MTLResidencySet (Metal 3.2+ / macOS 15+)
         if (objc.responds(device, "newResidencySetWithDescriptor:error:")) {
