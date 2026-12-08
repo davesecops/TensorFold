@@ -158,7 +158,7 @@ pub fn main(init: std.process.Init) !u8 {
         return cmdDflashCheck(a, &ctx, model_dir, args[3]);
     } else if (std.mem.eql(u8, cmd, "dspark-check")) {
         if (args.len < 4) {
-            std.debug.print("usage: mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn]\n", .{});
+            std.debug.print("usage: mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn]\n", .{});
             return 2;
         }
         return cmdDsparkCheck(a, &ctx, model_dir, args[3], args[4..]);
@@ -179,11 +179,11 @@ fn printUsage() void {
         \\  mlx_tf convert      SRC_DIR DST_DIR [--format tfq|affine] [--bits 2..8] [--group-size 32|64|128]
         \\                      [--profile 3b|3.5b|4b|5b] [--head-bits 3|4|5] [--keep-head-bf16]
         \\  mlx_tf generate     MODEL_DIR --prompt "..." [--image PATH ...] [--max-tokens N] [--max-context N]
-        \\                      [--draft DFLASH|DSPARK] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT]
+        \\                      [--draft DFLASH|DSPARK] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT]
         \\                      [--temp F] [--top-p F] [--top-k N] [--min-p F] [--seed N] [--no-chat] [--think] [--no-spec] [--bf16] [--force-simd]
         \\  mlx_tf serve        MODEL_DIR [--host 127.0.0.1] [--port 8080] [--name NAME] [--max-context 8192]
-        \\                      [--max-streams 16] [--draft DFLASH|DSPARK] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT] [--bf16] [--force-simd]
-        \\  mlx_tf bench        MODEL_DIR [--prompt-len N] [--tokens N] [--warmup N] [--draft DSPARK] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--no-qmv] [--no-fused] [--bf16] [--force-simd]
+        \\                      [--max-streams 16] [--draft DFLASH|DSPARK] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT] [--bf16] [--force-simd]
+        \\  mlx_tf bench        MODEL_DIR [--prompt-len N] [--tokens N] [--warmup N] [--draft DSPARK] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--no-qmv] [--no-fused] [--bf16] [--force-simd]
         \\  mlx_tf roofline     MODEL_DIR [--tokens 64] [--prefill 512]
         \\  mlx_tf wave-bench   MODEL_DIR [--streams 16] [--tokens 128]
         \\  mlx_tf cache-bench  MODEL_DIR [--repeats 12]
@@ -194,7 +194,7 @@ fn printUsage() void {
         \\  mlx_tf spec-check   MODEL_DIR [--force-simd]
         \\  mlx_tf cross-check  TARGET_DIR DRAFT_DIR [--k 5]
         \\  mlx_tf dflash-check TARGET_DIR DRAFTER_DIR
-        \\  mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn]
+        \\  mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn]
         \\  mlx_tf timeline     MODEL_DIR
         \\  mlx_tf --version | --help
         \\
@@ -555,7 +555,7 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
 
     if (draft_dir) |dd| {
         if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, dd)) {
-            ergo_dr = try ergo_dspark_mod.ErgoDsparkDrafter.init(a, ctx, dd, max_context);
+            ergo_dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, dd, max_context, .{ .quant = draft_opts.quant });
             ergo_dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, &m, &ergo_dr.?);
             draft_opts.apply(&ergo_dec.?);
         } else {

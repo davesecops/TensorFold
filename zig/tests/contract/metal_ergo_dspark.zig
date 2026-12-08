@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const contract = @import("contract");
 const lin_k = @import("metal_ergo_dspark_linear.zig");
+const row_sums_k = @import("metal_ergo_dspark_row_sums.zig");
 const core_k = @import("metal_ergo_dspark_core.zig");
 const attn_k = @import("metal_ergo_dspark_attn.zig");
 const markov_k = @import("metal_ergo_dspark_markov.zig");
@@ -14,6 +15,7 @@ const g = contract.gates;
 pub const Suite = struct {
     a: std.mem.Allocator,
     lin: std.ArrayList(*lin_k.Probe) = .empty,
+    row_sums: std.ArrayList(*row_sums_k.Probe) = .empty,
     core: std.ArrayList(*core_k.Probe) = .empty,
     attn: std.ArrayList(*attn_k.Probe) = .empty,
     markov: std.ArrayList(*markov_k.Probe) = .empty,
@@ -31,6 +33,7 @@ pub const Suite = struct {
         s.* = .{ .a = a };
         errdefer s.destroy();
         try lin_k.collect(a, device, queue, &s.lin, kernels, only);
+        try row_sums_k.collect(a, device, queue, &s.row_sums, kernels, only);
         try core_k.collect(a, device, queue, &s.core, kernels, only);
         try attn_k.collect(a, device, queue, &s.attn, kernels, only);
         try markov_k.collect(a, device, queue, &s.markov, kernels, only);
@@ -45,6 +48,11 @@ pub const Suite = struct {
             self.a.destroy(p);
         }
         self.lin.deinit(self.a);
+        for (self.row_sums.items) |p| {
+            p.deinit();
+            self.a.destroy(p);
+        }
+        self.row_sums.deinit(self.a);
         for (self.core.items) |p| {
             p.deinit();
             self.a.destroy(p);
