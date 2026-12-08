@@ -402,6 +402,11 @@ fn writeSyntheticDsparkDraftInner(
     const R: usize = 32;
     const n_layers: usize = 2;
 
+    if (transitions.len > R) return error.TooManyMarkovTransitions;
+    for (transitions) |tr| {
+        if (tr.prev >= V or tr.next >= V) return error.InvalidMarkovTransition;
+    }
+
     const cfg_json = try std.fmt.allocPrint(a,
         \\{{
         \\  "architectures": ["DSparkDraftModel"],
@@ -504,7 +509,6 @@ fn writeSyntheticDsparkDraftInner(
         try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w2.weight", s_mk, 207, markov_w2_scale, 0.0);
     } else {
         // One rank slot per transition: dot(w2[next], w1[prev]) dominates every base logit.
-        std.debug.assert(transitions.len <= R);
         const names = [_][]const u8{ "markov_head.markov_w1.weight", "markov_head.markov_w2.weight" };
         for (names, 0..) |name, which| {
             const raw = try a.alloc(u8, V * R * 2);
