@@ -348,12 +348,12 @@ fn writeSyntheticErgoTargetInner(a: std.mem.Allocator, dir_path: []const u8, out
 }
 
 pub fn writeSyntheticDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sliding_window: u32) !void {
-    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.15);
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.15, &.{});
 }
 
 /// Write a synthetic DSpark drafter with zeroed markov_w2 so coupled uniform targets give exact Q = P = Uniform(512).
 pub fn writeUniformDsparkDraft(a: std.mem.Allocator, dir_path: []const u8, sliding_window: u32) !void {
-    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.0);
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.0, &.{});
 }
 
 /// Write a synthetic DSpark drafter with custom vocab size and target tap layers (for dense or MoE targets).
@@ -365,7 +365,22 @@ pub fn writeSyntheticDsparkDraftCustom(
     target_layers_json: []const u8,
     num_taps: usize,
 ) !void {
-    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, vocab_size, target_layers_json, num_taps, 0.15);
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, vocab_size, target_layers_json, num_taps, 0.15, &.{});
+}
+
+pub const MarkovTransition = struct {
+    prev: u32,
+    next: u32,
+};
+
+/// Write a synthetic DSpark drafter whose Markov head proposes `next` after `prev` for every planted transition.
+pub fn writeGuidedDsparkDraft(
+    a: std.mem.Allocator,
+    dir_path: []const u8,
+    sliding_window: u32,
+    transitions: []const MarkovTransition,
+) !void {
+    return writeSyntheticDsparkDraftInner(a, dir_path, sliding_window, 512, "[0, 1, 3, 5, 7]", 5, 0.15, transitions);
 }
 
 fn writeSyntheticDsparkDraftInner(
@@ -376,6 +391,7 @@ fn writeSyntheticDsparkDraftInner(
     target_layers_json: []const u8,
     num_taps: usize,
     markov_w2_scale: f32,
+    transitions: []const MarkovTransition,
 ) !void {
     const H: usize = 256;
     const inter: usize = 512;
@@ -483,8 +499,25 @@ fn writeSyntheticDsparkDraftInner(
     try addBf16(a, &specs, &bufs_to_free, "fc.weight", s_fc, 203, 0.05, 0.0);
     try addBf16(a, &specs, &bufs_to_free, "hidden_norm.weight", s_h, 204, 0.1, 1.0);
     try addBf16(a, &specs, &bufs_to_free, "norm.weight", s_h, 205, 0.1, 1.0);
-    try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w1.weight", s_mk, 206, 0.15, 0.0);
-    try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w2.weight", s_mk, 207, markov_w2_scale, 0.0);
+    if (transitions.len == 0) {
+        try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w1.weight", s_mk, 206, 0.15, 0.0);
+        try addBf16(a, &specs, &bufs_to_free, "markov_head.markov_w2.weight", s_mk, 207, markov_w2_scale, 0.0);
+    } else {
+        // One rank slot per transition: dot(w2[next], w1[prev]) dominates every base logit.
+        std.debug.assert(transitions.len <= R);
+        const names = [_][]const u8{ "markov_head.markov_w1.weight", "markov_head.markov_w2.weight" };
+        for (names, 0..) |name, which| {
+            const raw = try a.alloc(u8, V * R * 2);
+            try bufs_to_free.append(a, raw);
+            @memset(raw, 0);
+            const vals: []u16 = @as([*]u16, @ptrCast(@alignCast(raw.ptr)))[0 .. V * R];
+            for (transitions, 0..) |tr, slot| {
+                const row: usize = if (which == 0) tr.prev else tr.next;
+                vals[row * R + slot] = ergo_mod.f32ToBf16(8.0);
+            }
+            try specs.append(a, .{ .name = name, .dtype = "BF16", .shape = s_mk, .data = raw });
+        }
+    }
 
     for (0..n_layers) |li| {
         const base: u64 = 3000 + li * 29;
