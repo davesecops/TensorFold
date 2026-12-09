@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Round 4 QA regression tests for worker f32 mode boundaries and context-clamped generation budgets."""
 import copy
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from tools.bench.ergo_dspark_sweep import analysis, matrix, runtime, synth
+from tools.bench.ergo_dspark_sweep import analysis, matrix, qualification, runtime, synth
 from tools.test_ergo_dspark_sweep_qa import FORK_WORKER_BIN, _build_full_receipt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -286,6 +287,89 @@ class Round4F32AndContextBudgetQATests(unittest.TestCase):
                 self.assertEqual(r_lo["token_ids"], r_zero["token_ids"])
                 self.assertIs(r_hi["is_greedy"], matrix.is_greedy_temperature(1.0000002e-6))
                 self.assertIs(r_hi["is_greedy"], False)
+
+    def test_legacy_cli_abbreviated_max_context_prefix_recovery(self):
+        def _make_legacy_receipt(plen: int, comp_len: int, cli_args: list) -> dict:
+            rec = _build_full_receipt(matrix.build_matrix_spec(profile="smoke", repeats=3))
+            ids = [65] * plen
+            for p in rec["prompts"]:
+                if p["prompt_id"] == "reasoning_think":
+                    p["pinned_prompt_token_ids"] = ids
+                    p["pinned_prompt_tokens"] = plen
+                    p["pinned_prompt_sha256"] = matrix.token_sha256(ids)
+            for t in rec["trials"]:
+                for k in ("max_context", "requested_max_tokens", "effective_max_tokens"):
+                    t.pop(k, None)
+                if t["prompt_id"] == "reasoning_think":
+                    t["prompt_token_ids"] = ids
+                    t["prompt_tokens"] = plen
+                    toks = [1] * comp_len if t["temperature"] == 0.0 else [10 + (t["seed"] % 997)] * comp_len
+                    t["token_ids"] = toks
+                    t["completion_tokens"] = comp_len
+                    t["token_sha256"] = matrix.token_sha256(toks)
+            rec["provenance"] = {"cli_args": cli_args}
+            return rec
+
+        # Both abbreviated 368 spellings (and leading `-- run ...`) remain scoped and exit 1 under --require-full.
+        for argv in (
+            ["run", "--max-c", "368"],
+            ["run", "--max-c=368"],
+            ["--", "run", "--max-c", "368"],
+            ["--", "run", "--max-c=368"],
+            ["run", "--upstream-e", "--out-j", "out.json", "--max-co", "368"],
+            ["run", "--max-c", "512", "--max-c=368"],
+        ):
+            rec = _make_legacy_receipt(356, 12, argv)
+            par = analysis.validate_receipt(rec)
+            self.assertTrue(par["passed"], argv)
+            self.assertEqual(par["scope"], "scoped_4arm", argv)
+            self.assertFalse(par["full_4arm_qualified"], argv)
+            self.assertIn("context_clamped_budget:reasoning_think__t0.0:effective=12<required=16", par["full_scope_missing"])
+            res_scoped = self._verify_cli(rec, require_full=False)
+            self.assertEqual(res_scoped.returncode, 0, res_scoped.stderr)
+            self.assertIn("OK [scoped_4arm]", res_scoped.stdout)
+            res_full = self._verify_cli(rec, require_full=True)
+            self.assertEqual(res_full.returncode, 1, argv)
+
+        # Exact-fit 372-token positive controls pass --require-full for both forms.
+        for argv in (["run", "--max-c", "372"], ["run", "--max-c=372"]):
+            rec = _make_legacy_receipt(356, 16, argv)
+            par = analysis.validate_receipt(rec)
+            self.assertTrue(par["passed"] and par["full_4arm_qualified"], argv)
+            res = self._verify_cli(rec, require_full=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("OK [full_4arm]", res.stdout)
+
+        # Ambiguous prefixes (--max-, --=368) and non-list cli_args fail closed; --max-t does not alias --max-context.
+        for bad_argv in (["run", "--max-", "368"], ["run", "--=368"]):
+            self.assertFalse(analysis.validate_receipt(_make_legacy_receipt(356, 12, bad_argv))["passed"])
+        bad_cli_type = _make_legacy_receipt(356, 12, ["run"])
+        bad_cli_type["provenance"] = {"cli_args": "run --max-c 368"}
+        self.assertFalse(analysis.validate_receipt(bad_cli_type)["passed"])
+        max_tok_only = _make_legacy_receipt(356, 16, ["run", "--max-t", "16"])
+        par_mt = analysis.validate_receipt(max_tok_only)
+        self.assertTrue(par_mt["passed"] and par_mt["full_4arm_qualified"])
+
+        # Abbreviated cli_args contradicting provenance.max_context fails both passed and fork_3arm_passed.
+        contra = _make_legacy_receipt(356, 12, ["run", "--max-c=368"])
+        contra["provenance"]["max_context"] = 372
+        par_c = analysis.validate_receipt(contra)
+        self.assertFalse(par_c["passed"])
+        self.assertFalse(par_c["fork_3arm_passed"])
+
+        # Verify qualification option sets stay aligned with the live `run` subparser (no prefix-resolution drift).
+        spec_mod = importlib.util.spec_from_file_location("sweep_cli_mod", CLI_PATH)
+        cli_mod = importlib.util.module_from_spec(spec_mod)
+        assert spec_mod.loader is not None
+        spec_mod.loader.exec_module(cli_mod)
+        run_p = cli_mod.build_parser()._subparsers._group_actions[0].choices["run"]
+        live_vals, live_flags = set(), set()
+        for act in run_p._actions:
+            for opt in act.option_strings:
+                if opt.startswith("--"):
+                    (live_flags if act.nargs == 0 else live_vals).add(opt)
+        self.assertEqual(qualification.RUN_VALUE_OPTS, frozenset(live_vals))
+        self.assertEqual(qualification.RUN_FLAG_OPTS, frozenset(live_flags))
 
 
 if __name__ == "__main__":

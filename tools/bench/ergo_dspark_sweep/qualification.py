@@ -9,6 +9,23 @@ FULL_MIN_SAMPLED_SEEDS: int = 3
 FULL_MIN_REPEATS: int = 3
 PROFILE_BASE_MAX_TOKENS: Dict[str, int] = {"full": 128, "smoke": 16}
 WORKER_GREEDY_TEMP_F32: float = struct.unpack("<f", struct.pack("<f", 1e-6))[0]
+RUN_VALUE_OPTS = frozenset(
+    {
+        "--conf-thresh", "--draft", "--draft-quant", "--lock-file", "--lock-timeout",
+        "--long-reasoning-tokens", "--max-context", "--max-tokens", "--mode", "--model",
+        "--out-json", "--out-md", "--profile", "--prompts", "--repeats",
+        "--rotation-granularity", "--seeds", "--synth-dir", "--temperatures",
+        "--upstream-draft-quant", "--upstream-ref", "--upstream-wait-timeout-ms", "--zig-bin",
+    }
+)
+RUN_FLAG_OPTS = frozenset(
+    {
+        "--build-force-simd", "--check-upstream-pr8-gates", "--fast-checkpoint-fingerprint",
+        "--force-simd", "--hash-full-weights", "--help", "--keep-worktree",
+        "--skip-upstream-contract", "--upstream-ergo-barrier-fix",
+    }
+)
+_RUN_ALL_OPTS = RUN_VALUE_OPTS | RUN_FLAG_OPTS
 
 
 def _finite_f64(value: object) -> Optional[float]:
@@ -85,32 +102,60 @@ def _approx_eq(a: object, b: float, tol: float = 1e-6) -> bool:
     return fa is not None and fb is not None and abs(fa - fb) <= tol
 
 
-def _parse_cli_max_context(cli_args: object) -> Tuple[Optional[int], List[Dict[str, Any]]]:
-    """Recover the last --max-context from provenance cli_args, flagging malformed or non-positive values."""
-    if not isinstance(cli_args, list):
+def _resolve_run_long_opt(token: str) -> Tuple[Optional[str], List[str]]:
+    """Resolve a long CLI option token using argparse unambiguous-prefix semantics for `run`."""
+    if not token.startswith("--") or len(token) < 3:
         return None, []
+    if token in _RUN_ALL_OPTS:
+        return token, [token]
+    matches = sorted(o for o in _RUN_ALL_OPTS if o.startswith(token))
+    if len(matches) == 1:
+        return matches[0], matches
+    return None, matches
+
+
+def _parse_cli_max_context(cli_args: object) -> Tuple[Optional[int], List[Dict[str, Any]]]:
+    """Recover the last --max-context from provenance cli_args using argparse unambiguous-prefix semantics."""
+    if cli_args is None:
+        return None, []
+    if not isinstance(cli_args, list):
+        return None, [{"field": "cli_args", "actual_type": type(cli_args).__name__}]
     found: Optional[int] = None
     errors: List[Dict[str, Any]] = []
-    i = 0
+    if len(cli_args) >= 2 and str(cli_args[0]) == "--" and str(cli_args[1]) == "run":
+        i = 2
+    elif cli_args and str(cli_args[0]) == "run":
+        i = 1
+    else:
+        i = 0
     while i < len(cli_args):
         s = str(cli_args[i])
-        if s == "--max-context":
-            if i + 1 >= len(cli_args):
-                errors.append({"field": "cli_args_max_context", "actual": None})
-                break
-            raw_val = str(cli_args[i + 1])
-            try:
-                v = int(raw_val, 10)
-                if v >= 1:
-                    found = v
-                else:
-                    errors.append({"field": "cli_args_max_context", "actual": raw_val})
-            except ValueError:
-                errors.append({"field": "cli_args_max_context", "actual": raw_val})
-            i += 2
+        if s == "--":
+            break
+        if s.startswith("--="):
+            errors.append({"field": "cli_args_max_context", "actual": s})
+            i += 1
             continue
-        if s.startswith("--max-context="):
-            raw_val = s.split("=", 1)[1]
+        if not s.startswith("--") or len(s) < 3:
+            i += 1
+            continue
+        if "=" in s:
+            opt_tok, inline_val = s.split("=", 1)
+            has_inline = True
+        else:
+            opt_tok, inline_val = s, None
+            has_inline = False
+        resolved, matches = _resolve_run_long_opt(opt_tok)
+        if resolved == "--max-context":
+            if has_inline:
+                raw_val = inline_val
+                step = 1
+            else:
+                if i + 1 >= len(cli_args):
+                    errors.append({"field": "cli_args_max_context", "actual": None})
+                    break
+                raw_val = str(cli_args[i + 1])
+                step = 2
             try:
                 v = int(raw_val, 10)
                 if v >= 1:
@@ -119,6 +164,16 @@ def _parse_cli_max_context(cli_args: object) -> Tuple[Optional[int], List[Dict[s
                     errors.append({"field": "cli_args_max_context", "actual": raw_val})
             except ValueError:
                 errors.append({"field": "cli_args_max_context", "actual": raw_val})
+            i += step
+            continue
+        if len(matches) > 1 and "--max-context" in matches:
+            errors.append({"field": "cli_args_max_context", "actual": s})
+            i += 1
+            continue
+        if resolved in RUN_VALUE_OPTS and not has_inline:
+            if i + 1 < len(cli_args) and not str(cli_args[i + 1]).startswith("--"):
+                i += 2
+                continue
         i += 1
     return found, errors
 
