@@ -7,8 +7,17 @@ const rig_ = @import("rig.zig");
 
 const limits = contract.limits;
 
+/// Compile settings used by the production loader for a Metal launch.
+pub const CompileProfile = enum { mlx_default, mlx_tf_fast };
+
 /// A registered pipeline's declaration, function, source here and pre-M5 source (empty: the loader has none).
-pub const Launch = struct { decl: limits.MetalLaunch, function: []const u8, here: []const u8, pre_m5: []const u8 };
+pub const Launch = struct {
+    decl: limits.MetalLaunch,
+    function: []const u8,
+    here: []const u8,
+    pre_m5: []const u8,
+    profile: CompileProfile = .mlx_default,
+};
 
 /// The pre-M5 text of a source that includes nax.h (frags.source's branch for GPUs without tensor units).
 pub fn preM5(a: std.mem.Allocator, head: []const u8, text: []const u8) ![]u8 {
@@ -83,7 +92,15 @@ pub fn onThisGpu(a: std.mem.Allocator, device: mtl.Device, l: Launch, control: b
         const full = std.mem.indexOf(u8, l.here, tf.frags.precision.define) != null;
         std.debug.print("PRECISION limits {s}: shared P x V library {s}\n", .{ l.decl.name, if (full) "fp32" else "legacy" });
     }
-    const p = rig_.pipeline(device, l.here, l.function) catch |err| {
+    const opts = switch (l.profile) {
+        .mlx_default => mtl.CompileOptions.mlx(),
+        .mlx_tf_fast => mtl.CompileOptions{
+            .math_mode = .safe,
+            .math_functions = .fast,
+            .language = mtl.types.languageVersion(3, 1),
+        },
+    };
+    const p = rig_.pipelineWith(device, l.here, l.function, opts) catch |err| {
         std.debug.print("{s} {s}: no pipeline on this GPU ({t})\n", .{ if (control) "RED " else "FAIL", l.decl.name, err });
         return 1;
     };

@@ -335,7 +335,8 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         text = if (has(d.name, " verify ")) mlx_k.affine_any else if (has(d.name, " ring ") or has(d.name, " norm ")) mlx_k.ergo else if (has(d.name, " linear ")) mlx_k.dspark_ergo_linear else mlx_k.dspark_ergo;
     } else if (std.mem.startsWith(u8, d.name, "metal mlx_tf tfq5 ")) {
         if (!assemble) return undefined;
-        text = @import("mlx_tf_kernels").tfq5;
+        const tfq5_src = @import("mlx_tf_kernels").tfq5;
+        return .{ .decl = d, .function = fun, .here = tfq5_src, .pre_m5 = tfq5_src, .profile = .mlx_tf_fast };
     } else if (std.mem.startsWith(u8, d.name, "metal pair ")) {
         if (!assemble) return undefined;
         text = sources.core_pair_rows;
