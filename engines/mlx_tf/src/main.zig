@@ -179,10 +179,10 @@ fn printUsage() void {
         \\  mlx_tf convert      SRC_DIR DST_DIR [--format tfq|affine] [--bits 2..8] [--group-size 32|64|128]
         \\                      [--profile 3b|3.5b|4b|5b] [--head-bits 3|4|5] [--keep-head-bf16]
         \\  mlx_tf generate     MODEL_DIR --prompt "..." [--image PATH ...] [--max-tokens N] [--max-context N]
-        \\                      [--draft DFLASH|DSPARK] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT]
+        \\                      [--draft DFLASH|DSPARK] [--draft-quant bf16|qk4 (DSPARK)] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT]
         \\                      [--temp F] [--top-p F] [--top-k N] [--min-p F] [--seed N] [--no-chat] [--think] [--no-spec] [--bf16] [--force-simd]
         \\  mlx_tf serve        MODEL_DIR [--host 127.0.0.1] [--port 8080] [--name NAME] [--max-context 8192]
-        \\                      [--max-streams 16] [--draft DFLASH|DSPARK] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT] [--bf16] [--force-simd]
+        \\                      [--max-streams 16] [--draft DFLASH|DSPARK] [--draft-quant bf16|qk4 (DSPARK)] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--cross-draft DRAFT] [--bf16] [--force-simd]
         \\  mlx_tf bench        MODEL_DIR [--prompt-len N] [--tokens N] [--warmup N] [--draft DSPARK] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn] [--no-qmv] [--no-fused] [--bf16] [--force-simd]
         \\  mlx_tf roofline     MODEL_DIR [--tokens 64] [--prefill 512]
         \\  mlx_tf wave-bench   MODEL_DIR [--streams 16] [--tokens 128]
@@ -197,6 +197,8 @@ fn printUsage() void {
         \\  mlx_tf dspark-check TARGET_DIR DRAFTER_DIR [--max-tokens N] [--draft-quant bf16|qk4] [--draft-conf-thresh F] [--draft-max-gamma N] [--draft-sample-mode argmax|crn]
         \\  mlx_tf timeline     MODEL_DIR
         \\  mlx_tf --version | --help
+        \\
+        \\  Note: --draft-quant bf16|qk4 applies to Ergo-dspark (--draft DSPARK) only.
         \\
     , .{version_str});
 }
@@ -305,11 +307,23 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         }
     }
 
+    const is_dspark_pair = if (image_paths.items.len == 0 and cross_draft_dir == null)
+        try main_draft_check.isErgoDsparkTarget(a, model_dir, draft_dir)
+    else
+        false;
+    const selected_backend = main_draft_check.selectGenerateBackend(
+        image_paths.items.len > 0,
+        cross_draft_dir != null,
+        draft_dir != null,
+        is_dspark_pair,
+        sp.isGreedy(),
+    );
+    if (!main_draft_check.requireDraftQuantSupported(draft_opts, selected_backend)) return 2;
+
     const t0 = nowMs();
     var tok = try Tokenizer.load(a, model_dir);
     defer tok.deinit();
-    const is_dspark = if (draft_dir) |ddir| ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir) else false;
-    const need_taps = draft_dir != null and image_paths.items.len == 0 and (sp.isGreedy() or is_dspark);
+    const need_taps = selected_backend == .ergo_dspark or selected_backend == .dflash;
     var m = try Model.init(a, ctx, model_dir, .{ .max_context = max_context, .capture_taps = need_taps });
     defer m.deinit();
 
@@ -406,10 +420,8 @@ fn cmdGenerate(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, r
         return 0;
     }
 
-    if (draft_dir) |ddir| {
-        if (m.c.arch == .ergo or is_dspark) {
-            return main_draft_check.runGenerateErgoDspark(a, ctx, &m, &tok, ddir, prompt_ids, max_tokens, max_context, sp, draft_opts, t0);
-        }
+    if (selected_backend == .ergo_dspark) {
+        return main_draft_check.runGenerateErgoDspark(a, ctx, &m, &tok, draft_dir.?, prompt_ids, max_tokens, max_context, sp, draft_opts, t0);
     }
 
     if (sp.isGreedy()) {
@@ -531,10 +543,15 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
         }
     }
 
+    const is_dspark_pair = try main_draft_check.isErgoDsparkTarget(a, model_dir, draft_dir);
+    const selected_backend = main_draft_check.selectServeBackend(draft_dir != null, cross_draft_dir != null, is_dspark_pair);
+    if (!main_draft_check.requireDraftQuantSupported(draft_opts, selected_backend)) return 2;
+
     const t0 = nowMs();
     var tok = try Tokenizer.load(a, model_dir);
     defer tok.deinit();
-    var m = try Model.init(a, ctx, model_dir, .{ .max_context = max_context, .capture_taps = (draft_dir != null) });
+    const need_taps = selected_backend == .ergo_dspark or selected_backend == .dflash;
+    var m = try Model.init(a, ctx, model_dir, .{ .max_context = max_context, .capture_taps = need_taps });
     defer m.deinit();
 
     var dr: ?draft_mod.Drafter = null;
@@ -553,17 +570,15 @@ fn cmdServe(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, rest
         if (cross_m) |*x| x.deinit();
     }
 
-    if (draft_dir) |dd| {
-        if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, dd)) {
-            ergo_dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, dd, max_context, .{ .quant = draft_opts.quant });
-            ergo_dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, &m, &ergo_dr.?);
-            draft_opts.apply(&ergo_dec.?);
-        } else {
-            dr = try draft_mod.Drafter.init(a, ctx, &m, dd);
-            dr_dec = try draft_mod.HybridDFlashDecoder.init(a, &dr.?, 15);
-        }
-    } else if (cross_draft_dir) |cd| {
-        cross_m = try Model.init(a, ctx, cd, .{ .max_context = max_context });
+    if (selected_backend == .ergo_dspark) {
+        ergo_dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir.?, max_context, .{ .quant = draft_opts.resolvedQuant() });
+        ergo_dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, &m, &ergo_dr.?);
+        draft_opts.apply(&ergo_dec.?);
+    } else if (selected_backend == .dflash) {
+        dr = try draft_mod.Drafter.init(a, ctx, &m, draft_dir.?);
+        dr_dec = try draft_mod.HybridDFlashDecoder.init(a, &dr.?, 15);
+    } else if (selected_backend == .cross_draft) {
+        cross_m = try Model.init(a, ctx, cross_draft_dir.?, .{ .max_context = max_context });
         cross_dec = try cross_mod.CrossModelDecoder.init(a, &m, &cross_m.?, 5);
     }
 

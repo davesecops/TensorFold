@@ -467,11 +467,7 @@ pub const PhaseTimings = struct {
     ingest_ms: f64 = 0.0,
 };
 
-pub fn parseDraftQuant(raw: []const u8) !DraftQuant {
-    if (std.mem.eql(u8, raw, "bf16")) return .bf16;
-    if (std.mem.eql(u8, raw, "qk4") or std.mem.eql(u8, raw, "qk4_g64")) return .qk4;
-    return error.InvalidDraftQuant;
-}
+pub const parseDraftQuant = @import("ergo_dspark_qk4.zig").parseDraftQuant;
 
 pub fn parseDraftSampleMode(raw: []const u8) !DraftSampleMode {
     if (std.mem.eql(u8, raw, "argmax")) return .argmax;
@@ -483,7 +479,11 @@ pub const DsparkDecodeOpts = struct {
     conf_thresh: f32 = 0.0,
     max_gamma: usize = max_block_size,
     sample_mode: DraftSampleMode = .argmax,
-    quant: DraftQuant = .bf16,
+    quant: ?DraftQuant = null,
+
+    pub fn resolvedQuant(self: DsparkDecodeOpts) DraftQuant {
+        return self.quant orelse .bf16;
+    }
 
     pub fn apply(self: DsparkDecodeOpts, dec: *ErgoDsparkDecoder) void {
         dec.draft_conf_thresh = self.conf_thresh;

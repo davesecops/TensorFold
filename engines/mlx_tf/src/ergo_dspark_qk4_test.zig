@@ -45,23 +45,26 @@ test "parseDraftQuant and DsparkDecodeOpts CLI parsing accept bf16/qk4 and rejec
     }
 
     var opts = dspark.DsparkDecodeOpts{};
-    try std.testing.expectEqual(dspark.DraftQuant.bf16, opts.quant);
+    try std.testing.expectEqual(@as(?dspark.DraftQuant, null), opts.quant);
+    try std.testing.expectEqual(dspark.DraftQuant.bf16, opts.resolvedQuant());
 
     const args1 = [_][:0]const u8{ "--draft-quant", "qk4" };
     var idx1: usize = 0;
     try std.testing.expectEqual(main_draft_check.CliArgResult.matched, main_draft_check.consumeDsparkCliArg(&opts, &args1, &idx1));
     try std.testing.expectEqual(@as(usize, 1), idx1);
-    try std.testing.expectEqual(dspark.DraftQuant.qk4, opts.quant);
+    try std.testing.expectEqual(@as(?dspark.DraftQuant, .qk4), opts.quant);
+    try std.testing.expectEqual(dspark.DraftQuant.qk4, opts.resolvedQuant());
 
     const args2 = [_][:0]const u8{"--draft-quant=bf16"};
     var idx2: usize = 0;
     try std.testing.expectEqual(main_draft_check.CliArgResult.matched, main_draft_check.consumeDsparkCliArg(&opts, &args2, &idx2));
-    try std.testing.expectEqual(dspark.DraftQuant.bf16, opts.quant);
+    try std.testing.expectEqual(@as(?dspark.DraftQuant, .bf16), opts.quant);
+    try std.testing.expectEqual(dspark.DraftQuant.bf16, opts.resolvedQuant());
 
     const args3 = [_][:0]const u8{"--draft-quant=qk4_g64"};
     var idx3: usize = 0;
     try std.testing.expectEqual(main_draft_check.CliArgResult.matched, main_draft_check.consumeDsparkCliArg(&opts, &args3, &idx3));
-    try std.testing.expectEqual(dspark.DraftQuant.qk4, opts.quant);
+    try std.testing.expectEqual(@as(?dspark.DraftQuant, .qk4), opts.quant);
 
     const missing = [_][:0]const u8{"--draft-quant"};
     var idx_m: usize = 0;
@@ -70,6 +73,76 @@ test "parseDraftQuant and DsparkDecodeOpts CLI parsing accept bf16/qk4 and rejec
     const bad_val = [_][:0]const u8{"--draft-quant=int4"};
     var idx_b: usize = 0;
     try std.testing.expectError(error.InvalidDraftQuant, opts.consumeArg(&bad_val, &idx_b));
+}
+
+test "explicit --draft-quant is rejected on non-Ergo-dspark backends while omission stays allowed" {
+    const B = main_draft_check.SelectedBackend;
+    const non_dspark = [_]B{ .target_only, .dflash, .cross_draft, .vision };
+
+    // Omission is allowed on every backend.
+    const omitted = dspark.DsparkDecodeOpts{};
+    try main_draft_check.validateDraftQuantForBackend(omitted, .ergo_dspark);
+    for (non_dspark) |b| try main_draft_check.validateDraftQuantForBackend(omitted, b);
+
+    // Explicit bf16, qk4, and qk4_g64 (both CLI spellings) are allowed only on Ergo-dspark.
+    const arg_cases = [_][]const [:0]const u8{
+        &.{ "--draft-quant", "bf16" },
+        &.{"--draft-quant=bf16"},
+        &.{ "--draft-quant", "qk4" },
+        &.{"--draft-quant=qk4"},
+        &.{ "--draft-quant", "qk4_g64" },
+        &.{"--draft-quant=qk4_g64"},
+    };
+    for (arg_cases) |argv| {
+        var opts = dspark.DsparkDecodeOpts{};
+        var idx: usize = 0;
+        try std.testing.expect(try opts.consumeArg(argv, &idx));
+        try main_draft_check.validateDraftQuantForBackend(opts, .ergo_dspark);
+        for (non_dspark) |b| {
+            try std.testing.expectError(error.UnsupportedDraftQuantBackend, main_draft_check.validateDraftQuantForBackend(opts, b));
+        }
+    }
+
+    // Verify backend selection precedence for generate, serve, and bench.
+    try std.testing.expectEqual(B.vision, main_draft_check.selectGenerateBackend(true, true, true, true, true));
+    try std.testing.expectEqual(B.cross_draft, main_draft_check.selectGenerateBackend(false, true, true, true, true));
+    try std.testing.expectEqual(B.ergo_dspark, main_draft_check.selectGenerateBackend(false, false, true, true, false));
+    try std.testing.expectEqual(B.dflash, main_draft_check.selectGenerateBackend(false, false, true, false, true));
+    try std.testing.expectEqual(B.target_only, main_draft_check.selectGenerateBackend(false, false, true, false, false));
+    try std.testing.expectEqual(B.target_only, main_draft_check.selectGenerateBackend(false, false, false, false, true));
+
+    try std.testing.expectEqual(B.ergo_dspark, main_draft_check.selectServeBackend(true, true, true));
+    try std.testing.expectEqual(B.dflash, main_draft_check.selectServeBackend(true, true, false));
+    try std.testing.expectEqual(B.cross_draft, main_draft_check.selectServeBackend(false, true, false));
+    try std.testing.expectEqual(B.target_only, main_draft_check.selectServeBackend(false, false, false));
+
+    try std.testing.expectEqual(B.ergo_dspark, main_draft_check.selectBenchBackend(true, true));
+    try std.testing.expectEqual(B.target_only, main_draft_check.selectBenchBackend(true, false));
+    try std.testing.expectEqual(B.target_only, main_draft_check.selectBenchBackend(false, false));
+
+    // Verify on-disk backend detection distinguishes Ergo/DSpark from non-DSpark configs.
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.Options.debug_io, "llama");
+    try tmp.dir.createDirPath(std.Options.debug_io, "dflash");
+    try tmp.dir.createDirPath(std.Options.debug_io, "dspark");
+    const base_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base_dir);
+    const llama_dir = try std.fs.path.join(a, &.{ base_dir, "llama" });
+    defer a.free(llama_dir);
+    const dflash_dir = try std.fs.path.join(a, &.{ base_dir, "dflash" });
+    defer a.free(dflash_dir);
+    const dspark_dir = try std.fs.path.join(a, &.{ base_dir, "dspark" });
+    defer a.free(dspark_dir);
+
+    try writeDraftConfig(a, llama_dir, "{\"model_type\":\"llama\",\"hidden_size\":256,\"intermediate_size\":512,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,\"vocab_size\":256}");
+    try writeDraftConfig(a, dflash_dir, "{\"architectures\":[\"DFlashDraftModel\"]}");
+    try writeDraftConfig(a, dspark_dir, "{\"architectures\":[\"DSparkDraftModel\"]}");
+
+    try std.testing.expect(!try main_draft_check.isErgoDsparkTarget(a, llama_dir, null));
+    try std.testing.expect(!try main_draft_check.isErgoDsparkTarget(a, llama_dir, dflash_dir));
+    try std.testing.expect(try main_draft_check.isErgoDsparkTarget(a, llama_dir, dspark_dir));
 }
 
 test "Ergo-dspark qk4 mode shrinks weights, matches BF16 logits closely, and stays 100% lossless on target" {

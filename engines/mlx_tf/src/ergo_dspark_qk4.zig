@@ -91,6 +91,13 @@ pub fn validateQk4Shapes(cfg: DsparkConfig) !void {
     if (!h_ok or !inter_ok or !q_ok or !kv_ok) return error.UnsupportedDsparkQk4Shape;
 }
 
+/// Parse `--draft-quant` accepting `bf16`, `qk4`, and its alias `qk4_g64`.
+pub fn parseDraftQuant(raw: []const u8) !owner.DraftQuant {
+    if (std.mem.eql(u8, raw, "bf16")) return .bf16;
+    if (std.mem.eql(u8, raw, "qk4") or std.mem.eql(u8, raw, "qk4_g64")) return .qk4;
+    return error.InvalidDraftQuant;
+}
+
 pub const TensorPart = struct { t: st.Tensor, n: usize };
 
 /// Pack one to three vertically concatenated BF16/F16/F32 tensors into a 4-bit qk4_g64 matrix.

@@ -1,5 +1,6 @@
 //! Drafter subcommands: the DFlash check and the target/drafter cross-check.
 const main_mod = @import("main.zig");
+const cfg_mod = @import("config.zig");
 const cross_mod = @import("cross_draft.zig");
 const draft_mod = @import("drafter.zig");
 const ergo_dspark_mod = @import("ergo_dspark.zig");
@@ -254,6 +255,66 @@ pub fn cmdCrossCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []cons
 
 pub const CliArgResult = enum { unmatched, matched, err };
 
+pub const SelectedBackend = enum {
+    ergo_dspark,
+    target_only,
+    dflash,
+    cross_draft,
+    vision,
+
+    pub fn label(self: SelectedBackend) []const u8 {
+        return switch (self) {
+            .ergo_dspark => "ergo-dspark",
+            .target_only => "target-only",
+            .dflash => "dflash",
+            .cross_draft => "cross-draft",
+            .vision => "vision",
+        };
+    }
+};
+
+/// Return true when `draft_dir` or `model_dir` routes `--draft` onto Ergo-dspark.
+pub fn isErgoDsparkTarget(a: std.mem.Allocator, model_dir: []const u8, draft_dir: ?[]const u8) !bool {
+    const ddir = draft_dir orelse return false;
+    if (ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir)) return true;
+    return (try cfg_mod.ModelConfig.load(a, model_dir)).arch == .ergo;
+}
+
+pub fn selectGenerateBackend(has_images: bool, has_cross_draft: bool, has_draft: bool, is_dspark_pair: bool, is_greedy: bool) SelectedBackend {
+    if (has_images) return .vision;
+    if (has_cross_draft) return .cross_draft;
+    if (has_draft and is_dspark_pair) return .ergo_dspark;
+    if (has_draft and is_greedy) return .dflash;
+    return .target_only;
+}
+
+pub fn selectServeBackend(has_draft: bool, has_cross_draft: bool, is_dspark_pair: bool) SelectedBackend {
+    if (has_draft) return if (is_dspark_pair) .ergo_dspark else .dflash;
+    if (has_cross_draft) return .cross_draft;
+    return .target_only;
+}
+
+pub fn selectBenchBackend(has_draft: bool, is_dspark_pair: bool) SelectedBackend {
+    return if (has_draft and is_dspark_pair) .ergo_dspark else .target_only;
+}
+
+/// Reject an explicit `--draft-quant` when the selected backend is not Ergo-dspark.
+pub fn validateDraftQuantForBackend(opts: ergo_dspark_mod.DsparkDecodeOpts, backend: SelectedBackend) !void {
+    if (opts.quant != null and backend != .ergo_dspark) return error.UnsupportedDraftQuantBackend;
+}
+
+/// Validate `--draft-quant` against the selected backend, printing an operator diagnostic on failure.
+pub fn requireDraftQuantSupported(opts: ergo_dspark_mod.DsparkDecodeOpts, backend: SelectedBackend) bool {
+    validateDraftQuantForBackend(opts, backend) catch {
+        std.debug.print(
+            "Error: --draft-quant '{s}' is only supported with Ergo-dspark (--draft DSPARK); selected backend is {s}\n",
+            .{ opts.quant.?.name(), backend.label() },
+        );
+        return false;
+    };
+    return true;
+}
+
 fn reportDsparkArgError(err: anyerror, args: []const [:0]const u8, idx: usize) void {
     const arg: []const u8 = args[idx];
     switch (err) {
@@ -297,7 +358,7 @@ pub fn runGenerateErgoDspark(
     draft_opts: ergo_dspark_mod.DsparkDecodeOpts,
     t0: f64,
 ) !u8 {
-    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, max_context, .{ .quant = draft_opts.quant });
+    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, max_context, .{ .quant = draft_opts.resolvedQuant() });
     defer dr.deinit();
     const load_ms = nowMs() - t0;
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, m, &dr);
@@ -340,7 +401,7 @@ pub fn runBenchErgoDspark(
     sp: samp_mod.SamplingParams,
     draft_opts: ergo_dspark_mod.DsparkDecodeOpts,
 ) !u8 {
-    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, bench_ctx, .{ .quant = draft_opts.quant });
+    var dr = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, bench_ctx, .{ .quant = draft_opts.resolvedQuant() });
     defer dr.deinit();
     var dec = try ergo_dspark_mod.ErgoDsparkDecoder.init(a, m, &dr);
     defer dec.deinit();
@@ -407,7 +468,7 @@ pub fn cmdDsparkCheck(a: std.mem.Allocator, ctx: *mtl.Context, target_dir: []con
     const t_target = nowMs() - t0;
 
     const td0 = nowMs();
-    var drafter = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, max_context, .{ .quant = draft_opts.quant });
+    var drafter = try ergo_dspark_mod.ErgoDsparkDrafter.initWithOptions(a, ctx, draft_dir, max_context, .{ .quant = draft_opts.resolvedQuant() });
     defer drafter.deinit();
     const t_draft = nowMs() - td0;
     std.debug.print("Loaded Ergo ({d:.1} MiB, {d:.0} ms) + Ergo-dspark {s} ({d:.1} MiB, {d:.0} ms, draft_sample_mode={s}) on {s}\n", .{
