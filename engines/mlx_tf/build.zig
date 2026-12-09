@@ -35,6 +35,28 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    const sweep_mod = b.createModule(.{
+        .root_source_file = b.path("src/sweep_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "shaders", .module = shaders_mod },
+        },
+    });
+    sweep_mod.linkSystemLibrary("objc", .{});
+    sweep_mod.linkFramework("Metal", .{});
+    sweep_mod.linkFramework("Foundation", .{});
+    sweep_mod.linkFramework("ImageIO", .{});
+    sweep_mod.linkFramework("CoreGraphics", .{});
+    sweep_mod.linkFramework("CoreFoundation", .{});
+    const sweep_exe = b.addExecutable(.{
+        .name = "mlx_tf_sweep_worker",
+        .root_module = sweep_mod,
+    });
+    const install_sweep = b.addInstallArtifact(sweep_exe, .{});
+    b.step("sweep-worker", "Build the persistent JSONL 4-arm temperature-sweep worker").dependOn(&install_sweep.step);
+
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
