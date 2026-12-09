@@ -370,3 +370,25 @@ kernel void dspark_bf16_mm64_bf16(
     threadgroup DsparkMmSm<64u, 32u, 40u> sm;
     dspark_bf16_mm_impl<64u, 32u, 32u, 2u, 2u>(X, W, Y, p, sm, grp, sg, lane);
 }
+
+// Per-64-group BF16 input sums for optional 4-bit qk4_g64 drafter projections; grid (width/64, rows, 1) x 32.
+struct DsparkRowSumsParams {
+    uint rows;
+    uint width;
+    uint sums_stride;
+};
+
+kernel void dspark_row_sums_bf16(
+    const device bfloat* x           [[buffer(0)]],
+    device float* sums               [[buffer(1)]],
+    constant DsparkRowSumsParams& p  [[buffer(2)]],
+    uint2 grp                        [[threadgroup_position_in_grid]],
+    ushort lane                      [[thread_index_in_simdgroup]]
+) {
+    const uint g = grp.x;
+    const uint row = grp.y;
+    if (row >= p.rows || (g + 1u) * 64u > p.width) return;
+    const device bfloat* xr = x + (size_t)row * p.width + (size_t)g * 64u;
+    const float s = simd_sum(float(xr[lane]) + float(xr[lane + 32u]));
+    if (lane == 0u) sums[(size_t)g * p.sums_stride + row] = s;
+}

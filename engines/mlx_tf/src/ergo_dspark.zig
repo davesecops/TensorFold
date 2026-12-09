@@ -11,10 +11,38 @@ pub const ergo_mod = @import("ergo.zig");
 
 pub const Model = model_mod.Model;
 pub const Bf16Matrix = w_mod.Bf16Matrix;
+pub const QkMatrix = w_mod.QkMatrix;
+pub const QkParams = model_mod.QkParams;
 pub const Buffer = mtl.Buffer;
 pub const BufferRef = mtl.BufferRef;
 pub const Pipeline = mtl.Pipeline;
 pub const nowMs = model_mod.nowMs;
+
+pub const DraftQuant = enum {
+    bf16,
+    qk4,
+
+    pub fn name(self: DraftQuant) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const DsparkInitOptions = struct {
+    quant: DraftQuant = .bf16,
+};
+
+pub const DsparkMatrix = union(enum) {
+    bf16: Bf16Matrix,
+    qk4: QkMatrix,
+};
+
+pub const DsparkRowSumsParams = extern struct {
+    rows: u32,
+    width: u32,
+    sums_stride: u32,
+};
+
+pub const Qk4Pipes = @import("ergo_dspark_qk4.zig").Qk4Pipes;
 
 pub const DsparkLinearParams = extern struct {
     rows: u32,
@@ -324,11 +352,11 @@ pub const DsparkLayer = struct {
     post_norm: BufferRef,
     q_norm: BufferRef,
     k_norm: BufferRef,
-    qkv_proj: Bf16Matrix,
-    kv_proj: Bf16Matrix,
-    o_proj: Bf16Matrix,
-    gate_up: Bf16Matrix,
-    down_proj: Bf16Matrix,
+    qkv_proj: DsparkMatrix,
+    kv_proj: DsparkMatrix,
+    o_proj: DsparkMatrix,
+    gate_up: DsparkMatrix,
+    down_proj: DsparkMatrix,
     k_ctx: Buffer,
     v_ctx: Buffer,
 };
@@ -339,6 +367,7 @@ pub const ErgoDsparkDrafter = struct {
     a: std.mem.Allocator,
     ctx: *mtl.Context,
     cfg: DsparkConfig,
+    quant: DraftQuant = .bf16,
     ring_size: u32,
     total_weight_bytes: usize = 0,
 
@@ -358,9 +387,10 @@ pub const ErgoDsparkDrafter = struct {
     p_bf16_mvm: Pipeline,
     p_bf16_mm32: Pipeline,
     p_bf16_mm64: Pipeline,
+    qk_pipes: ?Qk4Pipes = null,
 
     bufs: std.ArrayList(Buffer) = .empty,
-    fc: Bf16Matrix,
+    fc: DsparkMatrix,
     hidden_norm: BufferRef,
     final_norm: BufferRef,
     markov_w1: BufferRef,
@@ -375,6 +405,7 @@ pub const ErgoDsparkDrafter = struct {
     ctx_proj_buf: Buffer,
     ctx_normed_buf: Buffer,
     ctx_kv_buf: Buffer,
+    qk_sums_buf: ?Buffer = null,
 
     blk_toks_buf: Buffer,
     h_buf: Buffer,
@@ -403,11 +434,14 @@ pub const ErgoDsparkDrafter = struct {
     last_draft_ms: f64 = 0.0,
 
     pub const init = @import("ergo_dspark_init.zig").Methods.init;
+    pub const initWithOptions = @import("ergo_dspark_init.zig").Methods.initWithOptions;
     pub const deinit = @import("ergo_dspark_init.zig").Methods.deinit;
     pub const allocBuf = @import("ergo_dspark_init.zig").Methods.allocBuf;
     pub const reset = @import("ergo_dspark_init.zig").Methods.reset;
 
     pub const dispatchBf16 = @import("ergo_dspark_propose.zig").Methods.dispatchBf16;
+    pub const dispatchQk4 = @import("ergo_dspark_propose.zig").Methods.dispatchQk4;
+    pub const dispatchLinear = @import("ergo_dspark_propose.zig").Methods.dispatchLinear;
     pub const ingestPackedTaps = @import("ergo_dspark_propose.zig").Methods.ingestPackedTaps;
     pub const ingestFromModel = @import("ergo_dspark_propose.zig").Methods.ingestFromModel;
     pub const encodeBackboneAndBaseLogits = @import("ergo_dspark_propose.zig").Methods.encodeBackboneAndBaseLogits;
@@ -433,6 +467,8 @@ pub const PhaseTimings = struct {
     ingest_ms: f64 = 0.0,
 };
 
+pub const parseDraftQuant = @import("ergo_dspark_qk4.zig").parseDraftQuant;
+
 pub fn parseDraftSampleMode(raw: []const u8) !DraftSampleMode {
     if (std.mem.eql(u8, raw, "argmax")) return .argmax;
     if (std.mem.eql(u8, raw, "crn")) return .crn;
@@ -443,6 +479,11 @@ pub const DsparkDecodeOpts = struct {
     conf_thresh: f32 = 0.0,
     max_gamma: usize = max_block_size,
     sample_mode: DraftSampleMode = .argmax,
+    quant: ?DraftQuant = null,
+
+    pub fn resolvedQuant(self: DsparkDecodeOpts) DraftQuant {
+        return self.quant orelse .bf16;
+    }
 
     pub fn apply(self: DsparkDecodeOpts, dec: *ErgoDsparkDecoder) void {
         dec.draft_conf_thresh = self.conf_thresh;
@@ -450,9 +491,20 @@ pub const DsparkDecodeOpts = struct {
         dec.draft_sample_mode = self.sample_mode;
     }
 
-    /// Consume `--draft-sample-mode`, `--draft-conf-thresh`, or `--draft-max-gamma` at `args[idx.*]`.
+    /// Consume `--draft-quant`, `--draft-sample-mode`, `--draft-conf-thresh`, or `--draft-max-gamma`.
     pub fn consumeArg(self: *DsparkDecodeOpts, args: anytype, idx: *usize) !bool {
         const arg: []const u8 = args[idx.*];
+        if (std.mem.eql(u8, arg, "--draft-quant")) {
+            if (idx.* + 1 >= args.len) return error.MissingDraftQuant;
+            self.quant = try parseDraftQuant(args[idx.* + 1]);
+            idx.* += 1;
+            return true;
+        }
+        const quant_prefix = "--draft-quant=";
+        if (std.mem.startsWith(u8, arg, quant_prefix)) {
+            self.quant = try parseDraftQuant(arg[quant_prefix.len..]);
+            return true;
+        }
         if (std.mem.eql(u8, arg, "--draft-sample-mode")) {
             if (idx.* + 1 >= args.len) return error.MissingDraftSampleMode;
             self.sample_mode = try parseDraftSampleMode(args[idx.* + 1]);

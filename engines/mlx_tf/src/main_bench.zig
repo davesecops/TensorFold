@@ -64,8 +64,12 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
         }
     }
 
+    const is_dspark_pair = try main_draft_check.isErgoDsparkTarget(a, model_dir, draft_dir);
+    const selected_backend = main_draft_check.selectBenchBackend(draft_dir != null, is_dspark_pair);
+    if (!main_draft_check.requireDraftQuantSupported(draft_opts, selected_backend)) return 2;
+
     const bench_ctx: u32 = @intCast(prompt_len + gen_tokens + 256);
-    var m = try Model.init(a, ctx, model_dir, .{ .max_context = bench_ctx, .capture_taps = (draft_dir != null) });
+    var m = try Model.init(a, ctx, model_dir, .{ .max_context = bench_ctx, .capture_taps = (selected_backend == .ergo_dspark) });
     defer m.deinit();
 
     const prompt = try a.alloc(u32, prompt_len);
@@ -73,10 +77,8 @@ pub fn cmdBench(a: std.mem.Allocator, ctx: *mtl.Context, model_dir: []const u8, 
     const tok_cap: usize = @min(m.c.vocab_size, 30000);
     for (prompt, 0..) |*t, idx| t.* = @intCast((idx * 131 + 42) % tok_cap);
 
-    if (draft_dir) |ddir| {
-        if (m.c.arch == .ergo or ergo_dspark_mod.DsparkConfig.isDsparkDraftDir(a, ddir)) {
-            return main_draft_check.runBenchErgoDspark(a, ctx, &m, ddir, prompt, gen_tokens, warmup, bench_ctx, sp, draft_opts);
-        }
+    if (selected_backend == .ergo_dspark) {
+        return main_draft_check.runBenchErgoDspark(a, ctx, &m, draft_dir.?, prompt, gen_tokens, warmup, bench_ctx, sp, draft_opts);
     }
 
     if (sweep_apis) {

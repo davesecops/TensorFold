@@ -1,14 +1,18 @@
 //! Ergo-dspark drafter initialization, weight validation/packing, scratch allocation, and teardown.
 const owner = @import("ergo_dspark.zig");
+const qk4_mod = @import("ergo_dspark_qk4.zig");
 const std = owner.std;
 const shaders = owner.shaders;
 const mtl = owner.mtl;
 const st = owner.st;
+const w_mod = owner.w_mod;
 const ergo_mod = owner.ergo_mod;
 const Buffer = owner.Buffer;
 const BufferRef = owner.BufferRef;
 const DsparkConfig = owner.DsparkConfig;
+const DsparkInitOptions = owner.DsparkInitOptions;
 const ErgoDsparkDrafter = owner.ErgoDsparkDrafter;
+const QkMatrix = owner.QkMatrix;
 
 /// Generic single-owner staged pipeline bundle; each created resource has exactly one cleanup owner.
 pub fn PipelineBundle(comptime LibT: type, comptime PipeT: type) type {
@@ -160,9 +164,20 @@ pub fn validateCheckpoint(ckpt: *const st.Checkpoint, cfg: DsparkConfig) !Valida
 
 pub const Methods = struct {
     pub fn init(a: std.mem.Allocator, ctx: *mtl.Context, draft_dir: []const u8, max_context: u32) !ErgoDsparkDrafter {
+        return initWithOptions(a, ctx, draft_dir, max_context, .{});
+    }
+
+    pub fn initWithOptions(
+        a: std.mem.Allocator,
+        ctx: *mtl.Context,
+        draft_dir: []const u8,
+        max_context: u32,
+        opts: DsparkInitOptions,
+    ) !ErgoDsparkDrafter {
         if (max_context == 0) return error.InvalidDsparkConfig;
         const cfg = try DsparkConfig.load(a, draft_dir);
         try cfg.validate();
+        if (opts.quant == .qk4) try qk4_mod.validateQk4Shapes(cfg);
 
         var ckpt = try st.Checkpoint.openDir(a, draft_dir);
         defer ckpt.close();
@@ -182,6 +197,7 @@ pub const Methods = struct {
             .a = a,
             .ctx = ctx,
             .cfg = cfg,
+            .quant = opts.quant,
             .ring_size = ring_cap,
             .lib = pipes.lib,
             .lin_lib = pipes.lin_lib,
@@ -232,6 +248,9 @@ pub const Methods = struct {
             .conf_prob_buf = undefined,
         };
         errdefer d.deinit();
+        if (opts.quant == .qk4) {
+            d.qk_pipes = try owner.Qk4Pipes.compile(ctx, d.lin_lib);
+        }
 
         const H: usize = cfg.hidden_size;
         const inter: usize = cfg.intermediate_size;
@@ -274,50 +293,81 @@ pub const Methods = struct {
             d.total_weight_bytes += small_len;
         }
 
-        // Context projector fc.weight [H, num_taps * H] BF16.
-        {
+        // Context projector fc.weight [H, num_taps * H] (BF16 or optional 4-bit qk4_g64).
+        if (opts.quant == .qk4) {
+            const fc_bytes = align256(QkMatrix.byteSize(H, tap_w));
+            const fc_buf = try d.allocBuf(fc_bytes);
+            var off: usize = 0;
+            d.fc = .{ .qk4 = try qk4_mod.packTensorsQk4(a, fc_buf, &off, &.{.{ .t = vc.fc, .n = H }}, H, tap_w) };
+            d.total_weight_bytes += fc_bytes;
+        } else {
             const fc_bytes = align256(H * tap_w * 2);
             const fc_buf = try d.allocBuf(fc_bytes);
             var off: usize = 0;
             const fc_ref = copyTensorBf16(fc_buf, &off, vc.fc, H * tap_w);
-            d.fc = .{ .ref = fc_ref, .n = cfg.hidden_size, .k = cfg.tapWidth() };
+            d.fc = .{ .bf16 = .{ .ref = fc_ref, .n = cfg.hidden_size, .k = cfg.tapWidth() } };
             d.total_weight_bytes += fc_bytes;
         }
 
-        // Per-layer fused QKV/gate_up BF16 projections and context KV ring caches.
+        // Per-layer fused QKV/gate_up projections (BF16 or qk4_g64) and context KV ring caches.
         for (0..cfg.num_layers) |li| {
             const lt = vc.layers[li];
-            const q_bytes = q_sz * H * 2;
-            const k_bytes = kv_sz * H * 2;
-            const v_bytes = kv_sz * H * 2;
-            const qkv_bytes = align256(q_bytes + k_bytes + v_bytes);
-            const o_bytes = align256(H * q_sz * 2);
-            const g_bytes = inter * H * 2;
-            const u_bytes = inter * H * 2;
-            const gu_bytes = align256(g_bytes + u_bytes);
-            const dn_bytes = align256(H * inter * 2);
+            if (opts.quant == .qk4) {
+                const qkv_bytes = align256(QkMatrix.byteSize(q_sz + 2 * kv_sz, H));
+                const o_bytes = align256(QkMatrix.byteSize(H, q_sz));
+                const gu_bytes = align256(QkMatrix.byteSize(2 * inter, H));
+                const dn_bytes = align256(QkMatrix.byteSize(H, inter));
+                const lbuf = try d.allocBuf(qkv_bytes + o_bytes + gu_bytes + dn_bytes);
+                var off: usize = 0;
+                const qkv_off = off;
+                d.layers[li].qkv_proj = .{ .qk4 = try qk4_mod.packTensorsQk4(a, lbuf, &off, &.{
+                    .{ .t = lt.q_proj, .n = q_sz },
+                    .{ .t = lt.k_proj, .n = kv_sz },
+                    .{ .t = lt.v_proj, .n = kv_sz },
+                }, q_sz + 2 * kv_sz, H) };
+                // kv_proj sits right after Q's tiles inside qkv_proj and shares its trailing slack block.
+                const q_tile_bytes = (q_sz / w_mod.qk_nt) * (H / w_mod.qk_gs) * w_mod.qk_block_bytes;
+                d.layers[li].kv_proj = .{ .qk4 = .{ .ref = lbuf.view(qkv_off + q_tile_bytes), .n = @intCast(2 * kv_sz), .k = cfg.hidden_size } };
+                d.layers[li].o_proj = .{ .qk4 = try qk4_mod.packTensorsQk4(a, lbuf, &off, &.{.{ .t = lt.o_proj, .n = H }}, H, q_sz) };
+                d.layers[li].gate_up = .{ .qk4 = try qk4_mod.packTensorsQk4(a, lbuf, &off, &.{
+                    .{ .t = lt.gate_proj, .n = inter },
+                    .{ .t = lt.up_proj, .n = inter },
+                }, 2 * inter, H) };
+                d.layers[li].down_proj = .{ .qk4 = try qk4_mod.packTensorsQk4(a, lbuf, &off, &.{.{ .t = lt.down_proj, .n = H }}, H, inter) };
+                d.total_weight_bytes += qkv_bytes + o_bytes + gu_bytes + dn_bytes;
+            } else {
+                const q_bytes = q_sz * H * 2;
+                const k_bytes = kv_sz * H * 2;
+                const v_bytes = kv_sz * H * 2;
+                const qkv_bytes = align256(q_bytes + k_bytes + v_bytes);
+                const o_bytes = align256(H * q_sz * 2);
+                const g_bytes = inter * H * 2;
+                const u_bytes = inter * H * 2;
+                const gu_bytes = align256(g_bytes + u_bytes);
+                const dn_bytes = align256(H * inter * 2);
 
-            const lbuf = try d.allocBuf(qkv_bytes + o_bytes + gu_bytes + dn_bytes);
-            var off: usize = 0;
+                const lbuf = try d.allocBuf(qkv_bytes + o_bytes + gu_bytes + dn_bytes);
+                var off: usize = 0;
 
-            const qkv_off = off;
-            copyTensorBf16Raw(lbuf.ptr + off, lt.q_proj, q_sz * H);
-            const kv_off = off + q_bytes;
-            copyTensorBf16Raw(lbuf.ptr + kv_off, lt.k_proj, kv_sz * H);
-            copyTensorBf16Raw(lbuf.ptr + kv_off + k_bytes, lt.v_proj, kv_sz * H);
-            off = align256(qkv_off + q_bytes + k_bytes + v_bytes);
+                const qkv_off = off;
+                copyTensorBf16Raw(lbuf.ptr + off, lt.q_proj, q_sz * H);
+                const kv_off = off + q_bytes;
+                copyTensorBf16Raw(lbuf.ptr + kv_off, lt.k_proj, kv_sz * H);
+                copyTensorBf16Raw(lbuf.ptr + kv_off + k_bytes, lt.v_proj, kv_sz * H);
+                off = align256(qkv_off + q_bytes + k_bytes + v_bytes);
 
-            d.layers[li].qkv_proj = .{ .ref = lbuf.view(qkv_off), .n = @intCast(q_sz + 2 * kv_sz), .k = cfg.hidden_size };
-            d.layers[li].kv_proj = .{ .ref = lbuf.view(kv_off), .n = @intCast(2 * kv_sz), .k = cfg.hidden_size };
-            d.layers[li].o_proj = .{ .ref = copyTensorBf16(lbuf, &off, lt.o_proj, H * q_sz), .n = cfg.hidden_size, .k = @intCast(q_sz) };
+                d.layers[li].qkv_proj = .{ .bf16 = .{ .ref = lbuf.view(qkv_off), .n = @intCast(q_sz + 2 * kv_sz), .k = cfg.hidden_size } };
+                d.layers[li].kv_proj = .{ .bf16 = .{ .ref = lbuf.view(kv_off), .n = @intCast(2 * kv_sz), .k = cfg.hidden_size } };
+                d.layers[li].o_proj = .{ .bf16 = .{ .ref = copyTensorBf16(lbuf, &off, lt.o_proj, H * q_sz), .n = cfg.hidden_size, .k = @intCast(q_sz) } };
 
-            const gu_off = off;
-            copyTensorBf16Raw(lbuf.ptr + off, lt.gate_proj, inter * H);
-            copyTensorBf16Raw(lbuf.ptr + off + g_bytes, lt.up_proj, inter * H);
-            off = align256(gu_off + g_bytes + u_bytes);
-            d.layers[li].gate_up = .{ .ref = lbuf.view(gu_off), .n = @intCast(2 * inter), .k = cfg.hidden_size };
-            d.layers[li].down_proj = .{ .ref = copyTensorBf16(lbuf, &off, lt.down_proj, H * inter), .n = cfg.hidden_size, .k = cfg.intermediate_size };
-            d.total_weight_bytes += qkv_bytes + o_bytes + gu_bytes + dn_bytes;
+                const gu_off = off;
+                copyTensorBf16Raw(lbuf.ptr + off, lt.gate_proj, inter * H);
+                copyTensorBf16Raw(lbuf.ptr + off + g_bytes, lt.up_proj, inter * H);
+                off = align256(gu_off + g_bytes + u_bytes);
+                d.layers[li].gate_up = .{ .bf16 = .{ .ref = lbuf.view(gu_off), .n = @intCast(2 * inter), .k = cfg.hidden_size } };
+                d.layers[li].down_proj = .{ .bf16 = .{ .ref = copyTensorBf16(lbuf, &off, lt.down_proj, H * inter), .n = cfg.hidden_size, .k = cfg.intermediate_size } };
+                d.total_weight_bytes += qkv_bytes + o_bytes + gu_bytes + dn_bytes;
+            }
 
             const kv_cache_bytes = align256(@as(usize, d.ring_size) * kv_sz * 2);
             d.layers[li].k_ctx = try d.allocBuf(kv_cache_bytes);
@@ -344,6 +394,10 @@ pub const Methods = struct {
         d.ctx_proj_buf = try d.allocBuf(align256(max_cb * H * 2));
         d.ctx_normed_buf = try d.allocBuf(align256(max_cb * H * 2));
         d.ctx_kv_buf = try d.allocBuf(align256(max_cb * 2 * kv_sz * 2));
+        if (opts.quant == .qk4) {
+            const max_k = @max(tap_w, @max(q_sz, inter));
+            d.qk_sums_buf = try d.allocBuf(align256((max_k / w_mod.qk_gs) * max_cb * 4));
+        }
 
         d.blk_toks_buf = try d.allocBuf(align256(B * 4));
         d.h_buf = try d.allocBuf(align256(B * H * 2));
@@ -396,6 +450,7 @@ pub const Methods = struct {
         self.p_bf16_mvm.deinit();
         self.p_bf16_mm32.deinit();
         self.p_bf16_mm64.deinit();
+        if (self.qk_pipes) |*qp| qp.deinit();
         self.lin_lib.deinit();
         self.lib.deinit();
     }
@@ -468,7 +523,7 @@ fn getLayerOptPrefix(ckpt: *const st.Checkpoint, buf: []u8, li: usize, suffix: [
     return ckpt.get(n1);
 }
 
-fn copyTensorBf16Raw(dst: [*]u8, t: st.Tensor, expected_elems: usize) void {
+pub fn copyTensorBf16Raw(dst: [*]u8, t: st.Tensor, expected_elems: usize) void {
     switch (t.dtype) {
         .bf16 => {
             std.debug.assert(t.bytes.len == expected_elems * 2);

@@ -24,6 +24,7 @@ pub const records = [_]limits.MetalLaunch{
     .{ .name = "metal ergo dspark linear dspark_bf16_mvm", .threads = 128, .tg_memory = 0, .m1 = 512, .m2 = 512 },
     .{ .name = "metal ergo dspark linear dspark_bf16_mm32_bf16", .threads = 128, .tg_memory = 5120, .m1 = 1024, .m2 = 1024 },
     .{ .name = "metal ergo dspark linear dspark_bf16_mm64_bf16", .threads = 128, .tg_memory = 7680, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "metal ergo dspark linear dspark_row_sums_bf16", .threads = 32, .tg_memory = 0, .m1 = 1024, .m2 = 1024 },
 };
 
 test "Ergo-dspark Metal launches are in the live and offline collector and fit every family" {

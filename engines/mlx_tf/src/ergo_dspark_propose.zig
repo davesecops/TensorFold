@@ -4,6 +4,10 @@ const std = owner.std;
 const mtl = owner.mtl;
 const samp_mod = owner.samp_mod;
 const Bf16Matrix = owner.Bf16Matrix;
+const QkMatrix = owner.QkMatrix;
+const QkParams = owner.QkParams;
+const DsparkMatrix = owner.DsparkMatrix;
+const DsparkRowSumsParams = owner.DsparkRowSumsParams;
 const BufferRef = owner.BufferRef;
 const DraftProposal = owner.DraftProposal;
 const DsparkAttnParams = owner.DsparkAttnParams;
@@ -62,12 +66,97 @@ pub const Methods = struct {
         }
     }
 
+    pub fn dispatchQk4(self: *const ErgoDsparkDrafter, enc: *mtl.Encoder, x: BufferRef, w: QkMatrix, y: BufferRef, rows: u32) void {
+        if (rows == 0) return;
+        std.debug.assert(rows <= ErgoDsparkDrafter.max_ctx_batch);
+        const qp = self.qk_pipes.?;
+        const sums = self.qk_sums_buf.?.view(0);
+        const stride = ErgoDsparkDrafter.max_ctx_batch;
+
+        enc.setPipeline(qp.p_row_sums);
+        enc.setRef(x, 0);
+        enc.setRef(sums, 1);
+        enc.setValue(DsparkRowSumsParams{ .rows = rows, .width = w.k, .sums_stride = stride }, 2);
+        enc.dispatchGroups(.{ .width = w.groups(), .height = rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+        enc.barrier();
+
+        const total_tiles = w.tiles();
+        if (qp.has_tensor_ops) {
+            const pso = if (rows <= 16) qp.p_qk_16.? else if (rows <= 32) qp.p_qk_32.? else if (rows <= 48) qp.p_qk_48.? else qp.p_qk_32.?;
+            const m_tiles: u32 = if (rows <= 48) 1 else (rows + 31) / 32;
+            enc.setPipeline(pso);
+            enc.setRef(x, 0);
+            enc.setRef(w.ref, 1);
+            enc.setRef(sums, 2);
+            enc.setRef(y, 3);
+            enc.setValue(QkParams{ .M = @intCast(rows), .K = @intCast(w.k), .N = @intCast(w.n), .G = @intCast(w.groups()), .first_row = 0, .sums_stride = @intCast(stride), .tile_first = 0 }, 4);
+            enc.dispatchGroups(.{ .width = m_tiles, .height = total_tiles, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            return;
+        }
+        var first_row: u32 = 0;
+        while (first_row < rows) {
+            const step_rows: u32 = @min(rows - first_row, 16);
+            enc.setPipeline(if (step_rows <= 8) qp.p_qmm_simd_8 else qp.p_qmm_simd_16);
+            enc.setRef(x, 0);
+            enc.setRef(w.ref, 1);
+            enc.setRef(sums, 2);
+            enc.setRef(y, 3);
+            enc.setValue(QkParams{ .M = @intCast(step_rows), .K = @intCast(w.k), .N = @intCast(w.n), .G = @intCast(w.groups()), .first_row = @intCast(first_row), .sums_stride = @intCast(stride), .tile_first = 0 }, 4);
+            enc.dispatchGroups(.{ .width = total_tiles, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            first_row += step_rows;
+        }
+    }
+
+    pub fn dispatchLinear(self: *const ErgoDsparkDrafter, enc: *mtl.Encoder, x: BufferRef, w: DsparkMatrix, y: BufferRef, rows: u32) void {
+        switch (w) {
+            .bf16 => |bm| self.dispatchBf16(enc, x, bm, y, rows),
+            .qk4 => |qm| self.dispatchQk4(enc, x, qm, y, rows),
+        }
+    }
+
+    fn encodeCtxChunk(self: *const ErgoDsparkDrafter, enc: *mtl.Encoder, taps_ref: BufferRef, chunk: u32, start_pos: u32) void {
+        const cfg = self.cfg;
+        self.dispatchLinear(enc, taps_ref, self.fc, self.ctx_proj_buf.view(0), chunk);
+        enc.barrier();
+
+        enc.setPipeline(self.p_rms_norm);
+        enc.setBuffer(self.ctx_proj_buf, 0, 0);
+        enc.setBuffer(self.ctx_proj_buf, 0, 1);
+        enc.setRef(self.hidden_norm, 2);
+        enc.setBuffer(self.ctx_normed_buf, 0, 3);
+        enc.setValue(DsparkRmsNormParams{ .rows = chunk, .hidden = cfg.hidden_size, .add_res = 0, .eps = cfg.rms_norm_eps }, 4);
+        enc.dispatchGroups(.{ .width = 1, .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+
+        for (0..cfg.num_layers) |li| {
+            const l = self.layers[li];
+            self.dispatchLinear(enc, self.ctx_normed_buf.view(0), l.kv_proj, self.ctx_kv_buf.view(0), chunk);
+            enc.barrier();
+
+            enc.setPipeline(self.p_ctx_kv);
+            enc.setBuffer(self.ctx_kv_buf, 0, 0);
+            enc.setRef(l.k_norm, 1);
+            enc.setBuffer(self.inv_freq_buf, 0, 2);
+            enc.setBuffer(l.k_ctx, 0, 3);
+            enc.setBuffer(l.v_ctx, 0, 4);
+            enc.setValue(DsparkCtxKvParams{
+                .rows = chunk,
+                .num_kv_heads = cfg.num_kv_heads,
+                .head_dim = cfg.head_dim,
+                .start_pos = start_pos,
+                .ring_size = self.ring_size,
+                .eps = cfg.rms_norm_eps,
+            }, 5);
+            enc.dispatchGroups(.{ .width = cfg.num_kv_heads, .height = chunk, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            enc.barrier();
+        }
+    }
+
     /// Project pre-packed BF16 taps into the 5-layer draft context KV ring at [start_pos .. start_pos + n_rows).
     pub fn ingestPackedTaps(self: *ErgoDsparkDrafter, taps_bf16: BufferRef, n_rows: u32, start_pos: u32) !void {
         if (n_rows == 0) return;
         const t0 = nowMs();
-        const cfg = self.cfg;
-        const tap_row_bytes: usize = @as(usize, cfg.tapWidth()) * 2;
+        const tap_row_bytes: usize = @as(usize, self.cfg.tapWidth()) * 2;
 
         // Cap batch by ring_size so a single GPU dispatch never aliases two positions onto the same ring slot.
         const batch_cap: u32 = @max(@as(u32, 1), @min(ErgoDsparkDrafter.max_ctx_batch, self.ring_size));
@@ -78,47 +167,7 @@ pub const Methods = struct {
 
             var cb = self.ctx.beginCommandBuffer();
             var enc = cb.beginCompute();
-
-            self.dispatchBf16(&enc, src_ref, self.fc, self.ctx_proj_buf.view(0), chunk);
-            enc.barrier();
-
-            enc.setPipeline(self.p_rms_norm);
-            enc.setBuffer(self.ctx_proj_buf, 0, 0);
-            enc.setBuffer(self.ctx_proj_buf, 0, 1);
-            enc.setRef(self.hidden_norm, 2);
-            enc.setBuffer(self.ctx_normed_buf, 0, 3);
-            enc.setValue(DsparkRmsNormParams{
-                .rows = chunk,
-                .hidden = cfg.hidden_size,
-                .add_res = 0,
-                .eps = cfg.rms_norm_eps,
-            }, 4);
-            enc.dispatchGroups(.{ .width = 1, .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-            enc.barrier();
-
-            for (0..cfg.num_layers) |li| {
-                const l = self.layers[li];
-                self.dispatchBf16(&enc, self.ctx_normed_buf.view(0), l.kv_proj, self.ctx_kv_buf.view(0), chunk);
-                enc.barrier();
-
-                enc.setPipeline(self.p_ctx_kv);
-                enc.setBuffer(self.ctx_kv_buf, 0, 0);
-                enc.setRef(l.k_norm, 1);
-                enc.setBuffer(self.inv_freq_buf, 0, 2);
-                enc.setBuffer(l.k_ctx, 0, 3);
-                enc.setBuffer(l.v_ctx, 0, 4);
-                enc.setValue(DsparkCtxKvParams{
-                    .rows = chunk,
-                    .num_kv_heads = cfg.num_kv_heads,
-                    .head_dim = cfg.head_dim,
-                    .start_pos = start_pos + offset,
-                    .ring_size = self.ring_size,
-                    .eps = cfg.rms_norm_eps,
-                }, 5);
-                enc.dispatchGroups(.{ .width = cfg.num_kv_heads, .height = chunk, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
-                enc.barrier();
-            }
-
+            encodeCtxChunk(self, &enc, src_ref, chunk, start_pos + offset);
             enc.end();
             cb.commit();
             try self.ctx.waitIdle();
@@ -162,46 +211,7 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = (tap_w + 255) / 256, .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();
 
-            self.dispatchBf16(&enc, self.ctx_taps_buf.view(0), self.fc, self.ctx_proj_buf.view(0), chunk);
-            enc.barrier();
-
-            enc.setPipeline(self.p_rms_norm);
-            enc.setBuffer(self.ctx_proj_buf, 0, 0);
-            enc.setBuffer(self.ctx_proj_buf, 0, 1);
-            enc.setRef(self.hidden_norm, 2);
-            enc.setBuffer(self.ctx_normed_buf, 0, 3);
-            enc.setValue(DsparkRmsNormParams{
-                .rows = chunk,
-                .hidden = cfg.hidden_size,
-                .add_res = 0,
-                .eps = cfg.rms_norm_eps,
-            }, 4);
-            enc.dispatchGroups(.{ .width = 1, .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-            enc.barrier();
-
-            for (0..cfg.num_layers) |li| {
-                const l = self.layers[li];
-                self.dispatchBf16(&enc, self.ctx_normed_buf.view(0), l.kv_proj, self.ctx_kv_buf.view(0), chunk);
-                enc.barrier();
-
-                enc.setPipeline(self.p_ctx_kv);
-                enc.setBuffer(self.ctx_kv_buf, 0, 0);
-                enc.setRef(l.k_norm, 1);
-                enc.setBuffer(self.inv_freq_buf, 0, 2);
-                enc.setBuffer(l.k_ctx, 0, 3);
-                enc.setBuffer(l.v_ctx, 0, 4);
-                enc.setValue(DsparkCtxKvParams{
-                    .rows = chunk,
-                    .num_kv_heads = cfg.num_kv_heads,
-                    .head_dim = cfg.head_dim,
-                    .start_pos = start_pos + @as(u32, @intCast(offset)),
-                    .ring_size = self.ring_size,
-                    .eps = cfg.rms_norm_eps,
-                }, 5);
-                enc.dispatchGroups(.{ .width = cfg.num_kv_heads, .height = chunk, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
-                enc.barrier();
-            }
-
+            encodeCtxChunk(self, &enc, self.ctx_taps_buf.view(0), chunk, start_pos + @as(u32, @intCast(offset)));
             enc.end();
             cb.commit();
             try self.ctx.waitIdle();
@@ -257,7 +267,7 @@ pub const Methods = struct {
         for (0..cfg.num_layers) |li| {
             const l = self.layers[li];
 
-            self.dispatchBf16(enc, self.normed_buf.view(0), l.qkv_proj, self.qkv_buf.view(0), B);
+            self.dispatchLinear(enc, self.normed_buf.view(0), l.qkv_proj, self.qkv_buf.view(0), B);
             enc.barrier();
 
             enc.setPipeline(self.p_blk_qkv);
@@ -299,7 +309,7 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = cfg.num_heads, .height = B, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             enc.barrier();
 
-            self.dispatchBf16(enc, self.attn_out_buf.view(0), l.o_proj, self.delta_buf.view(0), B);
+            self.dispatchLinear(enc, self.attn_out_buf.view(0), l.o_proj, self.delta_buf.view(0), B);
             enc.barrier();
 
             enc.setPipeline(self.p_rms_norm);
@@ -316,7 +326,7 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = 1, .height = B, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();
 
-            self.dispatchBf16(enc, self.normed_buf.view(0), l.gate_up, self.mlp_gu_buf.view(0), B);
+            self.dispatchLinear(enc, self.normed_buf.view(0), l.gate_up, self.mlp_gu_buf.view(0), B);
             enc.barrier();
 
             enc.setPipeline(self.p_swiglu);
@@ -326,7 +336,7 @@ pub const Methods = struct {
             enc.dispatchGroups(.{ .width = (cfg.intermediate_size + 255) / 256, .height = B, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();
 
-            self.dispatchBf16(enc, self.mlp_act_buf.view(0), l.down_proj, self.delta_buf.view(0), B);
+            self.dispatchLinear(enc, self.mlp_act_buf.view(0), l.down_proj, self.delta_buf.view(0), B);
             enc.barrier();
 
             const is_last = (li + 1 == cfg.num_layers);
