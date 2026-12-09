@@ -11,6 +11,38 @@ const flag_per_rowblk_rate = tfq5.flag_per_rowblk_rate;
 const tensorU32Words = tfq5.tensorU32Words;
 const allocOrCopySlice = tfq5.allocOrCopySlice;
 
+const MoeParams = extern struct {
+    rows: u32,
+    top_k: u32,
+    n: u32,
+    k: u32,
+    orig_n: u32,
+    orig_k: u32,
+    add_res: u32,
+    eps: f32,
+};
+
+fn f32ToBf16(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    return @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+}
+
+fn dispatchDownRmsNorm(
+    enc: *mtl.Encoder,
+    pipe: mtl.Pipeline,
+    bufs: [11]tfq5.Buffer,
+    b_yscr: tfq5.Buffer,
+    b_out: tfq5.Buffer,
+    params: MoeParams,
+) void {
+    enc.setPipeline(pipe);
+    for (bufs, 0..) |b, slot| enc.setBuffer(b, 0, @intCast(slot));
+    enc.setBuffer(b_yscr, 0, 11);
+    enc.setBuffer(b_out, 0, 12);
+    enc.setValue(params, 13);
+    enc.dispatchGroups(.{ .width = 1, .height = params.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+}
+
 fn findKernelBody(src: []const u8, signature: []const u8) ![]const u8 {
     const start = std.mem.indexOf(u8, src, signature) orelse return error.KernelNotFound;
     const rest = src[start..];
@@ -154,11 +186,7 @@ test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row mult
 
     const act_in = try alloc.alloc(u16, rows * top_k * orig_k);
     defer alloc.free(act_in);
-    for (act_in) |*v| {
-        const fv: f32 = (rand.float(f32) * 2.0 - 1.0) * 1.4;
-        const u: u32 = @bitCast(fv);
-        v.* = @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-    }
+    for (act_in) |*v| v.* = f32ToBf16((rand.float(f32) * 2.0 - 1.0) * 1.4);
 
     const inds = [_]u32{
         0, 1, 2, 3,
@@ -173,19 +201,11 @@ test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row mult
 
     const norm_scales = try alloc.alloc(u16, E * orig_n);
     defer alloc.free(norm_scales);
-    for (norm_scales) |*ns| {
-        const fv: f32 = 0.75 + 0.5 * rand.float(f32);
-        const u: u32 = @bitCast(fv);
-        ns.* = @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-    }
+    for (norm_scales) |*ns| ns.* = f32ToBf16(0.75 + 0.5 * rand.float(f32));
 
     const res_init = try alloc.alloc(u16, rows * orig_n);
     defer alloc.free(res_init);
-    for (res_init) |*rv| {
-        const fv: f32 = (rand.float(f32) * 2.0 - 1.0) * 0.75;
-        const u: u32 = @bitCast(fv);
-        rv.* = @truncate((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
-    }
+    for (res_init) |*rv| rv.* = f32ToBf16((rand.float(f32) * 2.0 - 1.0) * 0.75);
 
     const b_w = try allocOrCopySlice(&ctx, u32, words);
     defer b_w.deinit();
@@ -222,24 +242,19 @@ test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row mult
     defer b_out_res.deinit();
     ctx.commitResidency();
 
-    const MoeP = extern struct { rows: u32, top_k: u32, n: u32, k: u32, orig_n: u32, orig_k: u32, add_res: u32, eps: f32 };
     const CombP = extern struct { rows: u32, hidden: u32, top_k: u32, eps: f32 };
+    const in_bufs = [11]tfq5.Buffer{ b_w, b_sc, b_susv, b_lut, b_rbr, b_rbw, b_dd, b_act, b_inds, b_wts, b_nsc };
+    const base_p = MoeParams{ .rows = rows, .top_k = top_k, .n = n_pad, .k = k_pad, .orig_n = orig_n, .orig_k = orig_k, .add_res = 0, .eps = eps };
+    var res_p = base_p;
+    res_p.add_res = 1;
 
     var cb = ctx.beginCommandBuffer();
     var enc = cb.beginCompute();
 
     enc.setPipeline(p_dn_f32);
-    enc.setBuffer(b_w, 0, 0);
-    enc.setBuffer(b_sc, 0, 1);
-    enc.setBuffer(b_susv, 0, 2);
-    enc.setBuffer(b_lut, 0, 3);
-    enc.setBuffer(b_rbr, 0, 4);
-    enc.setBuffer(b_rbw, 0, 5);
-    enc.setBuffer(b_dd, 0, 6);
-    enc.setBuffer(b_act, 0, 7);
-    enc.setBuffer(b_inds, 0, 8);
+    for (in_bufs[0..9], 0..) |b, slot| enc.setBuffer(b, 0, @intCast(slot));
     enc.setBuffer(b_yf32, 0, 9);
-    enc.setValue(MoeP{ .rows = rows, .top_k = top_k, .n = n_pad, .k = k_pad, .orig_n = orig_n, .orig_k = orig_k, .add_res = 0, .eps = eps }, 10);
+    enc.setValue(base_p, 10);
     enc.dispatchGroups(.{ .width = n_rb, .height = top_k, .depth = rows }, .{ .width = 256, .height = 1, .depth = 1 });
     enc.barrier();
 
@@ -252,40 +267,9 @@ test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row mult
     enc.setValue(CombP{ .rows = rows, .hidden = orig_n, .top_k = top_k, .eps = eps }, 5);
     enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
 
-    enc.setPipeline(p_dn_rms);
-    enc.setBuffer(b_w, 0, 0);
-    enc.setBuffer(b_sc, 0, 1);
-    enc.setBuffer(b_susv, 0, 2);
-    enc.setBuffer(b_lut, 0, 3);
-    enc.setBuffer(b_rbr, 0, 4);
-    enc.setBuffer(b_rbw, 0, 5);
-    enc.setBuffer(b_dd, 0, 6);
-    enc.setBuffer(b_act, 0, 7);
-    enc.setBuffer(b_inds, 0, 8);
-    enc.setBuffer(b_wts, 0, 9);
-    enc.setBuffer(b_nsc, 0, 10);
-    enc.setBuffer(b_yscr, 0, 11);
-    enc.setBuffer(b_out_fused, 0, 12);
-    enc.setValue(MoeP{ .rows = rows, .top_k = top_k, .n = n_pad, .k = k_pad, .orig_n = orig_n, .orig_k = orig_k, .add_res = 0, .eps = eps }, 13);
-    enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    dispatchDownRmsNorm(&enc, p_dn_rms, in_bufs, b_yscr, b_out_fused, base_p);
     enc.barrier();
-
-    enc.setPipeline(p_dn_rms);
-    enc.setBuffer(b_w, 0, 0);
-    enc.setBuffer(b_sc, 0, 1);
-    enc.setBuffer(b_susv, 0, 2);
-    enc.setBuffer(b_lut, 0, 3);
-    enc.setBuffer(b_rbr, 0, 4);
-    enc.setBuffer(b_rbw, 0, 5);
-    enc.setBuffer(b_dd, 0, 6);
-    enc.setBuffer(b_act, 0, 7);
-    enc.setBuffer(b_inds, 0, 8);
-    enc.setBuffer(b_wts, 0, 9);
-    enc.setBuffer(b_nsc, 0, 10);
-    enc.setBuffer(b_yscr, 0, 11);
-    enc.setBuffer(b_out_res, 0, 12);
-    enc.setValue(MoeP{ .rows = rows, .top_k = top_k, .n = n_pad, .k = k_pad, .orig_n = orig_n, .orig_k = orig_k, .add_res = 1, .eps = eps }, 13);
-    enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    dispatchDownRmsNorm(&enc, p_dn_rms, in_bufs, b_yscr, b_out_res, res_p);
 
     enc.end();
     cb.commit();
@@ -296,12 +280,14 @@ test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row mult
     const got_res = b_out_res.slice(u16, rows * orig_n);
 
     try std.testing.expectEqualSlices(u16, got_split, got_fused);
+    const bf16_half_ulp: f32 = 0x1p-8;
     for (0..rows * orig_n) |i| {
         const rf: f32 = @bitCast(@as(u32, res_init[i]) << 16);
         const ff: f32 = @bitCast(@as(u32, got_fused[i]) << 16);
         const gf: f32 = @bitCast(@as(u32, got_res[i]) << 16);
-        // add_res adds in FP32 before BF16 rounding; check within 1 BF16 ULP of (res_init + fused_bf16).
+        // Bound |bf16(rf + next) - (rf + bf16(next))| by 0.5 BF16 ULP of |next| plus 0.5 BF16 ULP of |rf + next|.
         const want = rf + ff;
-        try std.testing.expectApproxEqAbs(want, gf, @max(@as(f32, 0.02), @abs(want) * 0.015));
+        const tol = bf16_half_ulp * (@abs(want) + 1.01 * @abs(ff)) + 0x1p-132;
+        try std.testing.expectApproxEqAbs(want, gf, tol);
     }
 }

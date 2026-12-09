@@ -289,23 +289,11 @@ pub const Data = struct {
         }
     }
 
-    fn evalRowSlotY(self: Data, row: usize, slot: usize, y_out: []f64, mag_out: ?[]f64, tie_out: ?[]f64) !void {
-        const H = self.shape.n;
+    fn rotateActRow(self: Data, desc: ExpertDesc, act_row: []const u16, x_rot: []f64, dx_rot: ?[]f64) void {
         const orig_k = self.shape.k;
-        const n_rb = self.n_pad / 128;
         const n_bc = self.k_pad / 128;
-        const e = self.expert_inds[row * self.cfg.top_k + slot];
-        const desc = self.descs[e];
         const has_su = ((desc.flags & flag_has_su) != 0) and (desc.su_off != no_vec);
-        const has_sv = ((desc.flags & flag_has_sv) != 0) and (desc.sv_off != no_vec);
-        const act_row = self.act_in[(row * self.cfg.top_k + slot) * orig_k ..][0..orig_k];
-
-        const x_rot = try self.a.alloc(f64, self.k_pad);
-        defer self.a.free(x_rot);
-        const dx_rot = try self.a.alloc(f64, self.k_pad);
-        defer self.a.free(dx_rot);
         const fwht_eps = c.gamma(12.0, c.unit(.f32));
-
         for (0..n_bc) |bc| {
             var vx: [128]f64 = undefined;
             var abs_in: f64 = 0.0;
@@ -320,11 +308,30 @@ pub const Data = struct {
             const err_x = fwht_eps * abs_in * inv_sqrt_128;
             for (0..128) |j| {
                 x_rot[bc * 128 + j] = f64RoundF16(std.math.clamp(vx[j], -fp16_max, fp16_max));
-                const lo = f64RoundF16(std.math.clamp(vx[j] - err_x, -fp16_max, fp16_max));
-                const hi = f64RoundF16(std.math.clamp(vx[j] + err_x, -fp16_max, fp16_max));
-                dx_rot[bc * 128 + j] = @abs(hi - lo);
+                if (dx_rot) |dx| {
+                    const lo = f64RoundF16(std.math.clamp(vx[j] - err_x, -fp16_max, fp16_max));
+                    const hi = f64RoundF16(std.math.clamp(vx[j] + err_x, -fp16_max, fp16_max));
+                    dx[bc * 128 + j] = @abs(hi - lo);
+                }
             }
         }
+    }
+
+    fn evalRowSlotY(self: Data, row: usize, slot: usize, y_out: []f64, mag_out: ?[]f64, tie_out: ?[]f64) !void {
+        const H = self.shape.n;
+        const orig_k = self.shape.k;
+        const n_rb = self.n_pad / 128;
+        const n_bc = self.k_pad / 128;
+        const e = self.expert_inds[row * self.cfg.top_k + slot];
+        const desc = self.descs[e];
+        const has_sv = ((desc.flags & flag_has_sv) != 0) and (desc.sv_off != no_vec);
+        const act_row = self.act_in[(row * self.cfg.top_k + slot) * orig_k ..][0..orig_k];
+
+        const x_rot = try self.a.alloc(f64, self.k_pad);
+        defer self.a.free(x_rot);
+        const dx_rot = try self.a.alloc(f64, self.k_pad);
+        defer self.a.free(dx_rot);
+        self.rotateActRow(desc, act_row, x_rot, dx_rot);
 
         var w_blk: [128 * 128]f64 = undefined;
         var y_rot: [128]f64 = undefined;
@@ -483,21 +490,9 @@ pub const Data = struct {
                 const e = self.expert_inds[r * self.cfg.top_k + slot];
                 const wk: f64 = self.expert_weights[r * self.cfg.top_k + slot];
                 const desc = self.descs[e];
-                const has_su = ((desc.flags & flag_has_su) != 0) and (desc.su_off != no_vec);
                 const has_sv = ((desc.flags & flag_has_sv) != 0) and (desc.sv_off != no_vec);
                 const act_row = self.act_in[(r * self.cfg.top_k + slot) * orig_k ..][0..orig_k];
-
-                for (0..n_bc) |bc| {
-                    var vx: [128]f64 = undefined;
-                    for (0..128) |j| {
-                        const col = bc * 128 + j;
-                        const a_val: f64 = if (col < orig_k) @as(f64, c.fromBf16(act_row[col])) else 0.0;
-                        const su_val: f64 = if (has_su) f16BitsToF64(self.su_sv[desc.su_off + col]) else 1.0;
-                        vx[j] = a_val * su_val;
-                    }
-                    fwht128_64(&vx);
-                    for (0..128) |j| x_rot[bc * 128 + j] = f64RoundF16(std.math.clamp(vx[j], -fp16_max, fp16_max));
-                }
+                self.rotateActRow(desc, act_row, x_rot, null);
 
                 for (0..n_rb) |rb| {
                     const r2 = self.expertRbRate(desc, rb);

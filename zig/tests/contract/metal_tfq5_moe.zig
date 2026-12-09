@@ -36,21 +36,13 @@ pub const Mutation = enum {
     drop_add_res,
 };
 
-const uniform_served = [_]c.Shape{
+const moe_served = [_]c.Shape{
     .{ .rows = 2, .n = 256, .k = 256 },
     .{ .rows = 1, .n = 128, .k = 128 },
     .{ .rows = 3, .n = 192, .k = 192 },
     .{ .rows = 4, .n = 320, .k = 256 },
     .{ .rows = 2, .n = 512, .k = 256 },
-    .{ .rows = 2, .n = 256, .k = 4096 },
-};
-
-const mixed_served = [_]c.Shape{
-    .{ .rows = 2, .n = 256, .k = 256 },
-    .{ .rows = 1, .n = 128, .k = 128 },
-    .{ .rows = 3, .n = 192, .k = 192 },
-    .{ .rows = 4, .n = 320, .k = 256 },
-    .{ .rows = 2, .n = 512, .k = 256 },
+    .{ .rows = 1, .n = 8192, .k = 128 },
     .{ .rows = 2, .n = 256, .k = 4096 },
 };
 
@@ -58,6 +50,59 @@ const moe_tiles = [3]c.Tile{
     .{ .size = 4, .step = 1, .min = 1 },
     .{ .size = 256, .step = 64, .min = 128 },
     .{ .size = 128, .step = 64, .min = 128 },
+};
+
+const Inputs = struct {
+    w: rig_.Ref,
+    sc: rig_.Ref,
+    susv: rig_.Ref,
+    lut: rig_.Ref,
+    rbr: rig_.Ref,
+    rbw: rig_.Ref,
+    desc: rig_.Ref,
+    act: rig_.Ref,
+    inds: rig_.Ref,
+    wts: rig_.Ref,
+    nsc: rig_.Ref,
+
+    fn upload(rig: *rig_.Rig, d: ref.Data) !Inputs {
+        return .{
+            .w = try rig.input(std.mem.sliceAsBytes(d.words)),
+            .sc = try rig.input(std.mem.sliceAsBytes(d.scales)),
+            .susv = try rig.input(std.mem.sliceAsBytes(d.su_sv)),
+            .lut = try rig.input(std.mem.sliceAsBytes(ref.lut_fp16)),
+            .rbr = try rig.input(std.mem.sliceAsBytes(d.rb_rates)),
+            .rbw = try rig.input(std.mem.sliceAsBytes(d.rb_woffs)),
+            .desc = try rig.input(std.mem.sliceAsBytes(d.descs)),
+            .act = try rig.input(std.mem.sliceAsBytes(d.act_in)),
+            .inds = try rig.input(std.mem.sliceAsBytes(d.expert_inds)),
+            .wts = try rig.input(std.mem.sliceAsBytes(d.expert_weights)),
+            .nsc = try rig.input(std.mem.sliceAsBytes(d.norm_scales)),
+        };
+    }
+
+    fn bindCommon(self: Inputs, e: mtl.ComputeEncoder) void {
+        e.setBuffer(self.w.buf, self.w.off, 0);
+        e.setBuffer(self.sc.buf, self.sc.off, 1);
+        e.setBuffer(self.susv.buf, self.susv.off, 2);
+        e.setBuffer(self.lut.buf, self.lut.off, 3);
+        e.setBuffer(self.rbr.buf, self.rbr.off, 4);
+        e.setBuffer(self.rbw.buf, self.rbw.off, 5);
+        e.setBuffer(self.desc.buf, self.desc.off, 6);
+        e.setBuffer(self.act.buf, self.act.off, 7);
+        e.setBuffer(self.inds.buf, self.inds.off, 8);
+    }
+
+    fn dispatchFused(self: Inputs, e: mtl.ComputeEncoder, pipe: mtl.Pipeline, yscr: rig_.Ref, out: rig_.Ref, params: Tfq5MoeParams) void {
+        e.setPipeline(pipe);
+        self.bindCommon(e);
+        e.setBuffer(self.wts.buf, self.wts.off, 9);
+        e.setBuffer(self.nsc.buf, self.nsc.off, 10);
+        e.setBuffer(yscr.buf, yscr.off, 11);
+        e.setBuffer(out.buf, out.off, 12);
+        e.setValue(params, 13);
+        e.dispatchGroups(mtl.Size.of(1, params.rows, 1), mtl.Size.of(256, 1, 1));
+    }
 };
 
 fn cfgFor(kind: Kind) ref.Config {
@@ -68,38 +113,30 @@ fn cfgFor(kind: Kind) ref.Config {
 }
 
 fn specFor(kind: Kind, mut: Mutation) c.Spec {
-    return switch (kind) {
-        .uniform => .{
-            .name = switch (mut) {
-                .none => "metal mlx_tf tfq5 uniform tfq5_moe_down_rmsnorm_sum_bf16",
-                .drop_slot_accum => "control: metal mlx_tf tfq5 uniform tfq5_moe_down_rmsnorm_sum_bf16 drops slot accumulation",
-                .drop_cross_lane_rms => "control: metal mlx_tf tfq5 uniform tfq5_moe_down_rmsnorm_sum_bf16 drops cross-lane rms",
-                else => unreachable,
-            },
-            .accum = .f32,
-            .depth = ref.depth,
-            .ops = 24,
-            .mids = 1,
-            .out = .bf16,
-            .tiles = moe_tiles,
-            .served = &uniform_served,
-            .sums = .{ .f16 = 100, .bf16 = 100, .exact = true },
+    const name: []const u8 = switch (kind) {
+        .uniform => switch (mut) {
+            .none => "metal mlx_tf tfq5 uniform tfq5_moe_down_rmsnorm_sum_bf16",
+            .drop_slot_accum => "control: metal mlx_tf tfq5 uniform tfq5_moe_down_rmsnorm_sum_bf16 drops slot accumulation",
+            .drop_cross_lane_rms => "control: metal mlx_tf tfq5 uniform tfq5_moe_down_rmsnorm_sum_bf16 drops cross-lane rms",
+            else => unreachable,
         },
-        .mixed => .{
-            .name = switch (mut) {
-                .none => "metal mlx_tf tfq5 mixed tfq5_moe_down_rmsnorm_sum_bf16",
-                .drop_add_res => "control: metal mlx_tf tfq5 mixed tfq5_moe_down_rmsnorm_sum_bf16 drops add_res",
-                else => unreachable,
-            },
-            .accum = .f32,
-            .depth = ref.depth,
-            .ops = 24,
-            .mids = 1,
-            .out = .bf16,
-            .tiles = moe_tiles,
-            .served = &mixed_served,
-            .sums = .{ .f16 = 100, .bf16 = 100, .exact = true },
+        .mixed => switch (mut) {
+            .none => "metal mlx_tf tfq5 mixed tfq5_moe_down_rmsnorm_sum_bf16",
+            .drop_add_res => "control: metal mlx_tf tfq5 mixed tfq5_moe_down_rmsnorm_sum_bf16 drops add_res",
+            else => unreachable,
         },
+    };
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = ref.depth,
+        .ops = 24,
+        .mids = 1,
+        .out = .bf16,
+        .in_place = (kind == .mixed),
+        .tiles = moe_tiles,
+        .served = &moe_served,
+        .sums = .{ .f16 = 100, .bf16 = 100, .exact = true },
     };
 }
 
@@ -135,17 +172,7 @@ pub const Probe = struct {
     v: g.VTable,
     data: ?ref.Data = null,
     tie_buf: ?[]f64 = null,
-    w_ref: rig_.Ref = undefined,
-    sc_ref: rig_.Ref = undefined,
-    susv_ref: rig_.Ref = undefined,
-    lut_ref: rig_.Ref = undefined,
-    rbr_ref: rig_.Ref = undefined,
-    rbw_ref: rig_.Ref = undefined,
-    desc_ref: rig_.Ref = undefined,
-    act_ref: rig_.Ref = undefined,
-    inds_ref: rig_.Ref = undefined,
-    wts_ref: rig_.Ref = undefined,
-    nsc_ref: rig_.Ref = undefined,
+    ins: Inputs = undefined,
     yscr_ref: rig_.Ref = undefined,
     out_ref: rig_.Ref = undefined,
 
@@ -195,17 +222,7 @@ pub const Probe = struct {
         errdefer d.deinit();
         errdefer self.rig.reset();
 
-        self.w_ref = try self.rig.input(std.mem.sliceAsBytes(d.words));
-        self.sc_ref = try self.rig.input(std.mem.sliceAsBytes(d.scales));
-        self.susv_ref = try self.rig.input(std.mem.sliceAsBytes(d.su_sv));
-        self.lut_ref = try self.rig.input(std.mem.sliceAsBytes(ref.lut_fp16));
-        self.rbr_ref = try self.rig.input(std.mem.sliceAsBytes(d.rb_rates));
-        self.rbw_ref = try self.rig.input(std.mem.sliceAsBytes(d.rb_woffs));
-        self.desc_ref = try self.rig.input(std.mem.sliceAsBytes(d.descs));
-        self.act_ref = try self.rig.input(std.mem.sliceAsBytes(d.act_in));
-        self.inds_ref = try self.rig.input(std.mem.sliceAsBytes(d.expert_inds));
-        self.wts_ref = try self.rig.input(std.mem.sliceAsBytes(d.expert_weights));
-        self.nsc_ref = try self.rig.input(std.mem.sliceAsBytes(d.norm_scales));
+        self.ins = try Inputs.upload(&self.rig, d);
         self.yscr_ref = try self.rig.scratch(d.shape.rows * 2 * d.shape.n * 4);
         self.out_ref = try self.rig.output(d.outputs() * 2);
         self.data = d;
@@ -230,23 +247,7 @@ pub const Probe = struct {
             .eps = ref.ergo_eps,
         };
         const p = self.rig.begin();
-        const e = p.e;
-        e.setPipeline(self.pipe);
-        e.setBuffer(self.w_ref.buf, self.w_ref.off, 0);
-        e.setBuffer(self.sc_ref.buf, self.sc_ref.off, 1);
-        e.setBuffer(self.susv_ref.buf, self.susv_ref.off, 2);
-        e.setBuffer(self.lut_ref.buf, self.lut_ref.off, 3);
-        e.setBuffer(self.rbr_ref.buf, self.rbr_ref.off, 4);
-        e.setBuffer(self.rbw_ref.buf, self.rbw_ref.off, 5);
-        e.setBuffer(self.desc_ref.buf, self.desc_ref.off, 6);
-        e.setBuffer(self.act_ref.buf, self.act_ref.off, 7);
-        e.setBuffer(self.inds_ref.buf, self.inds_ref.off, 8);
-        e.setBuffer(self.wts_ref.buf, self.wts_ref.off, 9);
-        e.setBuffer(self.nsc_ref.buf, self.nsc_ref.off, 10);
-        e.setBuffer(self.yscr_ref.buf, self.yscr_ref.off, 11);
-        e.setBuffer(self.out_ref.buf, self.out_ref.off, 12);
-        e.setValue(params, 13);
-        e.dispatchGroups(mtl.Size.of(1, d.shape.rows, 1), mtl.Size.of(256, 1, 1));
+        self.ins.dispatchFused(p.e, self.pipe, self.yscr_ref, self.out_ref, params);
         try self.rig.finish(p);
     }
 
@@ -330,7 +331,7 @@ pub const Suite = struct {
             .{ .rows = 2, .top_k = 2, .n = 192, .k = 192, .mixed = true },
             .{ .rows = 3, .top_k = 4, .n = 256, .k = 256, .mixed = false },
             .{ .rows = 4, .top_k = 8, .n = 320, .k = 256, .mixed = true },
-            .{ .rows = 2, .top_k = 8, .n = 512, .k = 256, .mixed = true },
+            .{ .rows = 1, .top_k = 8, .n = 8192, .k = 128, .mixed = true },
         };
 
         var rig = rig_.Rig{ .a = self.a, .device = self.device, .queue = self.queue };
@@ -349,17 +350,7 @@ pub const Suite = struct {
             const d = try ref.Data.init(self.a, .{ .rows = cs.rows, .n = cs.n, .k = cs.k }, cfg, .random, seed ^ (@as(u64, ci) + 1) * 0x517cc1b7);
             defer d.deinit();
 
-            const w_ref = try rig.input(std.mem.sliceAsBytes(d.words));
-            const sc_ref = try rig.input(std.mem.sliceAsBytes(d.scales));
-            const susv_ref = try rig.input(std.mem.sliceAsBytes(d.su_sv));
-            const lut_ref = try rig.input(std.mem.sliceAsBytes(ref.lut_fp16));
-            const rbr_ref = try rig.input(std.mem.sliceAsBytes(d.rb_rates));
-            const rbw_ref = try rig.input(std.mem.sliceAsBytes(d.rb_woffs));
-            const desc_ref = try rig.input(std.mem.sliceAsBytes(d.descs));
-            const act_ref = try rig.input(std.mem.sliceAsBytes(d.act_in));
-            const inds_ref = try rig.input(std.mem.sliceAsBytes(d.expert_inds));
-            const wts_ref = try rig.input(std.mem.sliceAsBytes(d.expert_weights));
-            const nsc_ref = try rig.input(std.mem.sliceAsBytes(d.norm_scales));
+            const ins = try Inputs.upload(&rig, d);
             const yf32_ref = try rig.scratch(cs.rows * cs.top_k * cs.n * 4);
             const yscr_ref = try rig.scratch(cs.rows * 2 * cs.n * 4);
             const split_ref = try rig.output(d.outputs() * 2);
@@ -387,24 +378,16 @@ pub const Suite = struct {
 
             const p1 = rig.begin();
             p1.e.setPipeline(pipe_down);
-            p1.e.setBuffer(w_ref.buf, w_ref.off, 0);
-            p1.e.setBuffer(sc_ref.buf, sc_ref.off, 1);
-            p1.e.setBuffer(susv_ref.buf, susv_ref.off, 2);
-            p1.e.setBuffer(lut_ref.buf, lut_ref.off, 3);
-            p1.e.setBuffer(rbr_ref.buf, rbr_ref.off, 4);
-            p1.e.setBuffer(rbw_ref.buf, rbw_ref.off, 5);
-            p1.e.setBuffer(desc_ref.buf, desc_ref.off, 6);
-            p1.e.setBuffer(act_ref.buf, act_ref.off, 7);
-            p1.e.setBuffer(inds_ref.buf, inds_ref.off, 8);
+            ins.bindCommon(p1.e);
             p1.e.setBuffer(yf32_ref.buf, yf32_ref.off, 9);
             p1.e.setValue(moe_p, 10);
             p1.e.dispatchGroups(mtl.Size.of(d.n_pad / 128, cs.top_k, cs.rows), mtl.Size.of(256, 1, 1));
             p1.e.barrier();
             p1.e.setPipeline(pipe_comb);
             p1.e.setBuffer(yf32_ref.buf, yf32_ref.off, 0);
-            p1.e.setBuffer(inds_ref.buf, inds_ref.off, 1);
-            p1.e.setBuffer(wts_ref.buf, wts_ref.off, 2);
-            p1.e.setBuffer(nsc_ref.buf, nsc_ref.off, 3);
+            p1.e.setBuffer(ins.inds.buf, ins.inds.off, 1);
+            p1.e.setBuffer(ins.wts.buf, ins.wts.off, 2);
+            p1.e.setBuffer(ins.nsc.buf, ins.nsc.off, 3);
             p1.e.setBuffer(split_ref.buf, split_ref.off, 4);
             p1.e.setValue(comb_p, 5);
             p1.e.dispatchGroups(mtl.Size.of(1, cs.rows, 1), mtl.Size.of(256, 1, 1));
@@ -416,22 +399,7 @@ pub const Suite = struct {
             for (0..5) |rep| {
                 @memset(rig.bytes(fused_ref, d.outputs() * 2), 0xff);
                 const p2 = rig.begin();
-                p2.e.setPipeline(pipe_fused);
-                p2.e.setBuffer(w_ref.buf, w_ref.off, 0);
-                p2.e.setBuffer(sc_ref.buf, sc_ref.off, 1);
-                p2.e.setBuffer(susv_ref.buf, susv_ref.off, 2);
-                p2.e.setBuffer(lut_ref.buf, lut_ref.off, 3);
-                p2.e.setBuffer(rbr_ref.buf, rbr_ref.off, 4);
-                p2.e.setBuffer(rbw_ref.buf, rbw_ref.off, 5);
-                p2.e.setBuffer(desc_ref.buf, desc_ref.off, 6);
-                p2.e.setBuffer(act_ref.buf, act_ref.off, 7);
-                p2.e.setBuffer(inds_ref.buf, inds_ref.off, 8);
-                p2.e.setBuffer(wts_ref.buf, wts_ref.off, 9);
-                p2.e.setBuffer(nsc_ref.buf, nsc_ref.off, 10);
-                p2.e.setBuffer(yscr_ref.buf, yscr_ref.off, 11);
-                p2.e.setBuffer(fused_ref.buf, fused_ref.off, 12);
-                p2.e.setValue(moe_p, 13);
-                p2.e.dispatchGroups(mtl.Size.of(1, cs.rows, 1), mtl.Size.of(256, 1, 1));
+                ins.dispatchFused(p2.e, pipe_fused, yscr_ref, fused_ref, moe_p);
                 try rig.finish(p2);
 
                 const fused_bytes = rig.bytes(fused_ref, d.outputs() * 2);
