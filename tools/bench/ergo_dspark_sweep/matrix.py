@@ -6,9 +6,21 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence, Tuple
 
 ARM_ORDER: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn", "upstream-6322")
+FORK_ARMS: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn")
 DEFAULT_SEEDS: Tuple[int, ...] = (42, 1337, 9001)
 DEFAULT_CONF_THRESH: float = 0.5
+SEED_MIN: int = 0
+SEED_MAX: int = (1 << 64) - 1
 RECEIPT_PROMPTS_PATH = Path(__file__).resolve().parents[2] / "receipt_prompts.json"
+
+
+def validate_seed(value: object) -> int:
+    """Validate that a sampling seed is an integer within the unsigned 64-bit wire range [0, 2^64-1]."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"seed must be an integer in [{SEED_MIN}, {SEED_MAX}], got {value!r}")
+    if value < SEED_MIN or value > SEED_MAX:
+        raise ValueError(f"seed {value} is outside representable u64 wire range [{SEED_MIN}, {SEED_MAX}]")
+    return int(value)
 
 DIJKSTRA_PROMPT = (
     "Write a clean, self-contained Python implementation of Dijkstra's shortest path algorithm using heapq, "
@@ -214,7 +226,7 @@ def build_matrix_spec(
     n_repeats = int(repeats) if repeats is not None else 3
     if n_repeats < 1:
         raise ValueError("repeats must be >= 1")
-    raw_seeds = [int(s) for s in (seeds if seeds is not None else DEFAULT_SEEDS)]
+    raw_seeds = [validate_seed(s) for s in (seeds if seeds is not None else DEFAULT_SEEDS)]
     sampled_seeds = tuple(dict.fromkeys(raw_seeds))
     if len(sampled_seeds) < 2:
         raise ValueError("sampled seeds must include at least 2 distinct values")

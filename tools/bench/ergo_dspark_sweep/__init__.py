@@ -1,12 +1,13 @@
-"""Reproducible 4-arm Ergo-dspark temperature-sweep benchmark and parity harness."""
-from .matrix import ARM_ORDER, MatrixSpec, PromptSpec, SweepCell, build_matrix_spec, rotated_arms, token_sha256
+"""4-arm Ergo-dspark temperature-sweep benchmark and parity harness modules."""
+from . import analysis, matrix, parity, pr8_audit, process_guard, runtime, synth, upstream_patch
 
 __all__ = [
-    "ARM_ORDER",
-    "MatrixSpec",
-    "PromptSpec",
-    "SweepCell",
-    "build_matrix_spec",
-    "rotated_arms",
-    "token_sha256",
+    "analysis",
+    "matrix",
+    "parity",
+    "pr8_audit",
+    "process_guard",
+    "runtime",
+    "synth",
+    "upstream_patch",
 ]

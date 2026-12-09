@@ -1,76 +1,215 @@
 """Audit upstream main / Arm D against the macOS base-branch test and Metal contract failures repaired by PR #8."""
 from pathlib import Path
+import re
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .runtime import run_bounded, sanitize_text
 
-PR8_REPAIR_SPECS = (
+_BLOCK_START_RE = re.compile(
+    r"^(?:"
+    r"[^\s].*?:\d+(?::\d+)?: error:"
+    r"|\d+/\d+\s+.*\bFAIL\b"
+    r"|FAIL\b"
+    r"|thread \d+ panic:"
+    r"|Segmentation fault"
+    r"|SIGSEGV"
+    r"|error:"
+    r")"
+)
+_NOISE_PREFIXES = ("failed command:", "PASS ")
+_SKIP_PROVEN_RE = re.compile(
+    r"(?:Build Summary:[^\n]*\b[1-9]\d*\s+skipped\b|skipped due to|step\s+[^\n]*\bskipped\b)",
+    re.IGNORECASE,
+)
+
+# Each rule is (context_patterns, diagnostic_patterns); BOTH must match within the same diagnostic block.
+PR8_REPAIR_SPECS: Tuple[Dict[str, Any], ...] = (
     {
         "id": "tfq5_splitk_backport",
         "name": "TFQ5 Split-K heuristic test (tfq5_metal.zig)",
         "origin": "upstream backport 447244190",
         "suite": "test",
-        "patterns": ("pickSplitK", "tfq5_metal.zig"),
+        "rules": (
+            (("tfq5_metal.zig",), ("pickSplitK", "TestExpectedEqual")),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "qwen27_phase_trace_backport",
         "name": "Qwen27 retained-taps phase_trace re-export (residency_recording_metal.zig)",
         "origin": "upstream backport 2454e7d75",
         "suite": "test",
-        "patterns": ("residency_recording_metal.zig", "phase_trace"),
+        "rules": (
+            (
+                ("residency_recording_metal.zig",),
+                ("no member named 'phase_trace'", "has no member named 'phase_trace'", "undeclared identifier 'phase_trace'"),
+            ),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "uocr_zeroes",
         "name": "uocr serve std.mem.zeroes non-nullable pointers (uocr/serve.zig)",
         "origin": "fork-only PR #8",
         "suite": "test",
-        "patterns": ("uocr/serve.zig", "cannot zero initialize"),
+        "rules": (
+            (("uocr/serve.zig",), ("cannot zero initialize", "non-nullable pointer", "std.mem.zeroes")),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "bf16_round_lfm3_shims",
         "name": "tensorfold bf16_round re-export & LFM3 shims (tensorfold.zig / metal_targets.zig)",
         "origin": "fork-only PR #8",
         "suite": "test",
-        "patterns": ("no member named 'bf16_round'", "addLfm3Shims", "metal_runtime_inventory.zig:"),
+        "rules": (
+            (
+                ("tensorfold.zig", "metal_runtime_inventory.zig"),
+                ("no member named 'bf16_round'", "has no member named 'bf16_round'"),
+            ),
+            (
+                ("metal_targets.zig", "metal_prompt_sources.zig", "build.zig"),
+                ("addLfm3Shims", "duplicate module"),
+            ),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "pair_error_log",
         "name": "PairPeerSilent expected error logs in test builds (pair.zig / pair_rows.zig)",
         "origin": "fork-only PR #8",
         "suite": "test",
-        "patterns": ("PairPeerSilent", "pair_rows.zig", "pair.zig"),
+        "rules": (
+            (
+                ("pair.zig", "pair_rows.zig", "pair rank", "test.pair"),
+                ("PairPeerSilent", "peer's beat stopped", "logged error"),
+            ),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "inkling2_caps_qwen27_budget",
         "name": "Inkling2 capabilities test & Qwen27 budget admission (inkling2_capabilities_test.zig / qwen27_reserve.zig)",
         "origin": "fork-only PR #8",
         "suite": "test",
-        "patterns": ("inkling2_capabilities_test.zig", "qwen27_reserve.zig"),
+        "rules": (
+            (
+                ("inkling2_capabilities_test.zig", "inkling2_loop"),
+                ("TestExpectedEqual", "expected 1, found 3", "formats.len"),
+            ),
+            (
+                ("qwen27_reserve.zig", "qwen27_reserve"),
+                ("TestExpectedError", "TestExpectedEqual", "Unsupported"),
+            ),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "inkling2_prompt_baseline",
         "name": "Inkling2 frozen prompt-attention baseline thread qualifiers (inkling2_prompt_attention_main.metal.txt)",
         "origin": "fork-only PR #8",
         "suite": "contract",
-        "patterns": ("ink_prompt_rh", "ink_fold", "reference type must have explicit address space qualifier"),
+        "rules": (
+            (
+                ("ink_prompt_rh", "ink_fold", "InkPromptSeg", "inkling2_prompt_attention"),
+                ("reference type must have explicit address space qualifier", "address space qualifier"),
+            ),
+        ),
+        "require_failure_marker": True,
     },
     {
         "id": "contract_harness_lifetime_and_u11",
         "name": "Metal contract suite lifetimes, HeadT622 struct, InkConvDynSeg prepare(), and u11 overflow",
         "origin": "fork-only PR #8",
         "suite": "contract",
-        "patterns": (
-            "metal_q27.zig:",
-            "q27_qk_reference.zig:",
-            "metal_inkling2_glue.zig:",
-            "metal_inkling2_depth.zig:",
-            "integer overflow",
-            "Segmentation fault",
-            "SIGSEGV",
+        "rules": (
+            (
+                (
+                    "metal_q27.zig",
+                    "metal_q27_columns.zig",
+                    "q27_qk_reference.zig",
+                    "metal_inkling2_glue.zig",
+                    "metal_inkling2_depth.zig",
+                    "metal_lfm3_attention_sums.zig",
+                    "Head_t622",
+                    "HeadT622",
+                    "InkConvDynSeg",
+                ),
+                ("integer overflow", "Segmentation fault", "SIGSEGV", "u11", "conv_dynamic_segs", "vtable", "no field named"),
+            ),
         ),
+        "require_failure_marker": True,
     },
 )
+
+_FAILURE_MARKERS = ("error:", "FAIL", "panic:", "Segmentation fault", "SIGSEGV", "TestExpected")
+
+
+def split_diagnostic_blocks(log: str) -> List[str]:
+    """Group compiler/test/Metal log lines into coherent diagnostic blocks while stripping command/PASS noise."""
+    blocks: List[List[str]] = []
+    cur: List[str] = []
+    for raw_line in log.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if cur:
+                blocks.append(cur)
+                cur = []
+            continue
+        if raw_line.lstrip().startswith(_NOISE_PREFIXES):
+            if cur:
+                blocks.append(cur)
+                cur = []
+            continue
+        if _BLOCK_START_RE.match(raw_line):
+            # Keep trailing `error: LibraryLoad` attached only as its own standalone summary if not a continuation.
+            if cur:
+                blocks.append(cur)
+            cur = [raw_line]
+        elif cur:
+            cur.append(raw_line)
+        else:
+            cur = [raw_line]
+    if cur:
+        blocks.append(cur)
+    return ["\n".join(b) for b in blocks]
+
+
+def first_relevant_diagnostic(log: str) -> str:
+    """Return the first sanitized non-noise diagnostic header line from a failing gate log."""
+    for block in split_diagnostic_blocks(log):
+        first_line = block.splitlines()[0].strip()
+        if any(m in block for m in _FAILURE_MARKERS):
+            return sanitize_text(first_line[:220])
+    for raw in log.splitlines():
+        s = raw.strip()
+        if s and not s.startswith(_NOISE_PREFIXES):
+            return sanitize_text(s[:220])
+    return ""
+
+
+def _block_matches_spec(block: str, spec: Dict[str, Any]) -> bool:
+    """Return True iff one diagnostic block satisfies both context and diagnostic anchors for spec."""
+    if spec.get("require_failure_marker", True) and not any(m in block for m in _FAILURE_MARKERS):
+        return False
+    for ctx_pats, diag_pats in spec["rules"]:
+        if any(c in block for c in ctx_pats) and any(d in block for d in diag_pats):
+            return True
+    return False
+
+
+def _log_proves_skipped(log: str, spec_id: str) -> bool:
+    """Return True only when the log explicitly proves the suite/case was skipped before running."""
+    if _SKIP_PROVEN_RE.search(log):
+        return True
+    return f"SKIP {spec_id}" in log
+
+
+def _format_block_evidence(block: str) -> str:
+    """Collapse a matched multi-line diagnostic block into a concise single-line sanitized snippet."""
+    parts = [ln.strip() for ln in block.splitlines()[:3] if ln.strip()]
+    return sanitize_text(" | ".join(parts)[:220])
 
 
 def classify_pr8_upstream_gates(
@@ -80,43 +219,59 @@ def classify_pr8_upstream_gates(
     contract_exit: Optional[int],
     contract_output: str,
     worktree_dir: Optional[Path] = None,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """Classify upstream zig build test and tf-kernel-contract logs against PR #8's macOS repairs."""
-    results: List[Dict[str, str]] = []
+    test_blocks = split_diagnostic_blocks(test_output)
+    contract_blocks = split_diagnostic_blocks(contract_output)
+    test_first = first_relevant_diagnostic(test_output)
+    contract_first = first_relevant_diagnostic(contract_output)
+
+    results: List[Dict[str, Any]] = []
     for spec in PR8_REPAIR_SPECS:
         is_test = spec["suite"] == "test"
         rc = test_exit if is_test else contract_exit
         log = test_output if is_test else contract_output
-        matched_lines = [
-            ln.strip()
-            for ln in log.splitlines()
-            if not ln.lstrip().startswith(("failed command:", "PASS ")) and any(pat in ln for pat in spec["patterns"])
-        ]
+        blocks = test_blocks if is_test else contract_blocks
+        first_diag = test_first if is_test else contract_first
+        matched_blocks = [b for b in blocks if _block_matches_spec(b, spec)]
+
         if rc is None:
             status = "not_run"
             evidence = "gate skipped"
         elif rc == 0:
             status = "fixed_upstream"
             evidence = "gate exited 0 with no matching failure"
-        elif matched_lines:
+        elif matched_blocks:
             status = "still_fails_upstream"
-            evidence = sanitize_text(matched_lines[0][:180])
+            evidence = _format_block_evidence(matched_blocks[0])
+        elif spec["id"] == "inkling2_prompt_baseline" and worktree_dir is not None and (
+            (worktree_dir / "zig/tests/contract/baselines/inkling2_prompt_attention_main.metal.txt").is_file()
+            and any(
+                tok
+                in (worktree_dir / "zig/tests/contract/baselines/inkling2_prompt_attention_main.metal.txt").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                for tok in ("const InkPromptSeg&", "ink_fold(float&")
+            )
+        ):
+            status = "still_present_in_source"
+            evidence = "contract failed elsewhere; baseline source still omits `thread` qualifiers"
+        elif _log_proves_skipped(log, spec["id"]):
+            status = "skipped_due_to_earlier_failure"
+            evidence = f"gate exited {rc}; log reports step skipped" + (f" ({first_diag})" if first_diag else "")
         else:
-            status = "unreached_due_to_earlier_failure"
-            evidence = f"gate exited {rc} without reaching this signature"
-            if spec["id"] == "inkling2_prompt_baseline" and worktree_dir is not None:
-                base_file = worktree_dir / "zig/tests/contract/baselines/inkling2_prompt_attention_main.metal.txt"
-                if base_file.is_file():
-                    txt = base_file.read_text(encoding="utf-8", errors="replace")
-                    if "const InkPromptSeg&" in txt or "ink_fold(float&" in txt:
-                        status = "still_present_in_source"
-                        evidence = "contract aborted earlier; baseline still omits `thread` qualifiers"
+            status = "undetermined"
+            evidence = f"gate exited {rc}; no anchored signature matched" + (
+                f" (observed: {first_diag})" if first_diag else ""
+            )
+
         results.append(
             {
                 "id": spec["id"],
                 "name": spec["name"],
                 "origin": spec["origin"],
                 "suite": spec["suite"],
+                "gate_exit_code": rc,
                 "status": status,
                 "evidence": evidence,
             }
@@ -183,12 +338,14 @@ def run_upstream_pr8_audit(
         "upstream_git_sha": upstream_sha,
         "zig_build_test": {
             "exit_code": t_rc,
+            "first_diagnostic": first_relevant_diagnostic(t_out) if t_rc != 0 else "",
             "tail": sanitize_text("\n".join(t_out.splitlines()[-40:])),
         },
         "kernel_contract": {
             "ran": run_contract,
             "exit_code": c_rc,
             "summary_line": summary_line,
+            "first_diagnostic": first_relevant_diagnostic(c_out) if (c_rc is not None and c_rc != 0) else "",
             "tail": sanitize_text("\n".join(c_out.splitlines()[-40:])),
         },
         "pr8_items": items,

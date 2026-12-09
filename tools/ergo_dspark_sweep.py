@@ -30,27 +30,11 @@ class WorkerConfig:
 
     def cmd_for_arm(self, arm: str) -> List[str]:
         if arm == "upstream-6322":
-            cmd = [
-                str(self.upstream_worker_bin),
-                "--model",
-                str(self.model_dir),
-                "--draft",
-                str(self.draft_dir),
-                "--max-context",
-                str(self.max_context),
-            ]
+            cmd = [str(self.upstream_worker_bin), "--model", str(self.model_dir), "--draft", str(self.draft_dir), "--max-context", str(self.max_context)]
             if self.upstream_draft_quant == "bf16":
                 cmd.append("--bf16-draft")
         else:
-            cmd = [
-                str(self.fork_worker_bin),
-                "--mode",
-                arm,
-                "--model",
-                str(self.model_dir),
-                "--max-context",
-                str(self.max_context),
-            ]
+            cmd = [str(self.fork_worker_bin), "--mode", arm, "--model", str(self.model_dir), "--max-context", str(self.max_context)]
             if arm != "target-only":
                 cmd.extend(["--draft", str(self.draft_dir), "--draft-quant", self.fork_draft_quant])
         if self.force_simd:
@@ -216,35 +200,10 @@ def _run_arm_session(
                 pids = prompt_ids_by_id[cell.prompt_id]
                 for seed in cell.seeds:
                     if not worker.alive:
-                        out.append(
-                            _trial_record(
-                                {
-                                    "ok": False,
-                                    "error": "SkippedAfterWorkerExit",
-                                    "error_detail": f"preceded by {worker.last_error or 'WorkerExited'}",
-                                },
-                                arm=arm,
-                                arm_order=arm_order,
-                                round_idx=round_idx,
-                                cell=cell,
-                                seed=seed,
-                                prompt_ids=pids,
-                                warmup=False,
-                            )
-                        )
+                        fail = {"ok": False, "error": "SkippedAfterWorkerExit", "error_detail": f"preceded by {worker.last_error or 'WorkerExited'}"}
+                        out.append(_trial_record(fail, arm=arm, arm_order=arm_order, round_idx=round_idx, cell=cell, seed=seed, prompt_ids=pids, warmup=False))
                         continue
-                    out.append(
-                        _run_trial(
-                            worker,
-                            arm=arm,
-                            arm_order=arm_order,
-                            round_idx=round_idx,
-                            cell=cell,
-                            seed=seed,
-                            prompt_ids=pids,
-                            warmup=False,
-                        )
-                    )
+                    out.append(_run_trial(worker, arm=arm, arm_order=arm_order, round_idx=round_idx, cell=cell, seed=seed, prompt_ids=pids, warmup=False))
             return out, ready
     except RuntimeError as exc:
         err_msg = str(exc)
@@ -253,18 +212,7 @@ def _run_arm_session(
         for cell in cells:
             pids = prompt_ids_by_id[cell.prompt_id]
             for seed in cell.seeds:
-                out.append(
-                    _trial_record(
-                        fail_resp,
-                        arm=arm,
-                        arm_order=arm_order,
-                        round_idx=round_idx,
-                        cell=cell,
-                        seed=seed,
-                        prompt_ids=pids,
-                        warmup=False,
-                    )
-                )
+                out.append(_trial_record(fail_resp, arm=arm, arm_order=arm_order, round_idx=round_idx, cell=cell, seed=seed, prompt_ids=pids, warmup=False))
         return out, {"ready": False, "error": err_code, "error_detail": runtime.sanitize_text(err_msg)}
 
 
@@ -307,8 +255,20 @@ def _parse_float_list(raw: Optional[str]) -> Optional[List[float]]:
     return [float(x.strip()) for x in raw.split(",") if x.strip()] if raw else None
 
 
-def _parse_int_list(raw: Optional[str]) -> Optional[List[int]]:
-    return [int(x.strip()) for x in raw.split(",") if x.strip()] if raw else None
+def _parse_seed_list(raw: Optional[str]) -> Optional[List[int]]:
+    if not raw:
+        return None
+    out: List[int] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            val = int(tok, 10)
+        except ValueError as exc:
+            raise ValueError(f"invalid integer seed: {tok!r}") from exc
+        out.append(matrix.validate_seed(val))
+    return out
 
 
 def _parse_str_list(raw: Optional[str]) -> Optional[List[str]]:
@@ -316,40 +276,52 @@ def _parse_str_list(raw: Optional[str]) -> Optional[List[str]]:
 
 
 def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
+    # Validate CLI arguments and matrix/seed bounds upfront before acquiring locks or launching builds.
+    try:
+        parsed_seeds = _parse_seed_list(args.seeds)
+        spec = matrix.build_matrix_spec(
+            profile=args.profile,
+            temperatures=_parse_float_list(args.temperatures),
+            prompt_filter=_parse_str_list(args.prompts),
+            seeds=parsed_seeds,
+            repeats=args.repeats,
+            max_tokens=args.max_tokens,
+            conf_thresh=args.conf_thresh,
+            long_reasoning_tokens=args.long_reasoning_tokens,
+            rotation_granularity=args.rotation_granularity,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.mode == "live" and (not args.model or not args.draft):
+        print("ERROR: --model and --draft are required when --mode live", file=sys.stderr)
+        return 2
+
     zig_bin = runtime.resolve_zig_bin(args.zig_bin)
     fork_sha, fork_dirty = runtime.git_info(REPO_ROOT, "HEAD")
-
-    spec = matrix.build_matrix_spec(
-        profile=args.profile,
-        temperatures=_parse_float_list(args.temperatures),
-        prompt_filter=_parse_str_list(args.prompts),
-        seeds=_parse_int_list(args.seeds),
-        repeats=args.repeats,
-        max_tokens=args.max_tokens,
-        conf_thresh=args.conf_thresh,
-        long_reasoning_tokens=args.long_reasoning_tokens,
-        rotation_granularity=args.rotation_granularity,
-    )
-
     lock_path, lock_kind = runtime.resolve_lock_path(args.lock_file)
     upstream_draft_quant = args.draft_quant if args.upstream_draft_quant == "match" else args.upstream_draft_quant
+    hash_full = not args.fast_checkpoint_fingerprint
 
     synth_tmp = None
     try:
-        if args.mode == "synthetic":
-            if args.synth_dir:
-                synth_root = Path(args.synth_dir)
-            else:
-                synth_tmp = tempfile.TemporaryDirectory(prefix="tf-sweep-synth-")
-                synth_root = Path(synth_tmp.name)
-            model_dir, draft_dir = synth.write_synthetic_pair(synth_root)
-        else:
-            if not args.model or not args.draft:
-                raise SystemExit("--model and --draft are required when --mode live")
-            model_dir = Path(args.model)
-            draft_dir = Path(args.draft)
-
         with runtime.ExclusiveAccelLock(lock_path, timeout_s=args.lock_timeout) as lock:
+            if args.mode == "synthetic":
+                if args.synth_dir:
+                    synth_root = Path(args.synth_dir)
+                else:
+                    synth_tmp = tempfile.TemporaryDirectory(prefix="tf-sweep-synth-")
+                    synth_root = Path(synth_tmp.name)
+                try:
+                    model_dir, draft_dir = synth.write_synthetic_pair(synth_root)
+                except FileExistsError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 1
+            else:
+                model_dir = Path(args.model)
+                draft_dir = Path(args.draft)
+
             host_before = runtime.collect_host_snapshot()
             fork_arts = runtime.build_fork_artifacts(REPO_ROOT, zig_bin)
             if args.build_force_simd:
@@ -395,7 +367,9 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                     pr8_result = {"ran": False, "reason": "not requested (pass --check-upstream-pr8-gates)"}
 
                 host_after = runtime.collect_host_snapshot()
-                parity = analysis.evaluate_parity_gates(trials, expected_arms=spec.arms)
+                target_digest = synth.checkpoint_digest(model_dir, hash_full_weights=hash_full)
+                drafter_digest = synth.checkpoint_digest(draft_dir, hash_full_weights=hash_full)
+                ckpt_authoritative = bool(target_digest["authoritative"] and drafter_digest["authoritative"])
                 summary = analysis.aggregate_metrics(trials)
                 payload: Dict[str, Any] = {
                     "schema": 1,
@@ -424,20 +398,22 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                             "upstream_mlx_tf_sha256": up_wt.mlx_tf_sha256,
                             "upstream_sweep_worker_sha256": up_wt.worker_sha256,
                         },
+                        "checkpoint_digest_authoritative": ckpt_authoritative,
                         "checkpoints": {
-                            "target": synth.checkpoint_digest(model_dir, hash_full_weights=args.hash_full_weights),
-                            "drafter": synth.checkpoint_digest(draft_dir, hash_full_weights=args.hash_full_weights),
+                            "target": target_digest,
+                            "drafter": drafter_digest,
                         },
                         "arm_startup": arm_ready,
                         "host_before": host_before,
                         "host_after": host_after,
                     },
                     "prompts": pinned_prompts,
-                    "parity": parity,
+                    "parity": {},
                     "summary": summary,
                     "upstream_pr8_gates": pr8_result,
                     "trials": trials,
                 }
+                payload["parity"] = analysis.validate_receipt(payload)
     finally:
         if synth_tmp is not None:
             synth_tmp.cleanup()
@@ -458,8 +434,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.json_path).read_text(encoding="utf-8"))
-    arms = tuple((payload.get("matrix") or {}).get("arms") or matrix.ARM_ORDER)
-    parity = analysis.evaluate_parity_gates(payload.get("trials") or [], expected_arms=arms)
+    parity = analysis.validate_receipt(payload)
     if args.out_md:
         payload["parity"] = parity
         payload["summary"] = analysis.aggregate_metrics(payload.get("trials") or [])
@@ -467,7 +442,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if not parity["passed"]:
         print(json.dumps(parity, indent=2), file=sys.stderr)
         return 1
-    print(f"OK: {parity['measured_trials']} measured trials across {parity['checked_tuples']} tuples passed all gates.")
+    print(
+        f"OK: {parity['measured_trials']}/{parity['expected_measured_trials']} measured trials "
+        f"across {parity['checked_tuples']} tuples passed all gates (scope={parity['scope']})."
+    )
     return 0
 
 
@@ -476,7 +454,7 @@ def _cmd_upstream_gates(args: argparse.Namespace) -> int:
     lock_path, _ = runtime.resolve_lock_path(args.lock_file)
     with runtime.ExclusiveAccelLock(lock_path, timeout_s=args.lock_timeout):
         with runtime.UpstreamWorktree(
-            REPO_ROOT, args.upstream_ref, zig_bin, keep_worktree=args.keep_worktree
+            REPO_ROOT, args.upstream_ref, zig_bin, keep_worktree=args.keep_worktree, build_worker=False
         ) as up_wt:
             assert up_wt.worktree_dir is not None
             audit = pr8_audit.run_upstream_pr8_audit(
@@ -493,7 +471,11 @@ def _cmd_upstream_gates(args: argparse.Namespace) -> int:
 
 
 def _cmd_synth(args: argparse.Namespace) -> int:
-    target_dir, draft_dir = synth.write_synthetic_pair(Path(args.out_dir))
+    try:
+        target_dir, draft_dir = synth.write_synthetic_pair(Path(args.out_dir))
+    except FileExistsError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps({"target_dir": str(target_dir), "draft_dir": str(draft_dir)}, indent=2))
     return 0
 
@@ -530,7 +512,17 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--conf-thresh", type=float, default=matrix.DEFAULT_CONF_THRESH)
     r.add_argument("--long-reasoning-tokens", type=int, default=0, help="optional 256-512 token --think cell")
     r.add_argument("--rotation-granularity", choices=("round", "cell"), default="round")
-    r.add_argument("--hash-full-weights", action="store_true")
+    r.add_argument(
+        "--hash-full-weights",
+        action="store_true",
+        default=True,
+        help="compute authoritative full-byte SHA-256 checkpoint digests (default)",
+    )
+    r.add_argument(
+        "--fast-checkpoint-fingerprint",
+        action="store_true",
+        help="opt into non-authoritative head/tail 1 MiB shard fingerprinting (flagged in JSON and Markdown reports)",
+    )
     r.add_argument("--check-upstream-pr8-gates", action="store_true")
     r.add_argument("--skip-upstream-contract", action="store_true")
     r.add_argument("--out-json", help="output JSON path")
@@ -559,15 +551,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(raw)
-    if args.cmd == "run":
-        return _cmd_run(args, raw)
-    if args.cmd == "verify":
-        return _cmd_verify(args)
-    if args.cmd == "upstream-gates":
-        return _cmd_upstream_gates(args)
-    if args.cmd == "synth":
-        return _cmd_synth(args)
-    return 2
+    try:
+        with runtime.CancellationGuard():
+            if args.cmd == "run":
+                return _cmd_run(args, raw)
+            if args.cmd == "verify":
+                return _cmd_verify(args)
+            if args.cmd == "upstream-gates":
+                return _cmd_upstream_gates(args)
+            if args.cmd == "synth":
+                return _cmd_synth(args)
+            return 2
+    except runtime.TerminationSignal as exc:
+        return 128 + exc.signum
 
 
 if __name__ == "__main__":

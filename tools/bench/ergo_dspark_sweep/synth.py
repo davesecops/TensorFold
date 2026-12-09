@@ -1,11 +1,17 @@
 """Deterministic synthetic Ergo + Ergo-dspark checkpoint writer and auditable checkpoint digester."""
+import contextlib
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
-from typing import Dict, List, Sequence, Tuple
+import tempfile
+from typing import Dict, Iterator, List, Sequence, Tuple
 
-_FULL_HASH_MAX_BYTES = 64 * 1024 * 1024  # Hash entire file when <= 64 MiB; header+size manifest for huge shards.
+_FULL_HASH_MAX_BYTES = 64 * 1024 * 1024  # Only used when fast non-authoritative fingerprinting is explicitly requested.
+_HASH_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 def _f32_to_bf16_u16(val: float) -> int:
@@ -184,12 +190,59 @@ def write_synthetic_dspark_drafter(dir_path: Path, sliding_window: int = 128) ->
     _write_safetensors(dir_path / "model.safetensors", tensors)
 
 
+def _path_occupied(path: Path) -> bool:
+    """Return True if path exists as any filesystem entry, including a dangling symlink."""
+    return path.exists() or path.is_symlink()
+
+
+@contextlib.contextmanager
+def _destination_publish_lock(root_dir: Path) -> Iterator[None]:
+    """Serialize synthetic checkpoint publication per resolved destination without leaving dotfiles in root_dir."""
+    key = hashlib.sha256(str(root_dir.resolve()).encode("utf-8")).hexdigest()[:24]
+    lock_path = Path(tempfile.gettempdir()) / f"tf-ergo-synth-{key}.lock"
+    with lock_path.open("a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _check_pair_destinations_free(target_dir: Path, drafter_dir: Path) -> None:
+    """Fail closed before touching disk if either synthetic checkpoint destination already exists."""
+    occupied = [str(p) for p in (target_dir, drafter_dir) if _path_occupied(p)]
+    if occupied:
+        raise FileExistsError(f"refusing to overwrite existing synthetic checkpoint destination(s): {', '.join(occupied)}")
+
+
 def write_synthetic_pair(root_dir: Path) -> Tuple[Path, Path]:
-    """Write both synthetic Ergo target and DSpark drafter directories under root_dir."""
+    """Atomically stage and publish both synthetic checkpoints after verifying both destinations are free."""
+    root_dir = Path(root_dir)
     target_dir = root_dir / "ergo_target"
     drafter_dir = root_dir / "ergo_dspark"
-    write_synthetic_ergo_target(target_dir)
-    write_synthetic_dspark_drafter(drafter_dir)
+    with _destination_publish_lock(root_dir):
+        _check_pair_destinations_free(target_dir, drafter_dir)
+        root_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".synth-staging-", dir=str(root_dir)))
+        staged_target = staging / "ergo_target"
+        staged_drafter = staging / "ergo_dspark"
+        target_published = False
+        try:
+            write_synthetic_ergo_target(staged_target)
+            write_synthetic_dspark_drafter(staged_drafter)
+            _check_pair_destinations_free(target_dir, drafter_dir)
+            os.rename(staged_target, target_dir)
+            target_published = True
+            os.rename(staged_drafter, drafter_dir)
+        except BaseException:
+            if target_published and _path_occupied(target_dir):
+                try:
+                    os.rename(target_dir, staged_target)
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     return target_dir, drafter_dir
 
 
@@ -197,13 +250,13 @@ def file_sha256(path: Path) -> str:
     """Stream-compute full SHA-256 hex digest of a file."""
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        for chunk in iter(lambda: fh.read(_HASH_CHUNK_BYTES), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def checkpoint_digest(dir_path: Path, *, hash_full_weights: bool = False) -> Dict[str, object]:
-    """Compute a fast, deterministic checkpoint provenance digest covering configs and shard metadata/bytes."""
+def checkpoint_digest(dir_path: Path, *, hash_full_weights: bool = True) -> Dict[str, object]:
+    """Compute an authoritative full-byte SHA-256 checkpoint digest (or explicit non-authoritative fast fingerprint)."""
     entries = []
     manifest_h = hashlib.sha256()
     total_bytes = 0
@@ -214,7 +267,7 @@ def checkpoint_digest(dir_path: Path, *, hash_full_weights: bool = False) -> Dic
             digest = file_sha256(child)
             mode = "full_sha256"
         else:
-            # For multi-GiB shards, hash header + first/last 1 MiB + exact byte length for fast provenance.
+            # Opt-in non-authoritative fast fingerprint for multi-GiB shards (head/tail 1 MiB + byte length).
             sh = hashlib.sha256()
             sh.update(str(size).encode("ascii"))
             with child.open("rb") as fh:
@@ -227,8 +280,14 @@ def checkpoint_digest(dir_path: Path, *, hash_full_weights: bool = False) -> Dic
             mode = "header_tail_size_sha256"
         entries.append({"name": child.name, "size_bytes": size, "mode": mode, "sha256": digest})
         manifest_h.update(f"{child.name}:{size}:{mode}:{digest}\n".encode("utf-8"))
+    all_full = all(e["mode"] == "full_sha256" for e in entries)
+    authoritative = bool(all_full)
+    digest_mode = "full_sha256" if authoritative else "sampled_head_tail_non_authoritative"
     return {
         "manifest_sha256": manifest_h.hexdigest(),
+        "authoritative": authoritative,
+        "digest_mode": digest_mode,
+        "requested_fast_fingerprint": not hash_full_weights,
         "file_count": len(entries),
         "total_bytes": total_bytes,
         "files": entries,

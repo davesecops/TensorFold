@@ -91,20 +91,32 @@ fn appendU32Array(a: std.mem.Allocator, out: *std.ArrayList(u8), vals: []const u
     try out.append(a, ']');
 }
 
-fn jsonF32(obj: std.json.ObjectMap, key: []const u8, def: f32) f32 {
+fn parseOptF32(obj: std.json.ObjectMap, key: []const u8, def: f32) !f32 {
+    const v = obj.get(key) orelse return def;
+    const f: f32 = switch (v) {
+        .number_string => |s| std.fmt.parseFloat(f32, s) catch return error.InvalidFloat,
+        .float => |fl| @floatCast(fl),
+        .integer => |i| @floatFromInt(i),
+        else => return error.InvalidFloat,
+    };
+    if (!std.math.isFinite(f)) return error.InvalidFloat;
+    return f;
+}
+
+fn parseOptU64(obj: std.json.ObjectMap, key: []const u8, def: u64) !u64 {
     const v = obj.get(key) orelse return def;
     return switch (v) {
-        .float => |f| @floatCast(f),
-        .integer => |i| @floatFromInt(i),
-        else => def,
+        .number_string => |s| std.fmt.parseUnsigned(u64, s, 10) catch return error.InvalidUnsignedInt,
+        .integer => |i| if (i >= 0) @intCast(i) else return error.InvalidUnsignedInt,
+        else => return error.InvalidUnsignedInt,
     };
 }
 
-fn jsonU64(obj: std.json.ObjectMap, key: []const u8, def: u64) u64 {
-    const v = obj.get(key) orelse return def;
+fn parseU32Item(v: std.json.Value) !u32 {
     return switch (v) {
-        .integer => |i| if (i >= 0) @intCast(i) else def,
-        else => def,
+        .number_string => |s| std.fmt.parseUnsigned(u32, s, 10) catch return error.InvalidTokenId,
+        .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else return error.InvalidTokenId,
+        else => return error.InvalidTokenId,
     };
 }
 
@@ -318,7 +330,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }) {
         if (line_buf.items.len == 0) continue;
-        const parsed = std.json.parseFromSlice(std.json.Value, a, line_buf.items, .{}) catch |err| {
+        const parsed = std.json.parseFromSlice(std.json.Value, a, line_buf.items, .{ .parse_numbers = false }) catch |err| {
             emitErrJson(a, "ok", err);
             continue;
         };
@@ -359,11 +371,15 @@ pub fn main(init: std.process.Init) !u8 {
         defer a.free(prompt_ids);
         var bad_id = false;
         for (pids_val.array.items, 0..) |it, idx| {
-            if (it != .integer or it.integer < 0 or @as(usize, @intCast(it.integer)) >= m.c.vocab_size) {
+            const tid = parseU32Item(it) catch {
+                bad_id = true;
+                break;
+            };
+            if (tid >= m.c.vocab_size) {
                 bad_id = true;
                 break;
             }
-            prompt_ids[idx] = @intCast(it.integer);
+            prompt_ids[idx] = tid;
         }
         if (bad_id) {
             emitErrJson(a, "ok", error.InvalidTokenId);
@@ -374,22 +390,56 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         }
 
-        const req_max: usize = @intCast(jsonU64(obj, "max_tokens", 128));
+        const raw_max = parseOptU64(obj, "max_tokens", 128) catch {
+            emitErrJson(a, "ok", error.InvalidMaxTokens);
+            continue;
+        };
+        if (raw_max > std.math.maxInt(usize)) {
+            emitErrJson(a, "ok", error.InvalidMaxTokens);
+            continue;
+        }
+        const req_max: usize = @intCast(raw_max);
         const max_toks = @min(req_max, @as(usize, m.max_context) - prompt_ids.len);
         const stop_on_eos = jsonBool(obj, "stop_on_eos", true);
-        const conf_thresh = jsonF32(obj, "conf_thresh", 0.0);
-        if (!std.math.isFinite(conf_thresh) or conf_thresh < 0.0 or conf_thresh > 1.0) {
+        const conf_thresh = parseOptF32(obj, "conf_thresh", 0.0) catch {
+            emitErrJson(a, "ok", error.InvalidConfThresh);
+            continue;
+        };
+        if (conf_thresh < 0.0 or conf_thresh > 1.0) {
             emitErrJson(a, "ok", error.InvalidConfThresh);
             continue;
         }
-        const raw_top_k = jsonU64(obj, "top_k", 0);
-        const top_k: u32 = @intCast(@min(raw_top_k, std.math.maxInt(u32)));
+        const raw_top_k = parseOptU64(obj, "top_k", 0) catch {
+            emitErrJson(a, "ok", error.InvalidTopK);
+            continue;
+        };
+        if (raw_top_k > std.math.maxInt(u32)) {
+            emitErrJson(a, "ok", error.InvalidTopK);
+            continue;
+        }
+        const top_k: u32 = @intCast(raw_top_k);
+        const temperature = parseOptF32(obj, "temperature", 0.0) catch {
+            emitErrJson(a, "ok", error.InvalidTemperature);
+            continue;
+        };
+        const top_p = parseOptF32(obj, "top_p", 1.0) catch {
+            emitErrJson(a, "ok", error.InvalidTopP);
+            continue;
+        };
+        const min_p = parseOptF32(obj, "min_p", 0.0) catch {
+            emitErrJson(a, "ok", error.InvalidMinP);
+            continue;
+        };
+        const seed = parseOptU64(obj, "seed", 42) catch {
+            emitErrJson(a, "ok", error.InvalidSeed);
+            continue;
+        };
         const sp = samp_mod.SamplingParams{
-            .temperature = jsonF32(obj, "temperature", 0.0),
-            .top_p = jsonF32(obj, "top_p", 1.0),
+            .temperature = temperature,
+            .top_p = top_p,
             .top_k = top_k,
-            .min_p = jsonF32(obj, "min_p", 0.0),
-            .seed = jsonU64(obj, "seed", 42),
+            .min_p = min_p,
+            .seed = seed,
         };
 
         var out_ids: std.ArrayList(u32) = .empty;
@@ -467,8 +517,9 @@ pub fn main(init: std.process.Init) !u8 {
         defer resp.deinit(a);
         const head = try std.fmt.allocPrint(
             a,
-            "{{\"ok\":true,\"prompt_tokens\":{d},\"completion_tokens\":{d},\"rounds\":{d},\"drafts_accepted\":{d},\"drafts_proposed\":{d},\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"wall_ms\":{d:.4},\"tok_per_sec\":{d:.4},\"e2e_tok_per_sec\":{d:.4},\"token_sha256\":\"{s}\"",
+            "{{\"ok\":true,\"seed\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"rounds\":{d},\"drafts_accepted\":{d},\"drafts_proposed\":{d},\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"wall_ms\":{d:.4},\"tok_per_sec\":{d:.4},\"e2e_tok_per_sec\":{d:.4},\"token_sha256\":\"{s}\"",
             .{
+                sp.seed,
                 prompt_ids.len,
                 stats.tokens_generated,
                 stats.rounds,

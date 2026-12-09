@@ -123,9 +123,9 @@ def _trial(
         "wall_ms": wall_ms,
         "tok_per_sec": (n / (decode_ms / 1000.0)) if decode_ms > 0 else 0.0,
         "e2e_tok_per_sec": (n / (wall_ms / 1000.0)) if wall_ms > 0 else 0.0,
-        "draft_ms": None if arm in ("target-only", "upstream-6322") else draft_ms,
-        "verify_ms": None if arm in ("target-only", "upstream-6322") else verify_ms,
-        "ingest_ms": None if arm in ("target-only", "upstream-6322") else ingest_ms,
+        "draft_ms": None if arm == "target-only" else draft_ms,
+        "verify_ms": None if arm == "target-only" else verify_ms,
+        "ingest_ms": None if arm == "target-only" else ingest_ms,
     }
 
 
@@ -259,9 +259,12 @@ class AnalysisTests(unittest.TestCase):
         f_crn = cell["arms"]["fork-crn"]
         self.assertAlmostEqual(f_crn["deltas"]["vs_fork_argmax"]["e2e_tok_per_sec_delta"], 10.0, places=3)
         self.assertAlmostEqual(f_crn["deltas"]["vs_fork_argmax"]["e2e_tok_per_sec_pct"], 25.0, places=2)
-        # upstream-6322 has null phase timings, preserved cleanly as None
+        # target-only phases stay inapplicable (None), while upstream-6322 reports per-round phase timings.
+        self.assertIsNone(t_only["draft_ms_per_round"])
         up = cell["arms"]["upstream-6322"]
-        self.assertIsNone(up["draft_ms_per_round"])
+        self.assertAlmostEqual(up["draft_ms_per_round"]["median"], 2.0, places=4)
+        self.assertAlmostEqual(up["verify_ms_per_round"]["median"], 15.0, places=4)
+        self.assertAlmostEqual(up["ingest_ms_per_round"]["median"], 1.0, places=4)
 
     def test_markdown_report_contains_provenance_parity_and_metrics_tables(self):
         trials = self._passing_trials()
@@ -372,7 +375,7 @@ class RuntimeTests(unittest.TestCase):
     def test_pr8_upstream_gate_classifier_flags_known_failure_signatures(self):
         test_log = (
             "zig/src/families/uocr/serve.zig:12: error: cannot zero initialize non-nullable pointer\n"
-            "error: PairPeerSilent\n"
+            "zig/src/core/pair.zig:286: error: pair rank 0: the peer's beat stopped (PairPeerSilent)\n"
         )
         contract_log = (
             "program_source:319:47: error: reference type must have explicit address space qualifier\n"
@@ -401,7 +404,7 @@ class RuntimeTests(unittest.TestCase):
             contract_output="error: DFlash2MetalBits\n",
         )
         by_id = {it["id"]: it for it in items}
-        self.assertEqual(by_id["bf16_round_lfm3_shims"]["status"], "unreached_due_to_earlier_failure")
+        self.assertEqual(by_id["bf16_round_lfm3_shims"]["status"], "undetermined")
 
     def test_greedy_divergence_detects_prefix_match_on_shorter_receipt_cell(self):
         trials = []
