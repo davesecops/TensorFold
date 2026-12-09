@@ -561,6 +561,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (wanted(o, "sensenova")) try sn_lin.rowCountInvariant();
         try inkling2_suites.slidingZeroUlp(o.seed, o.only);
         try mlx_tf_tfq5.repeatTiles(o.seed);
+        try mlx_tf_tfq5_moe.verifyPreciseRsqrt();
     }
     const t1 = std.Io.Clock.awake.now(init.io);
     var lim: usize = 0;

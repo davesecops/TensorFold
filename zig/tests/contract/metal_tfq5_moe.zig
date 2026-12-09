@@ -414,13 +414,14 @@ pub fn reproActInClamp(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queu
 
 pub const Suite = struct {
     a: std.mem.Allocator,
+    device: mtl.Device,
     pipe_down: ?mtl.Pipeline = null,
     pipe_comb: ?mtl.Pipeline = null,
     probes: std.ArrayList(*Probe) = .empty,
 
     pub fn create(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, kernels: *std.ArrayList(g.Kernel), only: ?[]const u8) !*Suite {
         const s = try a.create(Suite);
-        s.* = .{ .a = a };
+        s.* = .{ .a = a, .device = device };
         errdefer s.destroy();
         const Entry = struct { kind: Kind, mut: Mutation };
         const entries = [_]Entry{
@@ -447,6 +448,66 @@ pub const Suite = struct {
             try contract.register(a, &s.probes, kernels, p, p.kernel());
         }
         return s;
+    }
+
+    /// Deterministic seed-15/29 regression at 2x8192x256 proving precise::rsqrt matches split and fast rsqrt diverges.
+    pub fn verifyPreciseRsqrt(self: *Suite) !void {
+        const p: *Probe = for (self.probes.items) |cand| {
+            if (cand.kind == .uniform and cand.mut == .none) break cand;
+        } else return;
+        defer p.drop();
+
+        const sp = specFor(.uniform, .none);
+        const list = try c.shapes(self.a, sp);
+        defer self.a.free(list);
+        const target = c.Shape{ .rows = 2, .n = 8192, .k = 256 };
+        const si: usize = for (list, 0..) |sh, idx| {
+            if (std.meta.eql(sh, target)) break idx;
+        } else return error.PreciseRsqrtShapeMissing;
+
+        const pinned_seeds = [_]u64{ 15, 29 };
+        var splits: [pinned_seeds.len][]u8 = undefined;
+        var saved: usize = 0;
+        defer for (splits[0..saved]) |sb| self.a.free(sb);
+        for (pinned_seeds, 0..) |base_seed, ci| {
+            const case_seed = g.inputSeed(base_seed, sp.name, null) + si;
+            if (!try p.prepare(target, .random, case_seed)) return error.PreciseRsqrtRefused;
+            try p.run();
+            const fused = try self.a.dupe(u8, try p.rig.outputBytes());
+            defer self.a.free(fused);
+            const split = try p.replaced();
+            if (!std.mem.eql(u8, fused, split)) {
+                const at = std.mem.indexOfDiff(u8, fused, split).?;
+                std.debug.print("FAIL precise-rsqrt tfq5_moe_down_rmsnorm_sum_bf16: seed {d} at 2x8192x256 differs at byte {d}\n", .{ base_seed, at });
+                return error.PreciseRsqrtMismatch;
+            }
+            splits[ci] = try self.a.dupe(u8, split);
+            saved += 1;
+        }
+
+        const fast_needle = "tg_inv_rms[0] = precise::rsqrt(total_sq / float(H) + P.eps);";
+        const fast_repl = "tg_inv_rms[0] = rsqrt(total_sq / float(H) + P.eps);";
+        if (std.mem.indexOf(u8, mlx_k.tfq5, fast_needle) == null) return error.ControlEditMissing;
+        const fast_src = try std.mem.replaceOwned(u8, self.a, mlx_k.tfq5, fast_needle, fast_repl);
+        defer self.a.free(fast_src);
+        const fast_pipe = try rig_.pipelineWith(self.device, fast_src, "tfq5_moe_down_rmsnorm_sum_bf16", tfq5_opts);
+        defer fast_pipe.deinit();
+
+        const saved_pipe = p.pipe;
+        p.pipe = fast_pipe;
+        defer p.pipe = saved_pipe;
+        var control_diffs: [pinned_seeds.len]usize = undefined;
+        for (pinned_seeds, 0..) |base_seed, ci| {
+            const case_seed = g.inputSeed(base_seed, sp.name, null) + si;
+            if (!try p.prepare(target, .random, case_seed)) return error.PreciseRsqrtRefused;
+            try p.run();
+            const fast_out = try p.rig.outputBytes();
+            control_diffs[ci] = std.mem.indexOfDiff(u8, fast_out, splits[ci]) orelse {
+                std.debug.print("FAIL precise-rsqrt control tfq5_moe_down_rmsnorm_sum_bf16: fast rsqrt did not diverge on seed {d}\n", .{base_seed});
+                return error.PreciseRsqrtControlMissed;
+            };
+        }
+        std.debug.print("PASS precise-rsqrt tfq5_moe_down_rmsnorm_sum_bf16: bit-equal at 2x8192x256 for seeds 15 and 29 (fast-rsqrt control diverges at bytes {d} and {d})\n", .{ control_diffs[0], control_diffs[1] });
     }
 
     pub fn destroy(self: *Suite) void {
