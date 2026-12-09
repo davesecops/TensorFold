@@ -535,6 +535,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer ergo_dspark.destroy();
     const mlx_tf_tfq5 = try @import("metal_tfq5_gemm.zig").Suite.create(a, device, queue, &kernels, o.only);
     defer mlx_tf_tfq5.destroy();
+    const mlx_tf_tfq5_moe = try @import("metal_tfq5_moe.zig").Suite.create(a, device, queue, &kernels, o.only);
+    defer mlx_tf_tfq5_moe.destroy();
     try @import("metal_selection.zig").validate(o.only, kernels.items);
     var t: g.Tally = .{};
     const t0 = std.Io.Clock.awake.now(init.io);
@@ -550,6 +552,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (wanted(o, "sensenova")) try sn_lin.rowCountInvariant();
         try inkling2_suites.slidingZeroUlp(o.seed, o.only);
         try mlx_tf_tfq5.repeatTiles(o.seed);
+        try mlx_tf_tfq5_moe.splitParityAndRepeat(o.seed);
     }
     const t1 = std.Io.Clock.awake.now(init.io);
     var lim: usize = 0;
