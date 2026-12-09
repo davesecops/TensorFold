@@ -27,7 +27,7 @@ const ErgoExpertCombineParams = extern struct {
     eps: f32,
 };
 
-pub const Kind = enum { uniform, mixed };
+pub const Kind = enum { uniform, mixed, act_in_clamp };
 
 pub const Mutation = enum {
     none,
@@ -105,10 +105,16 @@ const Inputs = struct {
     }
 };
 
+const act_clamp_served = [_]c.Shape{
+    .{ .rows = 2, .n = 256, .k = 256 },
+    .{ .rows = 2, .n = 256, .k = 4096 },
+};
+
 fn cfgFor(kind: Kind) ref.Config {
     return switch (kind) {
-        .uniform => .{ .top_k = 4, .n_experts = 6, .is_mixed = false, .add_res = false, .rate_x2 = 6 },
-        .mixed => .{ .top_k = 8, .n_experts = 10, .is_mixed = true, .add_res = true, .rate_x2 = 0 },
+        .uniform => .{ .top_k = 4, .n_experts = 8, .is_mixed = false, .add_res = false, .rate_x2 = 6 },
+        .mixed => .{ .top_k = 8, .n_experts = 12, .is_mixed = true, .add_res = true, .rate_x2 = 0 },
+        .act_in_clamp => .{ .top_k = 2, .n_experts = 4, .is_mixed = false, .add_res = false, .rate_x2 = 6, .plant_act_nan = true },
     };
 }
 
@@ -125,6 +131,7 @@ fn specFor(kind: Kind, mut: Mutation) c.Spec {
             .drop_add_res => "control: metal mlx_tf tfq5 mixed tfq5_moe_down_rmsnorm_sum_bf16 drops add_res",
             else => unreachable,
         },
+        .act_in_clamp => "metal mlx_tf tfq5 act_in clamp tfq5_moe_down_rmsnorm_sum_bf16",
     };
     return .{
         .name = name,
@@ -135,8 +142,12 @@ fn specFor(kind: Kind, mut: Mutation) c.Spec {
         .out = .bf16,
         .in_place = (kind == .mixed),
         .tiles = moe_tiles,
-        .served = &moe_served,
+        .served = if (kind == .act_in_clamp) &act_clamp_served else &moe_served,
         .sums = .{ .f16 = 100, .bf16 = 100, .exact = true },
+        .known = if (kind == .act_in_clamp) .{
+            .gate = .nonfinite,
+            .finding = "tfq5_rowblk_dot_fused clamp(vx, -65504, 65504) drops NaN in ACT_IN to a finite half",
+        } else null,
     };
 }
 
@@ -268,8 +279,6 @@ pub const Probe = struct {
     }
 
     pub fn bounds(self: *Probe, _: []const f64, _: []const f64, allow: []f64) !void {
-        const d = self.data.?;
-        if (d.fill == .stress) return;
         const tb = self.tie_buf orelse return;
         if (tb.len != allow.len) return error.InvalidErrorBound;
         for (allow, tb) |*a, t| a.* += t;
@@ -297,6 +306,7 @@ pub const Suite = struct {
             .{ .kind = .uniform, .mut = .drop_cross_lane_rms },
             .{ .kind = .mixed, .mut = .none },
             .{ .kind = .mixed, .mut = .drop_add_res },
+            .{ .kind = .act_in_clamp, .mut = .none },
         };
         for (entries) |en| {
             const sp = specFor(en.kind, en.mut);

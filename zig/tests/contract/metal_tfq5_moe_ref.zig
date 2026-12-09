@@ -49,6 +49,7 @@ pub const Config = struct {
     is_mixed: bool,
     add_res: bool,
     rate_x2: u32 = 6,
+    plant_act_nan: bool = false,
 };
 
 pub const Data = struct {
@@ -253,17 +254,38 @@ pub const Data = struct {
         }
 
         if (self.fill == .nonfinite) {
-            if (self.shape.rows < 5 or e_cnt < self.cfg.top_k + 2) return error.NonfiniteConfigShort;
-            // Reserve expert 0 for row 0 and expert 1 for row 1 so rows 2..N stay isolated.
+            if (self.cfg.plant_act_nan) {
+                if (self.shape.rows < 5) return error.NonfiniteConfigShort;
+                // Plant NaN in row 0 slot 0 ACT_IN to expose tfq5_rowblk_dot_fused clamp NaN-drop.
+                self.act_in[0] = c.toBf16(std.math.nan(f32));
+                return;
+            }
+            if (self.shape.rows < 5 or e_cnt < self.cfg.top_k + 4) return error.NonfiniteConfigShort;
+            // Isolate experts 0..3 to rows 0..2 so rows 3..N remain clean.
             for (0..self.shape.rows) |r| {
                 for (0..self.cfg.top_k) |slot| {
-                    const base_e = 2 + ((r + slot) % (e_cnt - 2));
-                    self.expert_inds[r * self.cfg.top_k + slot] = if (r == 0 and slot == 0) 0 else if (r == 1 and slot == 0) 1 else @intCast(base_e);
+                    const base_e = 4 + ((r + slot) % (e_cnt - 4));
+                    self.expert_inds[r * self.cfg.top_k + slot] = if (r == 0 and slot == 0)
+                        0
+                    else if (r == 1 and slot == 0)
+                        1
+                    else if (r == 2 and slot == 0)
+                        2
+                    else if (r == 2 and slot == 1)
+                        3
+                    else
+                        @intCast(base_e);
                 }
             }
             const y_e1 = try self.a.alloc(f64, self.shape.n);
             defer self.a.free(y_e1);
-            try self.evalRowSlotY(1, 0, y_e1, null, null);
+            try self.evalRowSlotY(1, 0, y_e1, null, null, null);
+            const y_e2 = try self.a.alloc(f64, self.shape.n);
+            defer self.a.free(y_e2);
+            try self.evalRowSlotY(2, 0, y_e2, null, null, null);
+            const y_e3 = try self.a.alloc(f64, self.shape.n);
+            defer self.a.free(y_e3);
+            try self.evalRowSlotY(2, 1, y_e3, null, null, null);
 
             // Plant NaN in expert 0 rb=0 scale to test NaN through dot/FWHT/y_tmp/rms/OUT.
             self.scales[self.descs[0].sc_off] = f64ToF16Bits(std.math.nan(f64));
@@ -281,10 +303,24 @@ pub const Data = struct {
                 }
             }
             if (planted < targets.len) return error.NonfinitePlantShort;
+
+            // Plant cancelling (+Inf) + (-Inf) across row 2 slots 0 and 1 to verify NaN in acc_buf.
+            var planted_pair = false;
+            for (0..self.shape.n) |col| {
+                if (@abs(y_e2[col]) > 0.05 and @abs(y_e3[col]) > 0.05) {
+                    const s2: f32 = if (y_e2[col] >= 0.0) std.math.inf(f32) else -std.math.inf(f32);
+                    const s3: f32 = if (y_e3[col] >= 0.0) -std.math.inf(f32) else std.math.inf(f32);
+                    self.norm_scales[2 * self.shape.n + col] = c.toBf16(s2);
+                    self.norm_scales[3 * self.shape.n + col] = c.toBf16(s3);
+                    planted_pair = true;
+                    break;
+                }
+            }
+            if (!planted_pair) return error.NonfinitePlantShort;
             if (self.cfg.add_res) {
-                self.out_init[2 * self.shape.n + 0] = c.toBf16(std.math.nan(f32));
-                self.out_init[2 * self.shape.n + 1] = c.toBf16(std.math.inf(f32));
-                self.out_init[2 * self.shape.n + 2] = c.toBf16(-std.math.inf(f32));
+                self.out_init[3 * self.shape.n + 0] = c.toBf16(std.math.nan(f32));
+                self.out_init[3 * self.shape.n + 1] = c.toBf16(std.math.inf(f32));
+                self.out_init[3 * self.shape.n + 2] = c.toBf16(-std.math.inf(f32));
             }
         }
     }
@@ -307,17 +343,22 @@ pub const Data = struct {
             fwht128_64(&vx);
             const err_x = fwht_eps * abs_in * inv_sqrt_128;
             for (0..128) |j| {
-                x_rot[bc * 128 + j] = f64RoundF16(std.math.clamp(vx[j], -fp16_max, fp16_max));
+                const clamped = if (std.math.isNan(vx[j])) std.math.nan(f64) else std.math.clamp(vx[j], -fp16_max, fp16_max);
+                x_rot[bc * 128 + j] = f64RoundF16(clamped);
                 if (dx_rot) |dx| {
-                    const lo = f64RoundF16(std.math.clamp(vx[j] - err_x, -fp16_max, fp16_max));
-                    const hi = f64RoundF16(std.math.clamp(vx[j] + err_x, -fp16_max, fp16_max));
-                    dx[bc * 128 + j] = @abs(hi - lo);
+                    if (std.math.isNan(vx[j])) {
+                        dx[bc * 128 + j] = 0.0;
+                    } else {
+                        const lo = f64RoundF16(std.math.clamp(vx[j] - err_x, -fp16_max, fp16_max));
+                        const hi = f64RoundF16(std.math.clamp(vx[j] + err_x, -fp16_max, fp16_max));
+                        dx[bc * 128 + j] = @abs(hi - lo);
+                    }
                 }
             }
         }
     }
 
-    fn evalRowSlotY(self: Data, row: usize, slot: usize, y_out: []f64, mag_out: ?[]f64, tie_out: ?[]f64) !void {
+    fn evalRowSlotY(self: Data, row: usize, slot: usize, y_out: []f64, mag_out: ?[]f64, tie_out: ?[]f64, fwht_mag_out: ?[]f64) !void {
         const H = self.shape.n;
         const orig_k = self.shape.k;
         const n_rb = self.n_pad / 128;
@@ -371,6 +412,8 @@ pub const Data = struct {
                 }
             }
 
+            var sum_fwht: f64 = 0.0;
+            for (0..128) |ir| sum_fwht += @abs(y_rot[ir]);
             fwht128_64(&y_rot);
             var sum_m: f64 = 0.0;
             var sum_t: f64 = 0.0;
@@ -385,6 +428,7 @@ pub const Data = struct {
                 y_out[col] = y_rot[j] * sv_v;
                 if (mag_out) |mo| mo[col] = sum_m * inv_sqrt_128 * @abs(sv_v);
                 if (tie_out) |to| to[col] = sum_t * inv_sqrt_128 * @abs(sv_v);
+                if (fwht_mag_out) |fm| fm[col] = sum_fwht * inv_sqrt_128 * @abs(sv_v);
             }
         }
     }
@@ -402,6 +446,9 @@ pub const Data = struct {
         defer self.a.free(y_mag);
         const y_tie = try self.a.alloc(f64, H);
         defer self.a.free(y_tie);
+        const y_fwht = try self.a.alloc(f64, H);
+        defer self.a.free(y_fwht);
+        const gamma_fwht = c.gamma(10.0, u_f32);
 
         for (0..self.shape.rows) |r| {
             const row_off = r * H;
@@ -413,7 +460,7 @@ pub const Data = struct {
             for (0..self.cfg.top_k) |slot| {
                 const e = self.expert_inds[r * self.cfg.top_k + slot];
                 const wk: f64 = self.expert_weights[r * self.cfg.top_k + slot];
-                try self.evalRowSlotY(r, slot, y_tmp, y_mag, y_tie);
+                try self.evalRowSlotY(r, slot, y_tmp, y_mag, y_tie, y_fwht);
 
                 var total_sq: f64 = 0.0;
                 var d_sq: f64 = 0.0;
@@ -421,7 +468,10 @@ pub const Data = struct {
                     const yv = y_tmp[col];
                     total_sq += yv * yv;
                     if (std.math.isFinite(yv)) {
-                        const err_y = gamma_dot * y_mag[col] + y_tie[col];
+                        const err_y = if (self.fill == .stress)
+                            gamma_fwht * y_fwht[col]
+                        else
+                            gamma_dot * y_mag[col] + y_tie[col];
                         d_sq += 2.0 * @abs(yv) * err_y + err_y * err_y;
                     }
                 }
@@ -441,7 +491,10 @@ pub const Data = struct {
                     mag[row_off + col] += @abs(wk * yn_bf);
                     if (tie_out) |to| {
                         if (std.math.isFinite(yn_raw) and std.math.isFinite(inv_lo) and std.math.isFinite(inv_hi)) {
-                            const err_y = gamma_dot * y_mag[col] + y_tie[col];
+                            const err_y = if (self.fill == .stress)
+                                gamma_fwht * y_fwht[col]
+                            else
+                                gamma_dot * y_mag[col] + y_tie[col];
                             const c0 = (yv - err_y) * inv_lo * es;
                             const c1 = (yv - err_y) * inv_hi * es;
                             const c2 = (yv + err_y) * inv_lo * es;
