@@ -14,13 +14,18 @@ const nowMs = model_mod.nowMs;
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 
+const max_line_bytes: usize = 4 * 1024 * 1024;
 const ArmMode = enum { target_only, fork_argmax, fork_crn };
 
 fn writeAllStdout(bytes: []const u8) void {
     var off: usize = 0;
     while (off < bytes.len) {
         const n = write(1, bytes.ptr + off, bytes.len - off);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
         off += @intCast(n);
     }
 }
@@ -30,9 +35,16 @@ fn readLineStdin(a: std.mem.Allocator, out: *std.ArrayList(u8)) !bool {
     var ch: [1]u8 = undefined;
     while (true) {
         const n = read(0, &ch, 1);
-        if (n <= 0) return out.items.len > 0;
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return out.items.len > 0;
+        }
+        if (n == 0) return out.items.len > 0;
         if (ch[0] == '\n') return true;
-        if (ch[0] != '\r') try out.append(a, ch[0]);
+        if (ch[0] != '\r') {
+            if (out.items.len >= max_line_bytes) return error.LineTooLong;
+            try out.append(a, ch[0]);
+        }
     }
 }
 
@@ -114,6 +126,40 @@ fn parseMode(s: []const u8) !ArmMode {
     return error.InvalidArmMode;
 }
 
+fn handleTokenize(a: std.mem.Allocator, tok: *Tokenizer, obj: std.json.ObjectMap) !void {
+    const p_val = obj.get("prompt") orelse {
+        emitErrJson(a, "ok", error.MissingPrompt);
+        return;
+    };
+    if (p_val != .string) {
+        emitErrJson(a, "ok", error.InvalidPrompt);
+        return;
+    }
+    const use_chat = jsonBool(obj, "use_chat", true);
+    const think = jsonBool(obj, "think", false);
+    const text = if (use_chat)
+        (tok.formatChat(a, p_val.string, think) catch |err| {
+            emitErrJson(a, "ok", err);
+            return;
+        })
+    else
+        try a.dupe(u8, p_val.string);
+    defer a.free(text);
+    const ids = tok.encode(a, text) catch |err| {
+        emitErrJson(a, "ok", err);
+        return;
+    };
+    defer a.free(ids);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a, "{\"ok\":true,\"prompt_token_ids\":");
+    try appendU32Array(a, &out, ids);
+    const tail = try std.fmt.allocPrint(a, ",\"prompt_tokens\":{d}}}\n", .{ids.len});
+    defer a.free(tail);
+    try out.appendSlice(a, tail);
+    writeAllStdout(out.items);
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const a = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -124,42 +170,98 @@ pub fn main(init: std.process.Init) !u8 {
     var draft_quant: ergo_dspark_mod.DraftQuant = .bf16;
     var max_context: u32 = 8192;
     var force_simd = false;
+    var tokenize_only = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--mode") and i + 1 < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--mode")) {
+            if (i + 1 >= args.len) return 2;
             i += 1;
             mode = parseMode(args[i]) catch {
                 std.debug.print("Error: invalid --mode '{s}'\n", .{args[i]});
                 return 2;
             };
-        } else if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            if (i + 1 >= args.len) return 2;
             i += 1;
             model_dir = args[i];
-        } else if (std.mem.eql(u8, args[i], "--draft") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--draft")) {
+            if (i + 1 >= args.len) return 2;
             i += 1;
             draft_dir = args[i];
-        } else if (std.mem.eql(u8, args[i], "--draft-quant") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--draft-quant")) {
+            if (i + 1 >= args.len) return 2;
             i += 1;
             draft_quant = ergo_dspark_mod.parseDraftQuant(args[i]) catch {
                 std.debug.print("Error: invalid --draft-quant '{s}'\n", .{args[i]});
                 return 2;
             };
-        } else if (std.mem.eql(u8, args[i], "--max-context") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, arg, "--max-context")) {
+            if (i + 1 >= args.len) return 2;
             i += 1;
-            max_context = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, args[i], "--force-simd")) {
+            max_context = std.fmt.parseInt(u32, args[i], 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--force-simd")) {
             force_simd = true;
+        } else if (std.mem.eql(u8, arg, "--tokenize-only")) {
+            tokenize_only = true;
+        } else {
+            std.debug.print("Error: unknown flag '{s}'\n", .{arg});
+            return 2;
         }
     }
 
     const mdir = model_dir orelse {
-        std.debug.print("usage: mlx_tf_sweep_worker --mode target-only|fork-argmax|fork-crn --model DIR [--draft DIR] [--draft-quant bf16|qk4] [--max-context N] [--force-simd]\n", .{});
+        std.debug.print("usage: mlx_tf_sweep_worker --mode target-only|fork-argmax|fork-crn --model DIR [--draft DIR] [--draft-quant bf16|qk4] [--max-context N] [--force-simd] [--tokenize-only]\n", .{});
         return 2;
     };
-    if (mode != .target_only and draft_dir == null) {
+    if (!tokenize_only and mode != .target_only and draft_dir == null) {
         std.debug.print("Error: --draft is required for mode {s}\n", .{@tagName(mode)});
         return 2;
+    }
+
+    var tok = Tokenizer.load(a, mdir) catch |err| {
+        emitErrJson(a, "ready", err);
+        return 1;
+    };
+    defer tok.deinit();
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+
+    if (tokenize_only) {
+        writeAllStdout("{\"ready\":true,\"tokenize_only\":true}\n");
+        while (readLineStdin(a, &line_buf) catch |err| {
+            emitErrJson(a, "ok", err);
+            return 1;
+        }) {
+            if (line_buf.items.len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, a, line_buf.items, .{}) catch |err| {
+                emitErrJson(a, "ok", err);
+                continue;
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) {
+                emitErrJson(a, "ok", error.InvalidRequest);
+                continue;
+            }
+            const obj = parsed.value.object;
+            const cmd_val = obj.get("cmd") orelse {
+                emitErrJson(a, "ok", error.MissingCmd);
+                continue;
+            };
+            if (cmd_val != .string) {
+                emitErrJson(a, "ok", error.InvalidCmd);
+                continue;
+            }
+            if (std.mem.eql(u8, cmd_val.string, "quit")) break;
+            if (std.mem.eql(u8, cmd_val.string, "tokenize")) {
+                try handleTokenize(a, &tok, obj);
+            } else {
+                emitErrJson(a, "ok", error.TokenizeOnlyMode);
+            }
+        }
+        return 0;
     }
 
     const t0 = nowMs();
@@ -169,12 +271,6 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer ctx.deinit();
     if (force_simd) ctx.force_simd = true;
-
-    var tok = Tokenizer.load(a, mdir) catch |err| {
-        emitErrJson(a, "ready", err);
-        return 1;
-    };
-    defer tok.deinit();
 
     var m = Model.init(a, &ctx, mdir, .{ .max_context = max_context, .capture_taps = (mode != .target_only) }) catch |err| {
         emitErrJson(a, "ready", err);
@@ -217,9 +313,10 @@ pub fn main(init: std.process.Init) !u8 {
         writeAllStdout(ready_buf.items);
     }
 
-    var line_buf: std.ArrayList(u8) = .empty;
-    defer line_buf.deinit(a);
-    while (try readLineStdin(a, &line_buf)) {
+    while (readLineStdin(a, &line_buf) catch |err| {
+        emitErrJson(a, "ok", err);
+        return 1;
+    }) {
         if (line_buf.items.len == 0) continue;
         const parsed = std.json.parseFromSlice(std.json.Value, a, line_buf.items, .{}) catch |err| {
             emitErrJson(a, "ok", err);
@@ -241,42 +338,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const cmd = cmd_val.string;
         if (std.mem.eql(u8, cmd, "quit")) break;
-
         if (std.mem.eql(u8, cmd, "tokenize")) {
-            const p_val = obj.get("prompt") orelse {
-                emitErrJson(a, "ok", error.MissingPrompt);
-                continue;
-            };
-            if (p_val != .string) {
-                emitErrJson(a, "ok", error.InvalidPrompt);
-                continue;
-            }
-            const use_chat = jsonBool(obj, "use_chat", true);
-            const think = jsonBool(obj, "think", false);
-            const text = if (use_chat)
-                (tok.formatChat(a, p_val.string, think) catch |err| {
-                    emitErrJson(a, "ok", err);
-                    continue;
-                })
-            else
-                try a.dupe(u8, p_val.string);
-            defer a.free(text);
-            const ids = tok.encode(a, text) catch |err| {
-                emitErrJson(a, "ok", err);
-                continue;
-            };
-            defer a.free(ids);
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(a);
-            try out.appendSlice(a, "{\"ok\":true,\"prompt_token_ids\":");
-            try appendU32Array(a, &out, ids);
-            const tail = try std.fmt.allocPrint(a, ",\"prompt_tokens\":{d}}}\n", .{ids.len});
-            defer a.free(tail);
-            try out.appendSlice(a, tail);
-            writeAllStdout(out.items);
+            try handleTokenize(a, &tok, obj);
             continue;
         }
-
         if (!std.mem.eql(u8, cmd, "run")) {
             emitErrJson(a, "ok", error.UnknownCmd);
             continue;
@@ -313,10 +378,16 @@ pub fn main(init: std.process.Init) !u8 {
         const max_toks = @min(req_max, @as(usize, m.max_context) - prompt_ids.len);
         const stop_on_eos = jsonBool(obj, "stop_on_eos", true);
         const conf_thresh = jsonF32(obj, "conf_thresh", 0.0);
+        if (!std.math.isFinite(conf_thresh) or conf_thresh < 0.0 or conf_thresh > 1.0) {
+            emitErrJson(a, "ok", error.InvalidConfThresh);
+            continue;
+        }
+        const raw_top_k = jsonU64(obj, "top_k", 0);
+        const top_k: u32 = @intCast(@min(raw_top_k, std.math.maxInt(u32)));
         const sp = samp_mod.SamplingParams{
             .temperature = jsonF32(obj, "temperature", 0.0),
             .top_p = jsonF32(obj, "top_p", 1.0),
-            .top_k = @intCast(jsonU64(obj, "top_k", 0)),
+            .top_k = top_k,
             .min_p = jsonF32(obj, "min_p", 0.0),
             .seed = jsonU64(obj, "seed", 42),
         };

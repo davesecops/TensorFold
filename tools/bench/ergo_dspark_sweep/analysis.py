@@ -1,8 +1,11 @@
 """Hard parity gates, negative-control divergence checks, robust statistics, and Markdown report rendering."""
 from collections import defaultdict
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .matrix import ARM_ORDER, token_sha256
+
+_SHA64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _quantile(sorted_vals: Sequence[float], p: float) -> float:
@@ -103,17 +106,35 @@ def evaluate_parity_gates(
     # Canonical reference hash & token sequence per (prompt_id, cell_id, seed) and greedy anchor map per prompt_id.
     tuple_sha: Dict[Tuple[str, str, int], str] = {}
     greedy_anchor_by_prompt: Dict[str, Tuple[str, List[int]]] = {}
+    pinned_prompt_by_id: Dict[str, List[int]] = {}
     cell_temp: Dict[Tuple[str, str], float] = {}
     cell_seeds: Dict[Tuple[str, str], Dict[int, Tuple[str, List[int]]]] = defaultdict(dict)
     cell_control_pair: Dict[Tuple[str, str], Optional[Tuple[int, int]]] = {}
     expected_arm_set = set(expected_arms)
+    fork_arms = {"target-only", "fork-argmax", "fork-crn"}
+    fork_mismatches: List[Dict[str, Any]] = []
+    fork_missing_arms: List[Dict[str, Any]] = []
 
     for (prompt_id, cell_id, seed), group in sorted(by_tuple.items()):
-        # Verify exact token_sha256 integrity whenever token_ids are present.
+        # Verify exact token_sha256 format and integrity on every trial (fail-closed).
         for t in group:
+            got_sha = str(t.get("token_sha256") or "")
+            if not _SHA64.fullmatch(got_sha):
+                mismatches.append(
+                    {
+                        "kind": "invalid_sha256",
+                        "prompt_id": prompt_id,
+                        "cell_id": cell_id,
+                        "seed": seed,
+                        "arm": t["arm"],
+                        "round_idx": t.get("round_idx"),
+                        "actual_sha256": got_sha,
+                    }
+                )
+                continue
             if "token_ids" in t and t["token_ids"] is not None:
                 recomputed = token_sha256(t["token_ids"])
-                if recomputed != t.get("token_sha256"):
+                if recomputed != got_sha:
                     mismatches.append(
                         {
                             "kind": "hash_integrity",
@@ -123,7 +144,7 @@ def evaluate_parity_gates(
                             "arm": t["arm"],
                             "round_idx": t.get("round_idx"),
                             "reference_sha256": recomputed,
-                            "actual_sha256": t.get("token_sha256"),
+                            "actual_sha256": got_sha,
                         }
                     )
 
@@ -137,17 +158,34 @@ def evaluate_parity_gates(
         if ref is None:
             ref = group[0]
 
+        seen_arms = {t["arm"] for t in group}
         if require_all_arms:
-            seen_arms = {t["arm"] for t in group}
             absent = sorted(expected_arm_set - seen_arms)
             if absent:
                 missing_arms.append(
                     {"prompt_id": prompt_id, "cell_id": cell_id, "seed": seed, "missing_arms": absent}
                 )
+        fork_absent = sorted((fork_arms & expected_arm_set) - seen_arms)
+        if fork_absent:
+            fork_missing_arms.append(
+                {"prompt_id": prompt_id, "cell_id": cell_id, "seed": seed, "missing_arms": fork_absent}
+            )
+        fork_group = [t for t in group if t["arm"] in fork_arms]
+        if fork_group:
+            fref = next((t for t in fork_group if t["arm"] == "target-only"), fork_group[0])
+            for ft in fork_group:
+                if str(ft.get("token_sha256") or "") != str(fref.get("token_sha256") or ""):
+                    fork_mismatches.append(
+                        {"prompt_id": prompt_id, "cell_id": cell_id, "seed": seed, "arm": ft["arm"]}
+                    )
 
         ref_sha = str(ref["token_sha256"])
         ref_ids = [int(x) for x in (ref.get("token_ids") or [])]
         ref_prompt_ids = ref.get("prompt_token_ids")
+        if ref_prompt_ids and prompt_id not in pinned_prompt_by_id:
+            pinned_prompt_by_id[prompt_id] = [int(x) for x in ref_prompt_ids]
+        expected_prompt_ids = pinned_prompt_by_id.get(prompt_id)
+
         tuple_sha[(prompt_id, cell_id, seed)] = ref_sha
         temp = float(ref["temperature"])
         cell_temp[(prompt_id, cell_id)] = temp
@@ -159,20 +197,20 @@ def evaluate_parity_gates(
             greedy_anchor_by_prompt[prompt_id] = (ref_sha, ref_ids)
 
         for t in group:
-            if ref_prompt_ids is not None and t.get("prompt_token_ids") is not None:
-                if list(t["prompt_token_ids"]) != list(ref_prompt_ids):
-                    prompt_pin_failures.append(
-                        {
-                            "prompt_id": prompt_id,
-                            "cell_id": cell_id,
-                            "seed": seed,
-                            "reference_arm": ref["arm"],
-                            "arm": t["arm"],
-                            "round_idx": t.get("round_idx"),
-                            "reference_prompt_len": len(ref_prompt_ids),
-                            "actual_prompt_len": len(t["prompt_token_ids"]),
-                        }
-                    )
+            t_pids = t.get("prompt_token_ids")
+            if not t_pids or expected_prompt_ids is None or [int(x) for x in t_pids] != expected_prompt_ids:
+                prompt_pin_failures.append(
+                    {
+                        "prompt_id": prompt_id,
+                        "cell_id": cell_id,
+                        "seed": seed,
+                        "reference_arm": ref["arm"],
+                        "arm": t["arm"],
+                        "round_idx": t.get("round_idx"),
+                        "reference_prompt_len": len(expected_prompt_ids) if expected_prompt_ids else 0,
+                        "actual_prompt_len": len(t_pids) if t_pids else 0,
+                    }
+                )
             if str(t["token_sha256"]) != ref_sha:
                 diff = first_token_diff(ref_ids, t.get("token_ids") or [])
                 mismatches.append(
@@ -246,13 +284,14 @@ def evaluate_parity_gates(
                     }
                 )
 
-    fork_arms = {"target-only", "fork-argmax", "fork-crn"}
-    fork_mismatches = [m for m in mismatches if m.get("arm") in fork_arms and m.get("reference_arm", "target-only") in fork_arms]
+    fork_measured = [t for t in measured if t.get("arm") in fork_arms]
     fork_3arm_passed = (
-        len(measured) > 0
+        len(fork_measured) > 0
         and not any(r.get("arm") in fork_arms for r in gpu_timeouts)
         and not any(r.get("arm") in fork_arms for r in trial_errors)
+        and not fork_missing_arms
         and not fork_mismatches
+        and not any(m.get("arm") in fork_arms and m.get("kind") in ("hash_integrity", "invalid_sha256") for m in mismatches)
         and not prompt_pin_failures
         and not seed_divergence_failures
         and not greedy_divergence_failures

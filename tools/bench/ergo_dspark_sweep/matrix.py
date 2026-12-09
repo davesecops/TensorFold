@@ -209,11 +209,14 @@ def build_matrix_spec(
         raise ValueError(f"conf_thresh must be in (0.0, 1.0], got {conf_thresh}")
 
     base_max_tokens = int(max_tokens) if max_tokens is not None else (128 if profile == "full" else 16)
+    if base_max_tokens < 1:
+        raise ValueError("max_tokens must be >= 1")
     n_repeats = int(repeats) if repeats is not None else 3
     if n_repeats < 1:
         raise ValueError("repeats must be >= 1")
-    sampled_seeds = tuple(int(s) for s in (seeds if seeds is not None else DEFAULT_SEEDS))
-    if len(set(sampled_seeds)) < 2:
+    raw_seeds = [int(s) for s in (seeds if seeds is not None else DEFAULT_SEEDS)]
+    sampled_seeds = tuple(dict.fromkeys(raw_seeds))
+    if len(sampled_seeds) < 2:
         raise ValueError("sampled seeds must include at least 2 distinct values")
 
     prose_text, receipt_max_tokens, receipt_seed, receipt_ctrl_seed = load_receipt_prose_seeded(receipt_pack_path)
@@ -264,7 +267,7 @@ def build_matrix_spec(
                 ctrl_pair = (receipt_seed, receipt_ctrl_seed)
             else:
                 cell_seeds = sampled_seeds
-                ctrl_pair = (cell_seeds[0], cell_seeds[1])
+                ctrl_pair = None
             cells.append(
                 SweepCell(
                     cell_id=f"{prompt.prompt_id}__{reg['key']}",
@@ -282,6 +285,7 @@ def build_matrix_spec(
             )
         # Also include the exact tf-receipt-v1 prose_seeded cell (T=0.8, top_p=1.0, top_k=0) when T=0.8 is active.
         if prompt.prompt_id == "prose_seeded" and any(round(float(r["temperature"]), 4) == 0.8 for r in regimes):
+            receipt_tok_cap = min(base_max_tokens, receipt_max_tokens) if (profile == "smoke" or max_tokens is not None) else receipt_max_tokens
             cells.append(
                 SweepCell(
                     cell_id="prose_seeded__t0.8_receipt",
@@ -291,7 +295,7 @@ def build_matrix_spec(
                     top_k=0,
                     min_p=0.0,
                     conf_thresh=0.0,
-                    max_tokens=min(base_max_tokens, receipt_max_tokens) if profile == "smoke" else receipt_max_tokens,
+                    max_tokens=receipt_tok_cap,
                     seeds=_prose_t08_seeds(),
                     label="T=0.8 tf-receipt-v1 prose_seeded",
                     control_seed_pair=(receipt_seed, receipt_ctrl_seed),

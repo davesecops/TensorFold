@@ -61,11 +61,12 @@ PR8_REPAIR_SPECS = (
         "origin": "fork-only PR #8",
         "suite": "contract",
         "patterns": (
-            "metal_q27",
-            "q27_qk_reference",
-            "metal_inkling2_glue",
-            "metal_inkling2_depth",
+            "metal_q27.zig:",
+            "q27_qk_reference.zig:",
+            "metal_inkling2_glue.zig:",
+            "metal_inkling2_depth.zig:",
             "integer overflow",
+            "Segmentation fault",
             "SIGSEGV",
         ),
     },
@@ -89,17 +90,17 @@ def classify_pr8_upstream_gates(
         matched_lines = [
             ln.strip()
             for ln in log.splitlines()
-            if not ln.lstrip().startswith("failed command:") and any(pat in ln for pat in spec["patterns"])
+            if not ln.lstrip().startswith(("failed command:", "PASS ")) and any(pat in ln for pat in spec["patterns"])
         ]
         if rc is None:
             status = "not_run"
             evidence = "gate skipped"
-        elif matched_lines:
-            status = "still_fails_upstream"
-            evidence = sanitize_text(matched_lines[0][:180])
         elif rc == 0:
             status = "fixed_upstream"
             evidence = "gate exited 0 with no matching failure"
+        elif matched_lines:
+            status = "still_fails_upstream"
+            evidence = sanitize_text(matched_lines[0][:180])
         else:
             status = "unreached_due_to_earlier_failure"
             evidence = f"gate exited {rc} without reaching this signature"
@@ -167,7 +168,7 @@ def run_upstream_pr8_audit(
                     )
         for ln in c_out.splitlines():
             if "SUMMARY " in ln:
-                summary_line = ln.strip()
+                summary_line = sanitize_text(ln.strip())
                 break
 
     items = classify_pr8_upstream_gates(

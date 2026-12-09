@@ -75,6 +75,20 @@ def run_bounded(
             out, _ = proc.communicate()
         rc = 124
         out = out + f"\nERROR: timed out after {timeout_s:.0f}s\n"
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3.0)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
     if check and rc != 0:
         raise subprocess.CalledProcessError(rc, list(cmd), output=out)
     return rc, out
@@ -318,26 +332,35 @@ class UpstreamWorktree:
         ).strip()
         self.tmp_parent = Path(tempfile.mkdtemp(prefix="tf-sweep-armd-"))
         self.worktree_dir = self.tmp_parent / "upstream"
-        run_bounded(
-            ["git", "-C", str(self.repo_root), "worktree", "add", "--detach", str(self.worktree_dir), self.git_sha],
-            self.repo_root,
-            300.0,
-            check=True,
-        )
-        if self.wait_timeout_ms is not None:
-            m4_path = self.worktree_dir / "engines" / "mlx_tf" / "src" / "metal4.zig"
-            patched, meta = apply_wait_idle_timeout_patch_text(
-                m4_path.read_text(encoding="utf-8"), self.wait_timeout_ms
+        try:
+            run_bounded(
+                ["git", "-C", str(self.repo_root), "worktree", "add", "--detach", str(self.worktree_dir), self.git_sha],
+                self.repo_root,
+                300.0,
+                check=True,
             )
-            m4_path.write_text(patched, encoding="utf-8")
-            self.local_patches.append(meta)
-        if self.ergo_barrier_fix:
-            em_path = self.worktree_dir / "engines" / "mlx_tf" / "kernels" / "ergo.metal"
-            patched, meta = apply_ergo_barrier_patch_text(em_path.read_text(encoding="utf-8"))
-            em_path.write_text(patched, encoding="utf-8")
-            self.local_patches.append(meta)
-        self._build()
+            if self.wait_timeout_ms is not None:
+                m4_path = self.worktree_dir / "engines" / "mlx_tf" / "src" / "metal4.zig"
+                patched, meta = apply_wait_idle_timeout_patch_text(
+                    m4_path.read_text(encoding="utf-8"), self.wait_timeout_ms
+                )
+                m4_path.write_text(patched, encoding="utf-8")
+                self.local_patches.append(meta)
+            if self.ergo_barrier_fix:
+                em_path = self.worktree_dir / "engines" / "mlx_tf" / "kernels" / "ergo.metal"
+                patched, meta = apply_ergo_barrier_patch_text(em_path.read_text(encoding="utf-8"))
+                em_path.write_text(patched, encoding="utf-8")
+                self.local_patches.append(meta)
+            self._build()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
+
+    def revert_local_patches(self) -> None:
+        """Restore pristine upstream source tree inside the temporary worktree before PR #8 auditing."""
+        if self.worktree_dir is not None and self.local_patches:
+            run_bounded(["git", "-C", str(self.worktree_dir), "checkout", "--", "."], self.worktree_dir, 60.0, check=True)
 
     def _build(self) -> None:
         assert self.worktree_dir is not None
@@ -404,19 +427,38 @@ class ArmWorkerSession:
         self.startup_timeout_s = startup_timeout_s
         self.request_timeout_s = request_timeout_s
         self.proc: Optional[subprocess.Popen] = None
+        self._stderr_file = None
         self.ready_info: Dict[str, Any] = {}
         self._rx_buf = bytearray()
         self.alive = False
         self.last_error: str = ""
         self.last_error_detail: str = ""
 
+    def _read_stderr_tail(self, max_bytes: int = 4096) -> str:
+        if self._stderr_file is None:
+            return ""
+        try:
+            self._stderr_file.flush()
+            self._stderr_file.seek(0, os.SEEK_END)
+            size = self._stderr_file.tell()
+            self._stderr_file.seek(max(0, size - max_bytes))
+            return self._stderr_file.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
     def _pop_buffered_line(self) -> Optional[Dict[str, Any]]:
         while b"\n" in self._rx_buf:
             idx = self._rx_buf.index(b"\n")
             raw = bytes(self._rx_buf[:idx]).decode("utf-8", errors="replace").strip()
             del self._rx_buf[: idx + 1]
-            if raw:
-                return json.loads(raw)
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                return {"ok": False, "ready": False, "error": "InvalidWorkerJson", "error_detail": sanitize_text(raw[:240])}
         return None
 
     def _read_json_line(self, timeout_s: float) -> Dict[str, Any]:
@@ -446,12 +488,7 @@ class ArmWorkerSession:
             if parsed is not None:
                 return parsed
         self.alive = False
-        stderr_txt = ""
-        if self.proc.stderr is not None:
-            try:
-                stderr_txt = self.proc.stderr.read().decode("utf-8", errors="replace")[-1000:]
-            except OSError:
-                pass
+        stderr_txt = self._read_stderr_tail()
         clean_err = sanitize_text(stderr_txt)
         if "GpuTimeout" in stderr_txt:
             self.last_error = "GpuTimeout"
@@ -462,17 +499,18 @@ class ArmWorkerSession:
         return {"ok": False, "ready": False, "error": self.last_error, "error_detail": clean_err}
 
     def __enter__(self) -> "ArmWorkerSession":
-        self.proc = subprocess.Popen(
-            self.cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        self.alive = True
+        self._stderr_file = tempfile.TemporaryFile(mode="w+b")
         try:
+            self.proc = subprocess.Popen(
+                self.cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_file,
+                start_new_session=True,
+            )
+            self.alive = True
             self.ready_info = self._read_json_line(self.startup_timeout_s)
-        except Exception:
+        except BaseException:
             self.close()
             raise
         if not self.ready_info.get("ready"):
@@ -499,48 +537,53 @@ class ArmWorkerSession:
         except OSError as exc:
             self.alive = False
             self.last_error = self.last_error or f"PipeError({type(exc).__name__})"
-            self.last_error_detail = self.last_error_detail or str(exc)
+            self.last_error_detail = self.last_error_detail or sanitize_text(str(exc))
             return {"ok": False, "error": self.last_error, "error_detail": self.last_error_detail}
         return self._read_json_line(self.request_timeout_s)
 
     def close(self) -> None:
         self.alive = False
-        if self.proc is None:
-            return
         proc = self.proc
         self.proc = None
         try:
-            if proc.poll() is None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(b'{"cmd":"quit"}\n')
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    pass
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                    proc.wait(timeout=3.0)
-                except (ProcessLookupError, subprocess.TimeoutExpired):
+            if proc is not None:
+                if proc.poll() is None and proc.stdin is not None:
                     try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-        finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
+                        proc.stdin.write(b'{"cmd":"quit"}\n')
+                        proc.stdin.flush()
+                        proc.stdin.close()
                     except OSError:
                         pass
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=3.0)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                for stream in (proc.stdin, proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        finally:
+            if self._stderr_file is not None:
+                try:
+                    self._stderr_file.close()
+                except OSError:
+                    pass
+                self._stderr_file = None
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()

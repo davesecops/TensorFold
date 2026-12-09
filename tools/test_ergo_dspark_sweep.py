@@ -512,6 +512,64 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), '{"v":2}\n')
             self.assertEqual([p.name for p in Path(td).iterdir()], ["report.json"])
 
+    def test_pr8_classifier_marks_passing_contract_run_fixed_even_with_pass_lines(self):
+        items = pr8_audit.classify_pr8_upstream_gates(
+            test_exit=0,
+            test_output="PASS metal_q27\n",
+            contract_exit=0,
+            contract_output="PASS metal_q27.zig: ok\nSUMMARY 1169 pass\n",
+        )
+        for it in items:
+            self.assertEqual(it["status"], "fixed_upstream", it)
+
+    def test_parity_guards_fail_closed_on_missing_fork_arms_and_missing_prompt_ids(self):
+        only_up = [
+            _trial(
+                arm="upstream-6322",
+                prompt_id="prose_seeded",
+                cell_id="prose_seeded__t0.0",
+                temperature=0.0,
+                seed=42,
+                round_idx=0,
+                token_ids=[1, 2, 3],
+                prompt_token_ids=[],
+            )
+        ]
+        rep = analysis.evaluate_parity_gates(only_up, expected_arms=matrix.ARM_ORDER)
+        self.assertFalse(rep["passed"])
+        self.assertFalse(rep["fork_3arm_passed"])
+        self.assertTrue(rep["prompt_pin_failures"])
+
+    def test_matrix_deduplicates_seeds_and_respects_explicit_max_tokens_on_receipt_cell(self):
+        spec = matrix.build_matrix_spec(
+            profile="full",
+            temperatures=[0.8],
+            prompt_filter=["prose_seeded"],
+            seeds=[42, 42, 1337, 9001],
+            max_tokens=32,
+        )
+        receipt = next(c for c in spec.cells if c.cell_id == "prose_seeded__t0.8_receipt")
+        self.assertEqual(receipt.max_tokens, 32)
+        self.assertEqual(len(receipt.seeds), len(set(receipt.seeds)))
+        with self.assertRaises(ValueError):
+            matrix.build_matrix_spec(profile="full", max_tokens=0)
+
+    def test_worker_session_survives_large_stderr_and_invalid_json_stdout(self):
+        script = (
+            "import sys, json\n"
+            "sys.stderr.write('X' * 131072 + '\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "_ = sys.stdin.readline()\n"
+            "sys.stdout.write('not-json-noise\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        with runtime.ArmWorkerSession([sys.executable, "-c", script], startup_timeout_s=5.0, request_timeout_s=5.0) as w:
+            resp = w.request({"cmd": "run"})
+            self.assertFalse(resp["ok"])
+            self.assertEqual(resp["error"], "InvalidWorkerJson")
+
 
 if __name__ == "__main__":
     unittest.main()

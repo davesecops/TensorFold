@@ -58,6 +58,12 @@ class WorkerConfig:
         return cmd
 
 
+    def tokenize_cmd(self, which: str) -> List[str]:
+        if which == "upstream":
+            return [str(self.upstream_worker_bin), "--model", str(self.model_dir), "--tokenize-only"]
+        return [str(self.fork_worker_bin), "--mode", "target-only", "--model", str(self.model_dir), "--tokenize-only"]
+
+
 def _tokenize_all(cmd: Sequence[str], prompts: Sequence[matrix.PromptSpec], label: str) -> Dict[str, List[int]]:
     out: Dict[str, List[int]] = {}
     with runtime.ArmWorkerSession(cmd) as worker:
@@ -70,9 +76,9 @@ def _tokenize_all(cmd: Sequence[str], prompts: Sequence[matrix.PromptSpec], labe
 
 
 def _pin_prompts(prompts: Sequence[matrix.PromptSpec], cfg: WorkerConfig) -> List[Dict[str, Any]]:
-    """Tokenize all prompts on both fork and upstream to pin shared prompt_token_ids and audit tokenizer drift."""
-    fork_ids = _tokenize_all(cfg.cmd_for_arm("target-only"), prompts, "fork")
-    upstream_ids = _tokenize_all(cfg.cmd_for_arm("upstream-6322"), prompts, "upstream")
+    """Tokenize all prompts on both fork and upstream (CPU-only) to pin shared prompt_token_ids."""
+    fork_ids = _tokenize_all(cfg.tokenize_cmd("fork"), prompts, "fork")
+    upstream_ids = _tokenize_all(cfg.tokenize_cmd("upstream"), prompts, "upstream")
 
     pinned: List[Dict[str, Any]] = []
     for p in prompts:
@@ -209,6 +215,24 @@ def _run_arm_session(
             for cell in cells:
                 pids = prompt_ids_by_id[cell.prompt_id]
                 for seed in cell.seeds:
+                    if not worker.alive:
+                        out.append(
+                            _trial_record(
+                                {
+                                    "ok": False,
+                                    "error": "SkippedAfterWorkerExit",
+                                    "error_detail": f"preceded by {worker.last_error or 'WorkerExited'}",
+                                },
+                                arm=arm,
+                                arm_order=arm_order,
+                                round_idx=round_idx,
+                                cell=cell,
+                                seed=seed,
+                                prompt_ids=pids,
+                                warmup=False,
+                            )
+                        )
+                        continue
                     out.append(
                         _run_trial(
                             worker,
@@ -360,6 +384,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
 
                 if args.check_upstream_pr8_gates:
                     assert up_wt.worktree_dir is not None
+                    up_wt.revert_local_patches()
                     pr8_result = pr8_audit.run_upstream_pr8_audit(
                         up_wt.worktree_dir,
                         up_wt.git_sha,
