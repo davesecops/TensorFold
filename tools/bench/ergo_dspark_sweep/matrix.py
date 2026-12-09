@@ -7,7 +7,10 @@ from typing import Iterable, Optional, Sequence, Tuple
 
 ARM_ORDER: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn", "upstream-6322")
 FORK_ARMS: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn")
+BUILTIN_PROMPT_IDS: Tuple[str, ...] = ("dijkstra_code", "roofline_prose", "prose_seeded", "reasoning_think")
 DEFAULT_SEEDS: Tuple[int, ...] = (42, 1337, 9001)
+FULL_MIN_SAMPLED_SEEDS: int = 3
+FULL_MIN_REPEATS: int = 3
 DEFAULT_CONF_THRESH: float = 0.5
 SEED_MIN: int = 0
 SEED_MAX: int = (1 << 64) - 1
@@ -323,3 +326,138 @@ def build_matrix_spec(
         warmup_tokens=min(8, base_max_tokens),
         rotation_granularity=rotation_granularity,
     )
+
+
+def _approx_eq(a: object, b: float, tol: float = 1e-6) -> bool:
+    if isinstance(a, bool) or a is None:
+        return False
+    try:
+        fa = float(a)
+        return (fa == fa) and abs(fa - b) <= tol
+    except (TypeError, ValueError):
+        return False
+
+
+def _canonical_builtin_prompts(receipt_pack_path: Path) -> dict:
+    prose_text, _, _, _ = load_receipt_prose_seeded(receipt_pack_path)
+    return {
+        "dijkstra_code": {"text": DIJKSTRA_PROMPT, "use_chat": True, "think": False},
+        "roofline_prose": {"text": ROOFLINE_PROMPT, "use_chat": True, "think": False},
+        "prose_seeded": {"text": prose_text, "use_chat": True, "think": False},
+        "reasoning_think": {"text": REASONING_PROMPT, "use_chat": True, "think": True},
+    }
+
+
+def _check_prompt_list(raw_prompts: object, expected: dict, label: str, missing: list) -> None:
+    if not isinstance(raw_prompts, list):
+        missing.append(f"invalid_prompts:{label}")
+        return
+    by_id = {str(p.get("prompt_id")): p for p in raw_prompts if isinstance(p, dict) and p.get("prompt_id")}
+    for pid, spec in expected.items():
+        got = by_id.get(pid)
+        if got is None:
+            missing.append(f"missing_prompt:{label}:{pid}")
+            continue
+        if str(got.get("text", "")) != spec["text"]:
+            missing.append(f"prompt_mismatch:{label}:{pid}:text")
+        if got.get("use_chat") is not spec["use_chat"]:
+            missing.append(f"prompt_mismatch:{label}:{pid}:use_chat")
+        if got.get("think") is not spec["think"]:
+            missing.append(f"prompt_mismatch:{label}:{pid}:think")
+
+
+def evaluate_full_scope_qualification(
+    cells_by_id: dict,
+    repeats: int,
+    *,
+    matrix_prompts: object = None,
+    payload_prompts: object = None,
+    receipt_pack_path: Path = RECEIPT_PROMPTS_PATH,
+) -> list:
+    """Return unmet requirements for a complete default 4-arm sweep derived from matrix regimes and receipt pack."""
+    missing = []
+    if repeats < FULL_MIN_REPEATS:
+        missing.append(f"repeats={repeats} < {FULL_MIN_REPEATS}")
+
+    canon_prompts = _canonical_builtin_prompts(receipt_pack_path)
+    if matrix_prompts is not None:
+        _check_prompt_list(matrix_prompts, canon_prompts, "matrix", missing)
+    if payload_prompts is not None:
+        _check_prompt_list(payload_prompts, canon_prompts, "prompts", missing)
+
+    _, _, receipt_seed, receipt_ctrl_seed = load_receipt_prose_seeded(receipt_pack_path)
+    req_regimes = _temperature_regimes(DEFAULT_CONF_THRESH, None)
+    required_cells = []
+    for pid in BUILTIN_PROMPT_IDS:
+        for reg in req_regimes:
+            is_prose_t08 = pid == "prose_seeded" and reg["key"] == "t0.8"
+            required_cells.append(
+                {
+                    "cell_id": f"{pid}__{reg['key']}",
+                    "prompt_id": pid,
+                    "temperature": float(reg["temperature"]),
+                    "top_p": float(reg["top_p"]),
+                    "top_k": int(reg["top_k"]),
+                    "min_p": float(reg["min_p"]),
+                    "require_positive_conf": (reg["key"] == "t1.0_conf"),
+                    "control_pair": (receipt_seed, receipt_ctrl_seed) if is_prose_t08 else None,
+                }
+            )
+    required_cells.append(
+        {
+            "cell_id": "prose_seeded__t0.8_receipt",
+            "prompt_id": "prose_seeded",
+            "temperature": 0.8,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+            "require_positive_conf": False,
+            "control_pair": (receipt_seed, receipt_ctrl_seed),
+        }
+    )
+
+    for req in required_cells:
+        cid = req["cell_id"]
+        cell = cells_by_id.get(cid)
+        if cell is None:
+            missing.append(f"missing_cell:{cid}")
+            continue
+        if str(cell.get("prompt_id")) != req["prompt_id"]:
+            missing.append(f"param_mismatch:{cid}:prompt_id")
+            continue
+        for fname in ("temperature", "top_p", "min_p"):
+            if not _approx_eq(cell.get(fname), req[fname]):
+                missing.append(f"param_mismatch:{cid}:{fname}")
+        top_k = cell.get("top_k")
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k != req["top_k"]:
+            missing.append(f"param_mismatch:{cid}:top_k")
+        conf = cell.get("conf_thresh", 0.0)
+        if req["require_positive_conf"]:
+            try:
+                cf = float(conf)
+                valid_pos = (not isinstance(conf, bool)) and (cf == cf) and (0.0 < cf <= 1.0)
+            except (TypeError, ValueError):
+                valid_pos = False
+            if not valid_pos:
+                missing.append(f"param_mismatch:{cid}:conf_thresh_expected_positive")
+        elif not _approx_eq(conf, 0.0):
+            missing.append(f"param_mismatch:{cid}:conf_thresh_expected_0")
+        seeds = cell.get("seeds") or []
+        if req["temperature"] > 0.0 and len(set(seeds)) < FULL_MIN_SAMPLED_SEEDS:
+            missing.append(f"insufficient_seeds:{cid}:{len(set(seeds))}<{FULL_MIN_SAMPLED_SEEDS}")
+        if req["control_pair"] is not None:
+            c0, c1 = req["control_pair"]
+            cp = cell.get("control_seed_pair")
+            if not isinstance(cp, list) or len(cp) != 2 or tuple(cp) != (c0, c1) or c0 not in seeds or c1 not in seeds:
+                missing.append(f"missing_receipt_control_seeds:{cid}:{c0},{c1}")
+
+    # Every prompt with sampled cells must also have a greedy T=0.0 anchor cell.
+    greedy_prompts = {str(c["prompt_id"]) for c in cells_by_id.values() if _approx_eq(c.get("temperature"), 0.0)}
+    sampled_prompts = {
+        str(c["prompt_id"])
+        for c in cells_by_id.values()
+        if not isinstance(c.get("temperature"), bool) and c.get("temperature") is not None and float(c["temperature"]) > 0.0
+    }
+    for pid in sorted(sampled_prompts - greedy_prompts):
+        missing.append(f"missing_greedy_anchor:{pid}")
+    return missing

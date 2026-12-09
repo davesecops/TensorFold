@@ -6,12 +6,17 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import struct
 import tempfile
-from typing import Dict, Iterator, List, Sequence, Tuple
+import threading
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+
+from . import process_guard
 
 _FULL_HASH_MAX_BYTES = 64 * 1024 * 1024  # Only used when fast non-authoritative fingerprinting is explicitly requested.
 _HASH_CHUNK_BYTES = 4 * 1024 * 1024
+_PUBLISH_SIGNALS = frozenset(s for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if hasattr(signal, s.name))
 
 
 def _f32_to_bf16_u16(val: float) -> int:
@@ -215,34 +220,99 @@ def _check_pair_destinations_free(target_dir: Path, drafter_dir: Path) -> None:
         raise FileExistsError(f"refusing to overwrite existing synthetic checkpoint destination(s): {', '.join(occupied)}")
 
 
+def _pending_publish_signal() -> Optional[int]:
+    """Return a pending cancellation signal number if one arrived during shielded publication."""
+    if process_guard._STATE.pending_signum is not None:
+        return int(process_guard._STATE.pending_signum)
+    if hasattr(signal, "sigpending"):
+        pending = signal.sigpending() & _PUBLISH_SIGNALS
+        if pending:
+            return int(next(iter(pending)))
+    return None
+
+
+def _rollback_staged_pair(
+    staged_target: Path, target_dir: Path, staged_drafter: Path, drafter_dir: Path
+) -> None:
+    """Roll back whichever directories moved out of staging using filesystem-verified ownership."""
+    # Caller holds _destination_publish_lock and proved destinations were free before rename.
+    if not _path_occupied(staged_drafter) and _path_occupied(drafter_dir):
+        try:
+            os.rename(drafter_dir, staged_drafter)
+        except OSError:
+            pass
+    if not _path_occupied(staged_target) and _path_occupied(target_dir):
+        try:
+            os.rename(target_dir, staged_target)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _shield_publish_signals() -> Iterator[None]:
+    """Block and shield cancellation signals for atomic rollback/cleanup with guaranteed restoration."""
+    is_main = threading.current_thread() is threading.main_thread()
+    has_sigmask = hasattr(signal, "pthread_sigmask")
+    old_mask = None
+    shielded = False
+    try:
+        if is_main and has_sigmask:
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _PUBLISH_SIGNALS)
+        process_guard._STATE.shield_depth += 1
+        shielded = True
+        yield
+    finally:
+        if shielded:
+            process_guard._STATE.shield_depth = max(0, process_guard._STATE.shield_depth - 1)
+        if is_main and has_sigmask and old_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
 def write_synthetic_pair(root_dir: Path) -> Tuple[Path, Path]:
-    """Atomically stage and publish both synthetic checkpoints after verifying both destinations are free."""
+    """Atomically stage and publish both synthetic checkpoints with cancellation-safe rollback."""
     root_dir = Path(root_dir)
     target_dir = root_dir / "ergo_target"
     drafter_dir = root_dir / "ergo_dspark"
     with _destination_publish_lock(root_dir):
         _check_pair_destinations_free(target_dir, drafter_dir)
         root_dir.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=".synth-staging-", dir=str(root_dir)))
-        staged_target = staging / "ergo_target"
-        staged_drafter = staging / "ergo_dspark"
-        target_published = False
+        staging: Optional[Path] = None
+        interrupted_sig: Optional[int] = None
         try:
+            with _shield_publish_signals():
+                staging = Path(tempfile.mkdtemp(prefix=".synth-staging-", dir=str(root_dir)))
+            staged_target = staging / "ergo_target"
+            staged_drafter = staging / "ergo_dspark"
             write_synthetic_ergo_target(staged_target)
             write_synthetic_dspark_drafter(staged_drafter)
             _check_pair_destinations_free(target_dir, drafter_dir)
-            os.rename(staged_target, target_dir)
-            target_published = True
-            os.rename(staged_drafter, drafter_dir)
-        except BaseException:
-            if target_published and _path_occupied(target_dir):
+
+            with _shield_publish_signals():
                 try:
-                    os.rename(target_dir, staged_target)
-                except OSError:
-                    pass
+                    interrupted_sig = _pending_publish_signal()
+                    if interrupted_sig is None:
+                        os.rename(staged_target, target_dir)
+                        interrupted_sig = _pending_publish_signal()
+                        if interrupted_sig is not None:
+                            _rollback_staged_pair(staged_target, target_dir, staged_drafter, drafter_dir)
+                        else:
+                            os.rename(staged_drafter, drafter_dir)
+                            interrupted_sig = _pending_publish_signal()
+                            if interrupted_sig is not None:
+                                _rollback_staged_pair(staged_target, target_dir, staged_drafter, drafter_dir)
+                except BaseException:
+                    _rollback_staged_pair(staged_target, target_dir, staged_drafter, drafter_dir)
+                    raise
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    staging = None
+        except BaseException:
+            if staging is not None:
+                with _shield_publish_signals():
+                    shutil.rmtree(staging, ignore_errors=True)
             raise
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+        if interrupted_sig is not None:
+            raise process_guard.TerminationSignal(interrupted_sig)
     return target_dir, drafter_dir
 
 

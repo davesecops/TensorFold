@@ -4,13 +4,19 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .matrix import ARM_ORDER, FORK_ARMS, SEED_MAX, SEED_MIN, token_sha256, validate_seed
+from .matrix import (
+    ARM_ORDER,
+    FORK_ARMS,
+    SEED_MAX,
+    SEED_MIN,
+    evaluate_full_scope_qualification,
+    token_sha256,
+    validate_seed,
+)
 
 _SHA64 = re.compile(r"^[0-9a-f]{64}$")
 _CANONICAL_ARM_SET = set(ARM_ORDER)
 _FORK_ARM_SET = set(FORK_ARMS)
-_BUILTIN_PROMPTS = {"dijkstra_code", "roofline_prose", "prose_seeded", "reasoning_think"}
-_FULL_TEMPS = {0.0, 0.2, 0.6, 0.8, 1.0}
 
 
 def first_token_diff(ref_ids: Sequence[int], got_ids: Sequence[int]) -> Dict[str, Any]:
@@ -106,13 +112,14 @@ def _parse_prompt_pins(
 
 def _validate_matrix_design(
     matrix_spec: Dict[str, Any],
-) -> Tuple[Dict[str, Dict[str, Any]], int, List[Dict[str, Any]], List[Dict[str, Any]], str, Dict[str, str]]:
-    """Validate matrix.arms, repeats, cells, and negative-control design declarations."""
+    payload_prompts: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], int, List[Dict[str, Any]], List[Dict[str, Any]], str, Dict[str, str], List[str]]:
+    """Validate matrix.arms, repeats, cells, negative-control design, and full-sweep qualification."""
     arm_errors: List[Dict[str, Any]] = []
     control_errors: List[Dict[str, Any]] = []
     cells_by_id: Dict[str, Dict[str, Any]] = {}
     if not isinstance(matrix_spec, dict):
-        return cells_by_id, 0, [{"error": "missing_or_invalid_matrix"}], control_errors, "invalid", {}
+        return cells_by_id, 0, [{"error": "missing_or_invalid_matrix"}], control_errors, "invalid", {}, ["invalid_matrix"]
 
     raw_arms = matrix_spec.get("arms")
     if not isinstance(raw_arms, list) or not all(isinstance(a, str) for a in raw_arms):
@@ -141,13 +148,10 @@ def _validate_matrix_design(
     raw_cells = matrix_spec.get("cells")
     if not isinstance(raw_cells, list) or not raw_cells:
         control_errors.append({"error": "empty_or_invalid_matrix_cells"})
-        return cells_by_id, repeats, arm_errors, control_errors, "invalid", {}
+        return cells_by_id, repeats, arm_errors, control_errors, "invalid", {}, ["empty_matrix_cells"]
 
-    prompt_ids_seen: Set[str] = set()
     greedy_prompts: Set[str] = set()
     sampled_prompts: Set[str] = set()
-    temps_by_prompt: Dict[str, Set[float]] = defaultdict(set)
-    t1_conf_prompts: Set[str] = set()
     has_ctrl_pair = False
 
     for cell in raw_cells:
@@ -158,7 +162,6 @@ def _validate_matrix_design(
         if cid in cells_by_id:
             control_errors.append({"error": "duplicate_cell_id", "cell_id": cid})
             continue
-        prompt_ids_seen.add(pid)
         raw_seeds = cell.get("seeds")
         if not isinstance(raw_seeds, list) or not raw_seeds:
             control_errors.append({"error": "cell_missing_seeds", "cell_id": cid})
@@ -189,15 +192,12 @@ def _validate_matrix_design(
         if conf is None or conf < 0.0 or conf > 1.0:
             control_errors.append({"error": "invalid_cell_conf_thresh", "cell_id": cid, "conf_thresh": cell.get("conf_thresh")})
             continue
-        temps_by_prompt[pid].add(round(temp, 4))
         if temp <= 0.0:
             greedy_prompts.add(pid)
         else:
             sampled_prompts.add(pid)
             if len(valid_seeds) < 2:
                 control_errors.append({"error": "sampled_cell_requires_at_least_two_seeds", "cell_id": cid})
-        if round(temp, 4) == 1.0 and conf > 0.0:
-            t1_conf_prompts.add(pid)
 
         ctrl_pair = cell.get("control_seed_pair")
         if pid == "prose_seeded" and round(temp, 4) == 0.8 and not ctrl_pair:
@@ -218,13 +218,10 @@ def _validate_matrix_design(
                         )
         cells_by_id[cid] = {**cell, "seeds": valid_seeds, "temperature": temp, "conf_thresh": conf}
 
-    is_full = (
-        _BUILTIN_PROMPTS.issubset(prompt_ids_seen)
-        and all(_FULL_TEMPS.issubset(temps_by_prompt[p]) and p in t1_conf_prompts for p in _BUILTIN_PROMPTS)
-        and sampled_prompts.issubset(greedy_prompts)
-        and repeats >= 3
-        and not arm_errors
+    full_scope_missing = evaluate_full_scope_qualification(
+        cells_by_id, repeats, matrix_prompts=matrix_spec.get("prompts", []), payload_prompts=payload_prompts
     )
+    is_full = not full_scope_missing and not arm_errors and not control_errors
     scope = "full_4arm" if is_full else "scoped_4arm"
     controls_checked = {
         "seed_divergence": "checked" if sampled_prompts else "not_applicable_no_sampled_cells",
@@ -235,7 +232,7 @@ def _validate_matrix_design(
             else ("checked" if sampled_prompts.issubset(greedy_prompts) else "unavailable_scoped_no_greedy_cell")
         ),
     }
-    return cells_by_id, repeats, arm_errors, control_errors, scope, controls_checked
+    return cells_by_id, repeats, arm_errors, control_errors, scope, controls_checked, full_scope_missing
 
 
 def _check_divergence_controls(
@@ -360,10 +357,19 @@ def evaluate_parity_gates(
     expected_keys: Optional[Set[Tuple[int, str, int, str]]] = None
     scope = "adhoc"
     controls_checked: Dict[str, str] = {}
+    full_scope_missing: List[str] = []
     pinned_prompt_by_id: Dict[str, List[int]] = {}
 
     if matrix_spec is not None:
-        cells_by_id, repeats, arm_list_errors, control_design_errors, scope, controls_checked = _validate_matrix_design(matrix_spec)
+        (
+            cells_by_id,
+            repeats,
+            arm_list_errors,
+            control_design_errors,
+            scope,
+            controls_checked,
+            full_scope_missing,
+        ) = _validate_matrix_design(matrix_spec, prompts)
         req_prompts = {str(c["prompt_id"]) for c in cells_by_id.values()}
         pinned_prompt_by_id, prompt_pin_spec_errors = _parse_prompt_pins(prompts, req_prompts)
         expected_keys = {
@@ -543,8 +549,10 @@ def evaluate_parity_gates(
     )
     return {
         "passed": passed,
+        "full_4arm_qualified": bool(passed and scope == "full_4arm"),
         "fork_3arm_passed": fork_3arm_passed,
         "scope": scope,
+        "full_scope_missing": full_scope_missing,
         "controls_checked": controls_checked,
         "expected_measured_trials": len(expected_keys) if expected_keys is not None else len(measured),
         "measured_trials": len(measured),

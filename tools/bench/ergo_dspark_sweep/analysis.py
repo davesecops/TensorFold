@@ -216,16 +216,23 @@ def render_markdown_report(payload: Dict[str, Any]) -> str:
     if prov.get("host_after"):
         lines.append(f"- **Host (after):** `{prov['host_after']}`")
 
-    verdict = "PASS" if parity.get("passed") else "FAIL"
-    fork_verdict = "PASS" if parity.get("fork_3arm_passed") else "FAIL"
     scope = parity.get("scope", "unknown")
+    full_ok = bool(parity.get("passed")) and bool(parity.get("full_4arm_qualified", scope == "full_4arm"))
+    if not parity.get("passed"):
+        verdict = "FAIL"
+    elif full_ok:
+        verdict = "PASS (full default 4-arm sweep)"
+    else:
+        verdict = "PASS (scoped 4-arm subset — not a full default sweep)"
+    fork_verdict = "PASS" if parity.get("fork_3arm_passed") else "FAIL"
     exp_n = parity.get("expected_measured_trials", parity.get("measured_trials", 0))
     lines.extend(
         [
             "",
             "## Parity & Negative-Control Gates",
             "",
-            f"- **Overall 4-arm verdict:** **{verdict}** (scope=`{scope}`, Fork 3-arm verdict: **{fork_verdict}**, "
+            f"- **Overall 4-arm verdict:** **{verdict}** (scope=`{scope}`, full_4arm_qualified=`{full_ok}`, "
+            f"Fork 3-arm verdict: **{fork_verdict}**, "
             f"{parity.get('measured_trials', 0)}/{exp_n} measured trials across {parity.get('checked_tuples', 0)} tuples)",
             f"- **Controls checked:** `{parity.get('controls_checked', {})}`",
             f"- **Missing / duplicate / unexpected trials:** "
@@ -241,6 +248,11 @@ def render_markdown_report(payload: Dict[str, Any]) -> str:
             f"{len(parity.get('gpu_timeouts', []))} / {len(parity.get('trial_errors', []))}",
         ]
     )
+    if parity.get("full_scope_missing"):
+        missing_preview = ", ".join(str(x) for x in parity["full_scope_missing"][:12])
+        extra = len(parity["full_scope_missing"]) - 12
+        suffix = f" (+{extra} more)" if extra > 0 else ""
+        lines.append(f"- **Unmet full-default-sweep requirements:** `{missing_preview}{suffix}`")
     for m in parity.get("mismatches", [])[:10]:
         lines.append(
             f"  - Mismatch ({m.get('kind')}) `{m.get('cell_id')}` seed={m.get('seed')} arm=`{m.get('arm')}` "
@@ -302,10 +314,12 @@ def render_markdown_report(payload: Dict[str, Any]) -> str:
         lines.append(
             f"- **`zig build test -Dcpu=apple_m1`:** exit `{t_gate.get('exit_code')}`"
             + (f" — `{t_gate.get('first_diagnostic')}`" if t_gate.get("first_diagnostic") else "")
+            + (f" (suite skip summary: `{t_gate.get('suite_skip_summary')}`)" if t_gate.get("suite_skip_summary") else "")
         )
         lines.append(
             f"- **Unfiltered `tf-kernel-contract`:** exit `{c_gate.get('exit_code')}`"
             + (f" — `{c_gate.get('first_diagnostic')}`" if c_gate.get("first_diagnostic") else "")
+            + (f" (suite skip summary: `{c_gate.get('suite_skip_summary')}`)" if c_gate.get("suite_skip_summary") else "")
         )
         if c_gate.get("summary_line"):
             lines.append(f"- **Contract SUMMARY:** `{c_gate['summary_line']}`")

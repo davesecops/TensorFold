@@ -566,7 +566,7 @@ class CheckpointDigestAndPhaseAndPr8QATests(unittest.TestCase):
             test_exit=1,
             test_output=mixed,
             contract_exit=1,
-            contract_output="Build Summary: 0/2 steps succeeded; 1 failed; 1 skipped\nerror: unrelated\n",
+            contract_output="step 'tf-kernel-contract' skipped due to compile error\nerror: unrelated\n",
         )
         by_id3 = {it["id"]: it for it in r_mixed}
         self.assertEqual(by_id3["uocr_zeroes"]["status"], "still_fails_upstream")

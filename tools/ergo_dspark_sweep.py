@@ -442,10 +442,23 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if not parity["passed"]:
         print(json.dumps(parity, indent=2), file=sys.stderr)
         return 1
-    print(
-        f"OK: {parity['measured_trials']}/{parity['expected_measured_trials']} measured trials "
-        f"across {parity['checked_tuples']} tuples passed all gates (scope={parity['scope']})."
-    )
+    if args.require_full and not parity.get("full_4arm_qualified"):
+        print("FAILED: receipt is a scoped subset, not a complete full default 4-arm sweep.", file=sys.stderr)
+        print(json.dumps(parity, indent=2), file=sys.stderr)
+        return 1
+    if parity.get("full_4arm_qualified"):
+        print(
+            f"OK [full_4arm]: {parity['measured_trials']}/{parity['expected_measured_trials']} measured trials "
+            f"across {parity['checked_tuples']} tuples passed all gates (complete default 4-arm sweep)."
+        )
+    else:
+        raw_missing = parity.get("full_scope_missing") or []
+        missing = ", ".join(raw_missing[:6]) + (f" (+{len(raw_missing) - 6} more)" if len(raw_missing) > 6 else "")
+        print(
+            f"OK [scoped_4arm]: {parity['measured_trials']}/{parity['expected_measured_trials']} measured trials "
+            f"across {parity['checked_tuples']} tuples passed subset gates "
+            f"(not a full default 4-arm sweep; unmet: {missing})."
+        )
     return 0
 
 
@@ -533,6 +546,7 @@ def build_parser() -> argparse.ArgumentParser:
     v = sub.add_parser("verify", help="re-verify parity and negative controls on a saved sweep JSON")
     v.add_argument("json_path")
     v.add_argument("--out-md", help="optional path to re-render Markdown report")
+    v.add_argument("--require-full", action="store_true", help="exit nonzero unless receipt qualifies as full_4arm")
 
     u = sub.add_parser("upstream-gates", help="run PR #8 macOS base-branch test and contract audit on upstream Arm D")
     u.add_argument("--upstream-ref", default="80f66f0c6")

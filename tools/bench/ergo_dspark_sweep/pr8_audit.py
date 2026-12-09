@@ -18,10 +18,15 @@ _BLOCK_START_RE = re.compile(
     r")"
 )
 _NOISE_PREFIXES = ("failed command:", "PASS ")
-_SKIP_PROVEN_RE = re.compile(
-    r"(?:Build Summary:[^\n]*\b[1-9]\d*\s+skipped\b|skipped due to|step\s+[^\n]*\bskipped\b)",
+_SUITE_SKIP_SUMMARY_RE = re.compile(r"Build Summary:[^\n]*\b[1-9]\d*\s+skipped\b", re.IGNORECASE)
+_LINE_SKIP_RE = re.compile(r"(?:^\s*SKIP\b|\bskipped\b)", re.IGNORECASE)
+_COUNT_SKIP_RE = re.compile(r"\b\d+\s+skipped\b", re.IGNORECASE)
+_CONTRACT_STEP_SKIP_RE = re.compile(
+    r"(?:^\s*SKIP\s+['\"]?tf-kernel-contract['\"]?(?![A-Za-z0-9_.-])|"
+    r"(?:^|\bstep\s+)['\"]?tf-kernel-contract['\"]?[^:\n]*\bskipped\b)",
     re.IGNORECASE,
 )
+_GENERIC_SKIP_CONTEXTS = frozenset({"build.zig", "tensorfold.zig"})
 
 # Each rule is (context_patterns, diagnostic_patterns); BOTH must match within the same diagnostic block.
 PR8_REPAIR_SPECS: Tuple[Dict[str, Any], ...] = (
@@ -199,11 +204,37 @@ def _block_matches_spec(block: str, spec: Dict[str, Any]) -> bool:
     return False
 
 
-def _log_proves_skipped(log: str, spec_id: str) -> bool:
-    """Return True only when the log explicitly proves the suite/case was skipped before running."""
-    if _SKIP_PROVEN_RE.search(log):
-        return True
-    return f"SKIP {spec_id}" in log
+def extract_suite_skip_summary(log: str) -> str:
+    """Return any gate-level Build Summary line reporting non-zero skipped steps (never attributed to named repairs)."""
+    for raw in log.splitlines():
+        if _SUITE_SKIP_SUMMARY_RE.search(raw):
+            return sanitize_text(raw.strip()[:220])
+    return ""
+
+
+def _ident_matches_line(ident: str, line: str) -> bool:
+    """Match a repair/file/symbol identifier on token/path boundaries so repair.zig cannot match pair.zig."""
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(ident)}(?![A-Za-z0-9_.-])", line) is not None
+
+
+def _match_named_skip(log: str, spec: Dict[str, Any]) -> Optional[str]:
+    """Return a skip line only when it explicitly identifies this repair or a build step demonstrably covering it."""
+    identifiers = {spec["id"]}
+    for ctx_pats, _ in spec["rules"]:
+        identifiers.update(c for c in ctx_pats if c not in _GENERIC_SKIP_CONTEXTS)
+    for raw in log.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("Build Summary:", "PASS ", "failed command:")):
+            continue
+        if _BLOCK_START_RE.match(raw) or any(m in stripped for m in _FAILURE_MARKERS):
+            continue
+        if not _LINE_SKIP_RE.search(stripped) or _COUNT_SKIP_RE.search(stripped):
+            continue
+        if spec["suite"] == "contract" and _CONTRACT_STEP_SKIP_RE.search(stripped):
+            return sanitize_text(stripped[:220])
+        if any(_ident_matches_line(ident, stripped) for ident in identifiers):
+            return sanitize_text(stripped[:220])
+    return None
 
 
 def _format_block_evidence(block: str) -> str:
@@ -256,9 +287,9 @@ def classify_pr8_upstream_gates(
         ):
             status = "still_present_in_source"
             evidence = "contract failed elsewhere; baseline source still omits `thread` qualifiers"
-        elif _log_proves_skipped(log, spec["id"]):
+        elif (skip_ev := _match_named_skip(log, spec)) is not None:
             status = "skipped_due_to_earlier_failure"
-            evidence = f"gate exited {rc}; log reports step skipped" + (f" ({first_diag})" if first_diag else "")
+            evidence = f"gate exited {rc}; named skip: {skip_ev}"
         else:
             status = "undetermined"
             evidence = f"gate exited {rc}; no anchored signature matched" + (
@@ -339,6 +370,7 @@ def run_upstream_pr8_audit(
         "zig_build_test": {
             "exit_code": t_rc,
             "first_diagnostic": first_relevant_diagnostic(t_out) if t_rc != 0 else "",
+            "suite_skip_summary": extract_suite_skip_summary(t_out),
             "tail": sanitize_text("\n".join(t_out.splitlines()[-40:])),
         },
         "kernel_contract": {
@@ -346,6 +378,7 @@ def run_upstream_pr8_audit(
             "exit_code": c_rc,
             "summary_line": summary_line,
             "first_diagnostic": first_relevant_diagnostic(c_out) if (c_rc is not None and c_rc != 0) else "",
+            "suite_skip_summary": extract_suite_skip_summary(c_out) if c_rc is not None else "",
             "tail": sanitize_text("\n".join(c_out.splitlines()[-40:])),
         },
         "pr8_items": items,
