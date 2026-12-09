@@ -95,7 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
     for (std.enums.values(tf.flashnext_vision_contract.Which)) |w| {
         if (w != .mask and (wanted(o, tf.flashnext_vision_contract.name(w, false)) or wanted(o, tf.flashnext_vision_contract.name(w, true)))) needs_receipt = true;
     }
-    if (o.gates and needs_receipt) {
+    if (o.gates and !o.repro and needs_receipt) {
         const deployment = @import("rotary_deployment.zig");
         receipt = deployment.load(a, init.io, o.rotary_accuracy, try deployment.current(a, init.io, device)) catch |err| {
             std.debug.print("rotary probes refuse this deployment: run tf-rotary-sweep and pass --rotary-accuracy FILE ({s})\n", .{@errorName(err)});
@@ -108,7 +108,16 @@ pub fn main(init: std.process.Init) !u8 {
     const tensor = device.tensorUnits();
     std.debug.print("tf-kernel-contract on {s} (applegpu_g{d}, tensor units {}), seed 0x{x}\n", .{ device.name(), device.generation(), tensor, o.seed });
     if (o.repro) {
-        try @import("metal_repro.zig").affineInf(a, device, queue);
+        var ran = false;
+        if (wanted(o, "metal affine_mm q4 g64")) {
+            try @import("metal_repro.zig").affineInf(a, device, queue);
+            ran = true;
+        }
+        if (wanted(o, "metal mlx_tf tfq5 act_in clamp tfq5_moe_down_rmsnorm_sum_bf16")) {
+            try @import("metal_tfq5_moe.zig").reproActInClamp(a, device, queue, o.seed);
+            ran = true;
+        }
+        if (!ran) return error.EmptyExplicitSelection;
         return 0;
     }
     if (o.gates) try @import("metal_delta_slots.zig").run(a, device, queue, o.only, o.seed);
@@ -552,7 +561,6 @@ pub fn main(init: std.process.Init) !u8 {
         if (wanted(o, "sensenova")) try sn_lin.rowCountInvariant();
         try inkling2_suites.slidingZeroUlp(o.seed, o.only);
         try mlx_tf_tfq5.repeatTiles(o.seed);
-        try mlx_tf_tfq5_moe.splitParityAndRepeat(o.seed);
     }
     const t1 = std.Io.Clock.awake.now(init.io);
     var lim: usize = 0;

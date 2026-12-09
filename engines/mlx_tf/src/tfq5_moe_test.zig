@@ -92,9 +92,24 @@ test "tfq5_moe_down_rmsnorm_sum_bf16 fences device scratch across all threadgrou
     try std.testing.expectError(error.MissingDeviceFence, checkDeviceFenceBarriers(broken));
 }
 
-test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row multi-slot parity and add_res" {
+fn mapMetalInitError(err: mtl.Error) anyerror {
+    return switch (err) {
+        error.NoMetalDevice => error.SkipZigTest,
+        else => err,
+    };
+}
+
+fn failNoMetalDevice(_: usize) mtl.Error!mtl.Context {
+    return error.NoMetalDevice;
+}
+
+fn failCommandQueue(_: usize) mtl.Error!mtl.Context {
+    return error.CommandQueueCreationFailed;
+}
+
+fn runGpuMultiRowMultiSlotParity(init_fn: *const fn (usize) mtl.Error!mtl.Context) !void {
     const shaders = @import("shaders");
-    var ctx = mtl.Context.init(64) catch return;
+    var ctx = init_fn(64) catch |err| return mapMetalInitError(err);
     defer ctx.deinit();
 
     const lib5 = try ctx.compileSource(shaders.tfq5, .fast);
@@ -290,4 +305,13 @@ test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row mult
         const tol = bf16_half_ulp * (@abs(want) + 1.01 * @abs(ff)) + 0x1p-132;
         try std.testing.expectApproxEqAbs(want, gf, tol);
     }
+}
+
+test "tfq5_moe_down_rmsnorm_sum_bf16 GPU test maps NoMetalDevice to SkipZigTest and propagates init failures" {
+    try std.testing.expectError(error.SkipZigTest, runGpuMultiRowMultiSlotParity(failNoMetalDevice));
+    try std.testing.expectError(error.CommandQueueCreationFailed, runGpuMultiRowMultiSlotParity(failCommandQueue));
+}
+
+test "Metal GPU live verification: tfq5_moe_down_rmsnorm_sum_bf16 multi-row multi-slot parity and add_res" {
+    try runGpuMultiRowMultiSlotParity(mtl.Context.init);
 }
