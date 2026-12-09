@@ -113,6 +113,9 @@ def _trial_record(
         "seed": int(seed),
         "prompt_token_ids": list(prompt_ids),
         "prompt_tokens": int(resp.get("prompt_tokens", len(prompt_ids))),
+        "max_context": resp.get("max_context"),
+        "requested_max_tokens": resp.get("requested_max_tokens"),
+        "effective_max_tokens": resp.get("effective_max_tokens"),
         "completion_tokens": int(resp.get("completion_tokens", 0)),
         "rounds": int(resp.get("rounds", 0)),
         "drafts_accepted": int(resp.get("drafts_accepted", 0)),
@@ -294,6 +297,9 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    if args.max_context < 1:
+        print("ERROR: --max-context must be >= 1", file=sys.stderr)
+        return 2
     if args.mode == "live" and (not args.model or not args.draft):
         print("ERROR: --model and --draft are required when --mode live", file=sys.stderr)
         return 2
@@ -384,6 +390,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                         "fork_draft_quant": args.draft_quant,
                         "upstream_draft_quant": upstream_draft_quant,
                         "force_simd": bool(args.force_simd),
+                        "max_context": int(args.max_context),
                         "build_force_simd_checked": bool(args.build_force_simd),
                         "cli_args": [runtime.sanitize_text(a) for a in raw_argv],
                         "lock": {

@@ -279,8 +279,8 @@ pub fn main(init: std.process.Init) !u8 {
         try appendJsonStr(a, &ready_buf, ctx.deviceName());
         const tail = try std.fmt.allocPrint(
             a,
-            ",\"m5_tensor_ops\":{},\"force_simd\":{},\"load_ms\":{d:.3},\"target_weight_bytes\":{d},\"draft_bf16_weights\":{}}}\n",
-            .{ ctx.has_tensor_ops, ctx.force_simd, load_ms, m.w.total_bytes, bf16_weights },
+            ",\"m5_tensor_ops\":{},\"force_simd\":{},\"max_context\":{d},\"load_ms\":{d:.3},\"target_weight_bytes\":{d},\"draft_bf16_weights\":{}}}\n",
+            .{ ctx.has_tensor_ops, ctx.force_simd, m.max_context, load_ms, m.w.total_bytes, bf16_weights },
         );
         defer a.free(tail);
         try ready_buf.appendSlice(a, tail);
@@ -425,9 +425,14 @@ pub fn main(init: std.process.Init) !u8 {
         defer resp.deinit(a);
         const head = try std.fmt.allocPrint(
             a,
-            "{{\"ok\":true,\"seed\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"rounds\":{d},\"drafts_accepted\":{d},\"drafts_proposed\":{d},\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"wall_ms\":{d:.4},\"tok_per_sec\":{d:.4},\"e2e_tok_per_sec\":{d:.4},\"token_sha256\":\"{s}\",\"draft_ms\":{d:.4},\"verify_ms\":{d:.4},\"ingest_ms\":{d:.4},\"token_ids\":",
+            "{{\"ok\":true,\"seed\":{d},\"max_context\":{d},\"requested_max_tokens\":{d},\"effective_max_tokens\":{d},\"is_greedy\":{},\"conf_truncation_enabled\":{},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"rounds\":{d},\"drafts_accepted\":{d},\"drafts_proposed\":{d},\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"wall_ms\":{d:.4},\"tok_per_sec\":{d:.4},\"e2e_tok_per_sec\":{d:.4},\"token_sha256\":\"{s}\",\"draft_ms\":{d:.4},\"verify_ms\":{d:.4},\"ingest_ms\":{d:.4},\"token_ids\":",
             .{
                 sp.seed,
+                m.max_context,
+                req_max,
+                max_toks,
+                sp.temperature <= 1e-6,
+                conf_thresh > 0.0,
                 prompt_ids.len,
                 stats.tokens_generated,
                 stats.rounds,

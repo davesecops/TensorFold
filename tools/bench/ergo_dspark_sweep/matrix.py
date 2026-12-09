@@ -5,43 +5,31 @@ import json
 from pathlib import Path
 from typing import Iterable, Optional, Sequence, Tuple
 
+from .qualification import (
+    DEFAULT_MAX_CONTEXT,
+    FULL_MIN_REPEATS,
+    FULL_MIN_SAMPLED_SEEDS,
+    PROFILE_BASE_MAX_TOKENS,
+    WORKER_GREEDY_TEMP_F32,
+    check_cell_prompt_cap_consistency,
+    conf_truncation_enabled,
+    evaluate_full_scope_qualification,
+    is_greedy_temperature,
+    min_p_enabled,
+    reconcile_effective_budgets,
+    recover_context_limits,
+    to_worker_f32,
+    top_p_truncation_enabled,
+)
+
 ARM_ORDER: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn", "upstream-6322")
 FORK_ARMS: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn")
 BUILTIN_PROMPT_IDS: Tuple[str, ...] = ("dijkstra_code", "roofline_prose", "prose_seeded", "reasoning_think")
 DEFAULT_SEEDS: Tuple[int, ...] = (42, 1337, 9001)
-FULL_MIN_SAMPLED_SEEDS: int = 3
-FULL_MIN_REPEATS: int = 3
-PROFILE_BASE_MAX_TOKENS = {"full": 128, "smoke": 16}
 DEFAULT_CONF_THRESH: float = 0.5
 SEED_MIN: int = 0
 SEED_MAX: int = (1 << 64) - 1
 RECEIPT_PROMPTS_PATH = Path(__file__).resolve().parents[2] / "receipt_prompts.json"
-
-
-def conf_truncation_enabled(value: object) -> Optional[bool]:
-    """Return exact worker confidence-truncation mode (value > 0.0), or None if non-finite/out of [0, 1]."""
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        cf = float(value)
-    except (TypeError, ValueError):
-        return None
-    if cf != cf or cf < 0.0 or cf > 1.0:
-        return None
-    return cf > 0.0
-
-
-def is_greedy_temperature(value: object) -> Optional[bool]:
-    """Return exact worker greedy-vs-sampled mode (value <= 1e-6), or None if non-finite or negative."""
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        tf = float(value)
-    except (TypeError, ValueError):
-        return None
-    if tf != tf or tf == float("inf") or tf < 0.0:
-        return None
-    return tf <= 1e-6
 
 
 def validate_seed(value: object) -> int:
@@ -248,7 +236,10 @@ def build_matrix_spec(
     if rotation_granularity not in ("round", "cell"):
         raise ValueError(f"unsupported rotation_granularity: {rotation_granularity!r}")
     if conf_truncation_enabled(conf_thresh) is not True:
-        raise ValueError(f"conf_thresh must be in (0.0, 1.0], got {conf_thresh}")
+        raise ValueError(
+            f"conf_thresh must be a positive worker-f32 value in (0.0, 1.0] (got {conf_thresh!r}; "
+            f"effective f32={to_worker_f32(conf_thresh)!r})"
+        )
 
     base_max_tokens = int(max_tokens) if max_tokens is not None else PROFILE_BASE_MAX_TOKENS[profile]
     if base_max_tokens < 1:
@@ -353,211 +344,3 @@ def build_matrix_spec(
         warmup_tokens=min(8, base_max_tokens),
         rotation_granularity=rotation_granularity,
     )
-
-
-def _approx_eq(a: object, b: float, tol: float = 1e-6) -> bool:
-    if isinstance(a, bool) or a is None:
-        return False
-    try:
-        fa = float(a)
-        return (fa == fa) and abs(fa - b) <= tol
-    except (TypeError, ValueError):
-        return False
-
-
-def _canonical_builtin_prompts(profile: str, receipt_pack_path: Path) -> dict:
-    prose_text, receipt_max_tokens, _, _ = load_receipt_prose_seeded(receipt_pack_path)
-    base_cap = PROFILE_BASE_MAX_TOKENS[profile]
-    prose_cap = min(base_cap, receipt_max_tokens) if profile == "smoke" else base_cap
-    return {
-        "dijkstra_code": {"text": DIJKSTRA_PROMPT, "use_chat": True, "think": False, "max_tokens": base_cap},
-        "roofline_prose": {"text": ROOFLINE_PROMPT, "use_chat": True, "think": False, "max_tokens": base_cap},
-        "prose_seeded": {"text": prose_text, "use_chat": True, "think": False, "max_tokens": prose_cap},
-        "reasoning_think": {"text": REASONING_PROMPT, "use_chat": True, "think": True, "max_tokens": base_cap},
-    }
-
-
-def _check_prompt_list(raw_prompts: object, expected: dict, label: str, missing: list) -> dict:
-    """Validate canonical builtin prompt fields and caps plus non-builtin caps; return prompt max_tokens map."""
-    if not isinstance(raw_prompts, list):
-        missing.append(f"invalid_prompts:{label}")
-        return {}
-    by_id = {str(p.get("prompt_id")): p for p in raw_prompts if isinstance(p, dict) and p.get("prompt_id")}
-    caps = {}
-    for pid, got in by_id.items():
-        mt = got.get("max_tokens")
-        if not isinstance(mt, bool) and isinstance(mt, int) and mt >= 1:
-            caps[pid] = mt
-        elif pid not in expected:
-            missing.append(f"invalid_prompt_max_tokens:{label}:{pid}:{mt}")
-    for pid, spec in expected.items():
-        got = by_id.get(pid)
-        if got is None:
-            missing.append(f"missing_prompt:{label}:{pid}")
-            continue
-        if str(got.get("text", "")) != spec["text"]:
-            missing.append(f"prompt_mismatch:{label}:{pid}:text")
-        if got.get("use_chat") is not spec["use_chat"]:
-            missing.append(f"prompt_mismatch:{label}:{pid}:use_chat")
-        if got.get("think") is not spec["think"]:
-            missing.append(f"prompt_mismatch:{label}:{pid}:think")
-        if caps.get(pid) != spec["max_tokens"]:
-            missing.append(f"prompt_budget_mismatch:{label}:{pid}:{got.get('max_tokens')}!={spec['max_tokens']}")
-    return caps
-
-
-def check_cell_prompt_cap_consistency(
-    cells_by_id: dict,
-    matrix_prompts: object,
-    payload_prompts: object,
-    *,
-    receipt_pack_path: Path = RECEIPT_PROMPTS_PATH,
-) -> list:
-    """Verify every cell's max_tokens matches its declared prompt cap (preserving prose_seeded__t0.8_receipt)."""
-    errors = []
-    _, receipt_max_tokens, _, _ = load_receipt_prose_seeded(receipt_pack_path)
-    prompt_caps = {}
-    for label, raw in (("matrix", matrix_prompts), ("prompts", payload_prompts)):
-        if not isinstance(raw, list):
-            continue
-        for p in raw:
-            if not isinstance(p, dict) or not p.get("prompt_id"):
-                continue
-            pid = str(p["prompt_id"])
-            mt = p.get("max_tokens")
-            if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
-                if "max_tokens" in p:
-                    errors.append({"error": "invalid_prompt_max_tokens", "source": label, "prompt_id": pid, "max_tokens": mt})
-                continue
-            if pid in prompt_caps and prompt_caps[pid] != mt:
-                errors.append({"error": "prompt_cap_mismatch", "prompt_id": pid, "matrix_cap": prompt_caps[pid], "prompts_cap": mt})
-            else:
-                prompt_caps[pid] = mt
-    for cid, cell in sorted(cells_by_id.items()):
-        pid = str(cell.get("prompt_id"))
-        if pid not in prompt_caps:
-            continue
-        p_cap = prompt_caps[pid]
-        c_cap = cell.get("max_tokens")
-        if cid == "prose_seeded__t0.8_receipt":
-            if isinstance(c_cap, bool) or not isinstance(c_cap, int) or c_cap < 1 or c_cap > p_cap:
-                errors.append({"error": "cell_prompt_cap_mismatch", "cell_id": cid, "prompt_id": pid, "expected_max": p_cap, "actual": c_cap})
-        elif isinstance(c_cap, bool) or not isinstance(c_cap, int) or c_cap != p_cap:
-            errors.append({"error": "cell_prompt_cap_mismatch", "cell_id": cid, "prompt_id": pid, "expected": p_cap, "actual": c_cap})
-    return errors
-
-
-def evaluate_full_scope_qualification(
-    cells_by_id: dict,
-    repeats: int,
-    *,
-    profile: object = None,
-    matrix_prompts: object = None,
-    payload_prompts: object = None,
-    receipt_pack_path: Path = RECEIPT_PROMPTS_PATH,
-) -> list:
-    """Return unmet requirements for a complete default 4-arm sweep from matrix regimes, caps, and receipt pack."""
-    missing = []
-    if repeats < FULL_MIN_REPEATS:
-        missing.append(f"repeats={repeats} < {FULL_MIN_REPEATS}")
-
-    eff_profile = profile if profile in PROFILE_BASE_MAX_TOKENS else None
-    if eff_profile is None:
-        missing.append(f"invalid_profile:{profile!r}")
-        eff_profile = "full"
-
-    canon_prompts = _canonical_builtin_prompts(eff_profile, receipt_pack_path)
-    m_caps = _check_prompt_list(matrix_prompts, canon_prompts, "matrix", missing)
-    p_caps = _check_prompt_list(payload_prompts, canon_prompts, "prompts", missing)
-    for pid in sorted(set(m_caps) | set(p_caps)):
-        if m_caps.get(pid) != p_caps.get(pid):
-            missing.append(f"prompt_budget_mismatch:matrix_vs_prompts:{pid}:{m_caps.get(pid)}!={p_caps.get(pid)}")
-    prompt_caps = {pid: m_caps[pid] for pid in set(m_caps) & set(p_caps) if m_caps[pid] == p_caps[pid]}
-
-    _, receipt_max_tokens, receipt_seed, receipt_ctrl_seed = load_receipt_prose_seeded(receipt_pack_path)
-    base_cap = PROFILE_BASE_MAX_TOKENS[eff_profile]
-    receipt_cell_cap = min(base_cap, receipt_max_tokens) if eff_profile == "smoke" else receipt_max_tokens
-    req_regimes = _temperature_regimes(DEFAULT_CONF_THRESH, None)
-    required_cells = []
-    for pid in BUILTIN_PROMPT_IDS:
-        for reg in req_regimes:
-            is_prose_t08 = pid == "prose_seeded" and reg["key"] == "t0.8"
-            required_cells.append(
-                {
-                    "cell_id": f"{pid}__{reg['key']}",
-                    "prompt_id": pid,
-                    "temperature": float(reg["temperature"]),
-                    "top_p": float(reg["top_p"]),
-                    "top_k": int(reg["top_k"]),
-                    "min_p": float(reg["min_p"]),
-                    "max_tokens": canon_prompts[pid]["max_tokens"],
-                    "require_positive_conf": (reg["key"] == "t1.0_conf"),
-                    "control_pair": (receipt_seed, receipt_ctrl_seed) if is_prose_t08 else None,
-                }
-            )
-    required_cells.append(
-        {
-            "cell_id": "prose_seeded__t0.8_receipt",
-            "prompt_id": "prose_seeded",
-            "temperature": 0.8,
-            "top_p": 1.0,
-            "top_k": 0,
-            "min_p": 0.0,
-            "max_tokens": receipt_cell_cap,
-            "require_positive_conf": False,
-            "control_pair": (receipt_seed, receipt_ctrl_seed),
-        }
-    )
-
-    for req in required_cells:
-        cid = req["cell_id"]
-        cell = cells_by_id.get(cid)
-        if cell is None:
-            missing.append(f"missing_cell:{cid}")
-            continue
-        if str(cell.get("prompt_id")) != req["prompt_id"]:
-            missing.append(f"param_mismatch:{cid}:prompt_id")
-            continue
-        for fname in ("temperature", "top_p", "min_p"):
-            if not _approx_eq(cell.get(fname), req[fname]):
-                missing.append(f"param_mismatch:{cid}:{fname}")
-        top_k = cell.get("top_k")
-        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k != req["top_k"]:
-            missing.append(f"param_mismatch:{cid}:top_k")
-        # Enforce exact worker zero/positive confidence-truncation discriminator (no 1e-6 tolerance across 0).
-        conf_on = conf_truncation_enabled(cell.get("conf_thresh", 0.0))
-        if req["require_positive_conf"]:
-            if conf_on is not True:
-                missing.append(f"param_mismatch:{cid}:conf_thresh_expected_positive")
-        elif conf_on is not False:
-            missing.append(f"param_mismatch:{cid}:conf_thresh_expected_0")
-        cell_cap = cell.get("max_tokens")
-        if isinstance(cell_cap, bool) or not isinstance(cell_cap, int) or cell_cap != req["max_tokens"]:
-            missing.append(f"cell_budget_mismatch:{cid}:{cell_cap}!={req['max_tokens']}")
-        seeds = cell.get("seeds") or []
-        if req["temperature"] > 0.0 and len(set(seeds)) < FULL_MIN_SAMPLED_SEEDS:
-            missing.append(f"insufficient_seeds:{cid}:{len(set(seeds))}<{FULL_MIN_SAMPLED_SEEDS}")
-        if req["control_pair"] is not None:
-            c0, c1 = req["control_pair"]
-            cp = cell.get("control_seed_pair")
-            if not isinstance(cp, list) or len(cp) != 2 or tuple(cp) != (c0, c1) or c0 not in seeds or c1 not in seeds:
-                missing.append(f"missing_receipt_control_seeds:{cid}:{c0},{c1}")
-
-    # Reconcile every cell's effective cap (including optional extra cells) with its prompt cap, preserving receipt override.
-    for cid, cell in sorted(cells_by_id.items()):
-        pid = str(cell.get("prompt_id"))
-        if cid == "prose_seeded__t0.8_receipt":
-            continue
-        if pid not in prompt_caps:
-            missing.append(f"missing_prompt_cap:{cid}:{pid}")
-            continue
-        c_cap = cell.get("max_tokens")
-        if isinstance(c_cap, bool) or not isinstance(c_cap, int) or c_cap != prompt_caps[pid]:
-            missing.append(f"cell_prompt_cap_mismatch:{cid}:{c_cap}!={prompt_caps[pid]}")
-
-    # Every prompt with sampled cells must also have a greedy anchor cell using the workers' exact <= 1e-6 discriminator.
-    greedy_prompts = {str(c["prompt_id"]) for c in cells_by_id.values() if is_greedy_temperature(c.get("temperature")) is True}
-    sampled_prompts = {str(c["prompt_id"]) for c in cells_by_id.values() if is_greedy_temperature(c.get("temperature")) is False}
-    for pid in sorted(sampled_prompts - greedy_prompts):
-        missing.append(f"missing_greedy_anchor:{pid}")
-    return missing

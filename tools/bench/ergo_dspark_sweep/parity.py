@@ -6,7 +6,9 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .matrix import (
     ARM_ORDER, FORK_ARMS, SEED_MAX, SEED_MIN, check_cell_prompt_cap_consistency,
-    conf_truncation_enabled, evaluate_full_scope_qualification, is_greedy_temperature, token_sha256, validate_seed,
+    conf_truncation_enabled, evaluate_full_scope_qualification, is_greedy_temperature,
+    min_p_enabled, reconcile_effective_budgets, to_worker_f32, token_sha256,
+    top_p_truncation_enabled, validate_seed,
 )
 
 _SHA64 = re.compile(r"^[0-9a-f]{64}$")
@@ -19,28 +21,10 @@ def first_token_diff(ref_ids: Sequence[int], got_ids: Sequence[int]) -> Dict[str
     limit = min(len(ref_ids), len(got_ids))
     for idx in range(limit):
         if int(ref_ids[idx]) != int(got_ids[idx]):
-            return {
-                "first_diff_index": idx,
-                "reference_token_id": int(ref_ids[idx]),
-                "actual_token_id": int(got_ids[idx]),
-                "reference_len": len(ref_ids),
-                "actual_len": len(got_ids),
-            }
+            return {"first_diff_index": idx, "reference_token_id": int(ref_ids[idx]), "actual_token_id": int(got_ids[idx]), "reference_len": len(ref_ids), "actual_len": len(got_ids)}
     if len(ref_ids) != len(got_ids):
-        return {
-            "first_diff_index": limit,
-            "reference_token_id": int(ref_ids[limit]) if limit < len(ref_ids) else None,
-            "actual_token_id": int(got_ids[limit]) if limit < len(got_ids) else None,
-            "reference_len": len(ref_ids),
-            "actual_len": len(got_ids),
-        }
-    return {
-        "first_diff_index": None,
-        "reference_token_id": None,
-        "actual_token_id": None,
-        "reference_len": len(ref_ids),
-        "actual_len": len(got_ids),
-    }
+        return {"first_diff_index": limit, "reference_token_id": int(ref_ids[limit]) if limit < len(ref_ids) else None, "actual_token_id": int(got_ids[limit]) if limit < len(got_ids) else None, "reference_len": len(ref_ids), "actual_len": len(got_ids)}
+    return {"first_diff_index": None, "reference_token_id": None, "actual_token_id": None, "reference_len": len(ref_ids), "actual_len": len(got_ids)}
 
 
 def _is_int(v: Any) -> bool:
@@ -69,7 +53,7 @@ def _finite_float(v: Any) -> Optional[float]:
 
 
 def _float_close(a: Any, b: Any, tol: float = 1e-6) -> bool:
-    fa, fb = _finite_float(a), _finite_float(b)
+    fa, fb = to_worker_f32(a), to_worker_f32(b)
     return fa is not None and fb is not None and abs(fa - fb) <= tol
 
 
@@ -108,13 +92,13 @@ def _parse_prompt_pins(
 def _validate_matrix_design(
     matrix_spec: Dict[str, Any],
     payload_prompts: Optional[Sequence[Dict[str, Any]]] = None,
-) -> Tuple[Dict[str, Dict[str, Any]], int, List[Dict[str, Any]], List[Dict[str, Any]], str, Dict[str, str], List[str]]:
-    """Validate matrix.arms, repeats, cells, negative-control design, and full-sweep qualification."""
+) -> Tuple[Dict[str, Dict[str, Any]], int, List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
+    """Validate matrix.arms, repeats, cells, and negative-control design declarations."""
     arm_errors: List[Dict[str, Any]] = []
     control_errors: List[Dict[str, Any]] = []
     cells_by_id: Dict[str, Dict[str, Any]] = {}
     if not isinstance(matrix_spec, dict):
-        return cells_by_id, 0, [{"error": "missing_or_invalid_matrix"}], control_errors, "invalid", {}, ["invalid_matrix"]
+        return cells_by_id, 0, [{"error": "missing_or_invalid_matrix"}], control_errors, {}
 
     raw_arms = matrix_spec.get("arms")
     if not isinstance(raw_arms, list) or not all(isinstance(a, str) for a in raw_arms):
@@ -143,7 +127,7 @@ def _validate_matrix_design(
     raw_cells = matrix_spec.get("cells")
     if not isinstance(raw_cells, list) or not raw_cells:
         control_errors.append({"error": "empty_or_invalid_matrix_cells"})
-        return cells_by_id, repeats, arm_errors, control_errors, "invalid", {}, ["empty_matrix_cells"]
+        return cells_by_id, repeats, arm_errors, control_errors, {}
 
     greedy_prompts: Set[str] = set()
     sampled_prompts: Set[str] = set()
@@ -217,12 +201,6 @@ def _validate_matrix_design(
     control_errors.extend(
         check_cell_prompt_cap_consistency(cells_by_id, matrix_spec.get("prompts"), payload_prompts)
     )
-    full_scope_missing = evaluate_full_scope_qualification(
-        cells_by_id, repeats, profile=matrix_spec.get("profile"),
-        matrix_prompts=matrix_spec.get("prompts"), payload_prompts=payload_prompts,
-    )
-    is_full = not full_scope_missing and not arm_errors and not control_errors
-    scope = "full_4arm" if is_full else "scoped_4arm"
     controls_checked = {
         "seed_divergence": "checked" if sampled_prompts else "not_applicable_no_sampled_cells",
         "control_seed_pair": "checked" if has_ctrl_pair else "not_applicable_no_control_pair",
@@ -232,7 +210,7 @@ def _validate_matrix_design(
             else ("checked" if sampled_prompts.issubset(greedy_prompts) else "unavailable_scoped_no_greedy_cell")
         ),
     }
-    return cells_by_id, repeats, arm_errors, control_errors, scope, controls_checked, full_scope_missing
+    return cells_by_id, repeats, arm_errors, control_errors, controls_checked
 
 
 def _check_divergence_controls(
@@ -329,9 +307,12 @@ def _check_trial_params(
     tg, cg = is_greedy_temperature(t.get("temperature")), is_greedy_temperature(cell.get("temperature", 0.0))
     if tg is None or cg is None or tg != cg or not _float_close(t.get("temperature"), cell.get("temperature", 0.0)):
         out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "temperature", "expected": cell.get("temperature"), "actual": t.get("temperature")})
-    for fname in ("top_p", "min_p"):
-        if not _float_close(t.get(fname), cell.get(fname, 0.0)):
-            out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": fname, "expected": cell.get(fname), "actual": t.get(fname)})
+    tp_t, tp_c = top_p_truncation_enabled(t.get("top_p")), top_p_truncation_enabled(cell.get("top_p", 1.0))
+    if tp_t is None or tp_c is None or tp_t != tp_c or not _float_close(t.get("top_p"), cell.get("top_p", 1.0)):
+        out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "top_p", "expected": cell.get("top_p"), "actual": t.get("top_p")})
+    mp_t, mp_c = min_p_enabled(t.get("min_p", 0.0)), min_p_enabled(cell.get("min_p", 0.0))
+    if mp_t is None or mp_c is None or mp_t != mp_c or not _float_close(t.get("min_p", 0.0), cell.get("min_p", 0.0)):
+        out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "min_p", "expected": cell.get("min_p"), "actual": t.get("min_p")})
     if not _is_int(t.get("top_k")) or int(t["top_k"]) != int(cell.get("top_k", 0)):
         out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "top_k", "expected": cell.get("top_k"), "actual": t.get("top_k")})
 
@@ -342,6 +323,7 @@ def evaluate_parity_gates(
     expected_arms: Sequence[str] = ARM_ORDER,
     matrix_spec: Optional[Dict[str, Any]] = None,
     prompts: Optional[Sequence[Dict[str, Any]]] = None,
+    provenance: Optional[Dict[str, Any]] = None,
     require_all_arms: bool = True,
 ) -> Dict[str, Any]:
     """Enforce 4-arm completeness, parameter/token/prompt-pin integrity, parity, and negative-control gates."""
@@ -367,17 +349,25 @@ def evaluate_parity_gates(
     pinned_prompt_by_id: Dict[str, List[int]] = {}
 
     if matrix_spec is not None:
-        (
-            cells_by_id,
-            repeats,
-            arm_list_errors,
-            control_design_errors,
-            scope,
-            controls_checked,
-            full_scope_missing,
-        ) = _validate_matrix_design(matrix_spec, prompts)
+        cells_by_id, repeats, arm_list_errors, control_design_errors, controls_checked = _validate_matrix_design(
+            matrix_spec, prompts
+        )
         req_prompts = {str(c["prompt_id"]) for c in cells_by_id.values()}
         pinned_prompt_by_id, prompt_pin_spec_errors = _parse_prompt_pins(prompts, req_prompts)
+        eff_caps_by_cell, budget_errors = reconcile_effective_budgets(
+            cells_by_id, pinned_prompt_by_id, measured, provenance
+        )
+        param_mismatches.extend(budget_errors)
+        if not cells_by_id:
+            full_scope_missing = ["empty_or_invalid_matrix_cells"]
+            scope = "invalid"
+        else:
+            full_scope_missing = evaluate_full_scope_qualification(
+                cells_by_id, repeats, profile=matrix_spec.get("profile"),
+                matrix_prompts=matrix_spec.get("prompts"), payload_prompts=prompts,
+                effective_caps_by_cell=eff_caps_by_cell,
+            )
+            scope = "full_4arm" if (not full_scope_missing and not arm_list_errors and not control_design_errors) else "scoped_4arm"
         expected_keys = {
             (r, cid, int(seed), arm)
             for r in range(repeats)
@@ -526,7 +516,7 @@ def evaluate_parity_gates(
         and not any(set(m.get("missing_arms") or []) & _FORK_ARM_SET for m in missing_arms)
         and not any(r.get("arm") in _FORK_ARM_SET for r in duplicate_trials)
         and not any(r.get("arm") in _FORK_ARM_SET for r in unexpected_trials)
-        and not any(r.get("arm") in _FORK_ARM_SET for r in param_mismatches)
+        and not any((r.get("arm") is None or r.get("arm") in _FORK_ARM_SET) for r in param_mismatches)
         and not any(r.get("arm") in _FORK_ARM_SET for r in gpu_timeouts)
         and not any(r.get("arm") in _FORK_ARM_SET for r in trial_errors)
         and not fork_missing_arms
@@ -587,10 +577,12 @@ def validate_receipt(payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_matrix = payload.get("matrix")
     raw_prompts = payload.get("prompts")
     raw_trials = payload.get("trials")
+    raw_prov = payload.get("provenance")
     return evaluate_parity_gates(
         raw_trials if isinstance(raw_trials, list) else [],
         expected_arms=ARM_ORDER,
         matrix_spec=raw_matrix if isinstance(raw_matrix, dict) else {},
         prompts=raw_prompts if isinstance(raw_prompts, list) else [],
+        provenance=raw_prov,
         require_all_arms=True,
     )
