@@ -100,11 +100,12 @@ def evaluate_parity_gates(
             continue
         by_tuple[key].append(t)
 
-    # Canonical reference hash per (prompt_id, cell_id, seed) and greedy anchor map per prompt_id.
+    # Canonical reference hash & token sequence per (prompt_id, cell_id, seed) and greedy anchor map per prompt_id.
     tuple_sha: Dict[Tuple[str, str, int], str] = {}
-    greedy_sha_by_prompt: Dict[str, str] = {}
+    greedy_anchor_by_prompt: Dict[str, Tuple[str, List[int]]] = {}
     cell_temp: Dict[Tuple[str, str], float] = {}
-    cell_seeds: Dict[Tuple[str, str], Dict[int, str]] = defaultdict(dict)
+    cell_seeds: Dict[Tuple[str, str], Dict[int, Tuple[str, List[int]]]] = defaultdict(dict)
+    cell_control_pair: Dict[Tuple[str, str], Optional[Tuple[int, int]]] = {}
     expected_arm_set = set(expected_arms)
 
     for (prompt_id, cell_id, seed), group in sorted(by_tuple.items()):
@@ -145,14 +146,17 @@ def evaluate_parity_gates(
                 )
 
         ref_sha = str(ref["token_sha256"])
-        ref_ids = ref.get("token_ids") or []
+        ref_ids = [int(x) for x in (ref.get("token_ids") or [])]
         ref_prompt_ids = ref.get("prompt_token_ids")
         tuple_sha[(prompt_id, cell_id, seed)] = ref_sha
         temp = float(ref["temperature"])
         cell_temp[(prompt_id, cell_id)] = temp
-        cell_seeds[(prompt_id, cell_id)][seed] = ref_sha
-        if temp <= 0.0 and prompt_id not in greedy_sha_by_prompt:
-            greedy_sha_by_prompt[prompt_id] = ref_sha
+        cell_seeds[(prompt_id, cell_id)][seed] = (ref_sha, ref_ids)
+        if ref.get("control_seed_pair"):
+            cp = ref["control_seed_pair"]
+            cell_control_pair[(prompt_id, cell_id)] = (int(cp[0]), int(cp[1]))
+        if temp <= 0.0 and prompt_id not in greedy_anchor_by_prompt:
+            greedy_anchor_by_prompt[prompt_id] = (ref_sha, ref_ids)
 
         for t in group:
             if ref_prompt_ids is not None and t.get("prompt_token_ids") is not None:
@@ -193,7 +197,7 @@ def evaluate_parity_gates(
         temp = cell_temp[(prompt_id, cell_id)]
         if temp <= 0.0:
             continue
-        distinct_shas = set(seed_map.values())
+        distinct_shas = {sha for sha, _ in seed_map.values()}
         if len(seed_map) >= 2 and len(distinct_shas) < 2:
             seed_divergence_failures.append(
                 {
@@ -204,27 +208,43 @@ def evaluate_parity_gates(
                     "shared_sha256": next(iter(distinct_shas)),
                 }
             )
-        if 424242 in seed_map and 989898 in seed_map and seed_map[424242] == seed_map[989898]:
-            seed_divergence_failures.append(
-                {
-                    "prompt_id": prompt_id,
-                    "cell_id": cell_id,
-                    "temperature": temp,
-                    "seeds": [424242, 989898],
-                    "shared_sha256": seed_map[424242],
-                    "control": "tf-receipt-v1 prose_seeded",
-                }
-            )
-        greedy_sha = greedy_sha_by_prompt.get(prompt_id)
-        if greedy_sha is not None and distinct_shas == {greedy_sha}:
-            greedy_divergence_failures.append(
-                {
-                    "prompt_id": prompt_id,
-                    "cell_id": cell_id,
-                    "temperature": temp,
-                    "greedy_sha256": greedy_sha,
-                }
-            )
+        ctrl_pair = cell_control_pair.get((prompt_id, cell_id))
+        if ctrl_pair is None and 424242 in seed_map and 989898 in seed_map:
+            ctrl_pair = (424242, 989898)
+        if ctrl_pair is not None and ctrl_pair[0] in seed_map and ctrl_pair[1] in seed_map:
+            if seed_map[ctrl_pair[0]][0] == seed_map[ctrl_pair[1]][0]:
+                seed_divergence_failures.append(
+                    {
+                        "prompt_id": prompt_id,
+                        "cell_id": cell_id,
+                        "temperature": temp,
+                        "seeds": [ctrl_pair[0], ctrl_pair[1]],
+                        "shared_sha256": seed_map[ctrl_pair[0]][0],
+                        "control": "control_seed_pair",
+                    }
+                )
+        greedy_anchor = greedy_anchor_by_prompt.get(prompt_id)
+        if greedy_anchor is not None:
+            g_sha, g_ids = greedy_anchor
+            all_match_greedy = True
+            for sha, s_ids in seed_map.values():
+                if s_ids and g_ids:
+                    n_cmp = min(len(s_ids), len(g_ids))
+                    if s_ids[:n_cmp] != g_ids[:n_cmp]:
+                        all_match_greedy = False
+                        break
+                elif sha != g_sha:
+                    all_match_greedy = False
+                    break
+            if all_match_greedy:
+                greedy_divergence_failures.append(
+                    {
+                        "prompt_id": prompt_id,
+                        "cell_id": cell_id,
+                        "temperature": temp,
+                        "greedy_sha256": g_sha,
+                    }
+                )
 
     fork_arms = {"target-only", "fork-argmax", "fork-crn"}
     fork_mismatches = [m for m in mismatches if m.get("arm") in fork_arms and m.get("reference_arm", "target-only") in fork_arms]

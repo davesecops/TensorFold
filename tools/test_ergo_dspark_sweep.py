@@ -2,12 +2,16 @@
 """Unit and integration tests for the 4-arm Ergo-dspark temperature-sweep harness."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from tools.bench.ergo_dspark_sweep import analysis, matrix, runtime, synth
+from tools import ergo_dspark_sweep as cli
+from tools.bench.ergo_dspark_sweep import analysis, matrix, pr8_audit, runtime, synth
 
 
 class MatrixTests(unittest.TestCase):
@@ -375,7 +379,7 @@ class RuntimeTests(unittest.TestCase):
             "inline size_t ink_prompt_rh(const InkPromptSeg& s\n"
             "error: LibraryLoad\n"
         )
-        items = runtime.classify_pr8_upstream_gates(
+        items = pr8_audit.classify_pr8_upstream_gates(
             test_exit=1,
             test_output=test_log,
             contract_exit=1,
@@ -390,7 +394,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_pr8_classifier_ignores_failed_command_dep_flags(self):
         test_log = "failed command: zig test -Odebug --dep bf16_round -Mroot=zig/src/xpu/root.zig\n"
-        items = runtime.classify_pr8_upstream_gates(
+        items = pr8_audit.classify_pr8_upstream_gates(
             test_exit=1,
             test_output=test_log,
             contract_exit=1,
@@ -398,6 +402,115 @@ class RuntimeTests(unittest.TestCase):
         )
         by_id = {it["id"]: it for it in items}
         self.assertEqual(by_id["bf16_round_lfm3_shims"]["status"], "unreached_due_to_earlier_failure")
+
+    def test_greedy_divergence_detects_prefix_match_on_shorter_receipt_cell(self):
+        trials = []
+        for arm in matrix.ARM_ORDER:
+            # 8-token greedy anchor
+            trials.append(
+                _trial(
+                    arm=arm,
+                    prompt_id="prose_seeded",
+                    cell_id="prose_seeded__t0.0",
+                    temperature=0.0,
+                    seed=42,
+                    round_idx=0,
+                    token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                )
+            )
+            # 4-token sampled receipt cell whose tokens equal greedy[:4]
+            for seed in (424242, 989898):
+                trials.append(
+                    _trial(
+                        arm=arm,
+                        prompt_id="prose_seeded",
+                        cell_id="prose_seeded__t0.8_receipt",
+                        temperature=0.8,
+                        seed=seed,
+                        round_idx=0,
+                        token_ids=[1, 2, 3, 4],
+                    )
+                )
+        report = analysis.evaluate_parity_gates(trials, expected_arms=matrix.ARM_ORDER)
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["greedy_divergence_failures"])
+
+    def test_worker_session_handles_multiline_chunks_and_mid_run_gpu_timeout_without_broken_pipe(self):
+        script = (
+            "import sys, json\n"
+            "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "line = sys.stdin.readline()\n"
+            "# Write two JSON responses in one burst to exercise persistent rx buffer.\n"
+            "sys.stdout.write(json.dumps({'ok': True, 'id': 1}) + '\\n' + json.dumps({'ok': True, 'id': 2}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "_ = sys.stdin.readline()\n"
+            "sys.stderr.write('error: GpuTimeout\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n"
+        )
+        with runtime.ArmWorkerSession([sys.executable, "-c", script], startup_timeout_s=5.0, request_timeout_s=5.0) as w:
+            r1 = w.request({"cmd": "run"})
+            r2 = w.request({"cmd": "run"})
+            self.assertEqual(r1["id"], 1)
+            self.assertEqual(r2["id"], 2)
+            r3 = w.request({"cmd": "run"})
+            self.assertFalse(r3["ok"])
+            self.assertEqual(r3["error"], "GpuTimeout")
+            # Subsequent request on dead worker must NOT raise BrokenPipeError.
+            r4 = w.request({"cmd": "run"})
+            self.assertFalse(r4["ok"])
+            self.assertEqual(r4["error"], "GpuTimeout")
+
+    def test_run_arm_session_records_startup_gpu_timeout_cleanly(self):
+        script = "import sys; sys.stderr.write('error: GpuTimeout\\n'); sys.exit(1)\n"
+        spec = matrix.build_matrix_spec(profile="smoke", temperatures=[0.0], prompt_filter=["prose_seeded"], repeats=1)
+        trials, ready = cli._run_arm_session(
+            [sys.executable, "-c", script],
+            arm="upstream-6322",
+            arm_order=matrix.ARM_ORDER,
+            round_idx=0,
+            cells=spec.cells,
+            prompt_ids_by_id={"prose_seeded": [1, 2, 3]},
+            warmup_tokens=4,
+        )
+        self.assertFalse(ready["ready"])
+        self.assertEqual(ready["error"], "GpuTimeout")
+        self.assertEqual(len(trials), 1)
+        self.assertEqual(trials[0]["error"], "GpuTimeout")
+
+    def test_resolve_lock_path_and_worker_quant_parity(self):
+        with mock.patch.dict(os.environ, {"TF_GPU_LOCK": "/tmp/env-gpu.lock"}, clear=False):
+            p_env, kind_env = runtime.resolve_lock_path(None)
+            self.assertEqual(p_env, Path("/tmp/env-gpu.lock"))
+            self.assertEqual(kind_env, "configured_env")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TF_GPU_LOCK", None)
+            p_def, kind_def = runtime.resolve_lock_path(None)
+            self.assertEqual(kind_def, "default_shared")
+            self.assertTrue(str(p_def).endswith(runtime.DEFAULT_SHARED_LOCK_NAME))
+
+        wcfg = cli.WorkerConfig(
+            fork_worker_bin=Path("/tmp/fw"),
+            upstream_worker_bin=Path("/tmp/uw"),
+            model_dir=Path("/tmp/m"),
+            draft_dir=Path("/tmp/d"),
+            fork_draft_quant="bf16",
+            upstream_draft_quant="bf16",
+            max_context=1024,
+            force_simd=True,
+        )
+        self.assertIn("--bf16-draft", wcfg.cmd_for_arm("upstream-6322"))
+        self.assertIn("--force-simd", wcfg.cmd_for_arm("upstream-6322"))
+        self.assertNotIn("--draft", wcfg.cmd_for_arm("target-only"))
+
+    def test_write_text_atomic_replaces_content_without_temp_leftovers(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "report.json"
+            runtime.write_text_atomic(target, '{"v":1}\n')
+            runtime.write_text_atomic(target, '{"v":2}\n')
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"v":2}\n')
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["report.json"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,6 @@ from typing import Iterable, Optional, Sequence, Tuple
 
 ARM_ORDER: Tuple[str, ...] = ("target-only", "fork-argmax", "fork-crn", "upstream-6322")
 DEFAULT_SEEDS: Tuple[int, ...] = (42, 1337, 9001)
-PROSE_SEEDED_SEEDS: Tuple[int, ...] = (424242, 989898, 1337)
 DEFAULT_CONF_THRESH: float = 0.5
 RECEIPT_PROMPTS_PATH = Path(__file__).resolve().parents[2] / "receipt_prompts.json"
 
@@ -249,6 +248,10 @@ def build_matrix_spec(
     if not regimes:
         raise ValueError("temperature selection produced zero regimes")
 
+    def _prose_t08_seeds() -> Tuple[int, ...]:
+        extra = [s for s in sampled_seeds if s not in (receipt_seed, receipt_ctrl_seed)]
+        return (receipt_seed, receipt_ctrl_seed, *(extra[: max(1, len(sampled_seeds) - 2)]))
+
     cells = []
     for prompt in prompt_list:
         for reg in regimes:
@@ -257,8 +260,7 @@ def build_matrix_spec(
                 cell_seeds = (sampled_seeds[0],)
                 ctrl_pair = None
             elif prompt.prompt_id == "prose_seeded" and round(temp, 4) == 0.8:
-                extra = [s for s in sampled_seeds if s not in (receipt_seed, receipt_ctrl_seed)]
-                cell_seeds = (receipt_seed, receipt_ctrl_seed, *(extra[: max(1, len(sampled_seeds) - 2)]))
+                cell_seeds = _prose_t08_seeds()
                 ctrl_pair = (receipt_seed, receipt_ctrl_seed)
             else:
                 cell_seeds = sampled_seeds
@@ -280,8 +282,6 @@ def build_matrix_spec(
             )
         # Also include the exact tf-receipt-v1 prose_seeded cell (T=0.8, top_p=1.0, top_k=0) when T=0.8 is active.
         if prompt.prompt_id == "prose_seeded" and any(round(float(r["temperature"]), 4) == 0.8 for r in regimes):
-            extra = [s for s in sampled_seeds if s not in (receipt_seed, receipt_ctrl_seed)]
-            receipt_seeds = (receipt_seed, receipt_ctrl_seed, *(extra[: max(1, len(sampled_seeds) - 2)]))
             cells.append(
                 SweepCell(
                     cell_id="prose_seeded__t0.8_receipt",
@@ -292,7 +292,7 @@ def build_matrix_spec(
                     min_p=0.0,
                     conf_thresh=0.0,
                     max_tokens=min(base_max_tokens, receipt_max_tokens) if profile == "smoke" else receipt_max_tokens,
-                    seeds=tuple(receipt_seeds),
+                    seeds=_prose_t08_seeds(),
                     label="T=0.8 tf-receipt-v1 prose_seeded",
                     control_seed_pair=(receipt_seed, receipt_ctrl_seed),
                 )

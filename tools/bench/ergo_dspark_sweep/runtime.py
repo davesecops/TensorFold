@@ -1,4 +1,4 @@
-"""Exclusive accelerator locking, host provenance, isolated upstream Arm D builds, and worker sessions."""
+"""Exclusive accelerator locking, bounded builds, host provenance, isolated upstream Arm D builds, and worker sessions."""
 import difflib
 import fcntl
 import hashlib
@@ -15,25 +15,69 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .pr8_audit import classify_pr8_upstream_gates, run_upstream_pr8_audit
 from .synth import file_sha256
-
-__all__ = [
-    "ArmWorkerSession",
-    "ExclusiveAccelLock",
-    "UpstreamWorktree",
-    "apply_ergo_barrier_patch_text",
-    "apply_wait_idle_timeout_patch_text",
-    "build_fork_artifacts",
-    "classify_pr8_upstream_gates",
-    "collect_host_snapshot",
-    "git_info",
-    "resolve_zig_bin",
-    "run_upstream_pr8_audit",
-]
 
 UPSTREAM_WORKER_SRC = Path(__file__).resolve().parent / "upstream_worker.zig"
 COMPETING_PROCESS_PATTERNS = ("mlx_tf", "tensorfold-native", "ollama", "llama-server", "mlx_lm")
+DEFAULT_SHARED_LOCK_NAME = "tensorfold-mlx-tf-sweep.lock"
+
+
+def sanitize_text(text: str) -> str:
+    """Strip local home-directory paths so provenance and diagnostics stay safe for publication."""
+    return re.sub(r"/(?:Users|home)/[^/\s'\"]+", "<home>", text).strip()
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    """Write text atomically via same-directory temp file, fsync, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def run_bounded(
+    cmd: Sequence[str],
+    cwd: Path,
+    timeout_s: float,
+    *,
+    check: bool = False,
+) -> Tuple[int, str]:
+    """Run a command in its own process group with a strict timeout and SIGTERM->SIGKILL cleanup."""
+    proc = subprocess.Popen(
+        [str(c) for c in cmd],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        text=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+        rc = int(proc.returncode)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            out, _ = proc.communicate(timeout=5.0)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out, _ = proc.communicate()
+        rc = 124
+        out = out + f"\nERROR: timed out after {timeout_s:.0f}s\n"
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, list(cmd), output=out)
+    return rc, out
 
 
 def resolve_zig_bin(explicit: Optional[str] = None) -> str:
@@ -44,16 +88,21 @@ def resolve_zig_bin(explicit: Optional[str] = None) -> str:
     raise FileNotFoundError("zig executable not found; pass --zig-bin PATH or set ZIG_BIN / PATH")
 
 
+def resolve_lock_path(explicit: Optional[str] = None) -> Tuple[Path, str]:
+    """Resolve exclusive accelerator flock path from --lock-file, TF_GPU_LOCK, or host-shared default."""
+    if explicit:
+        return Path(explicit), "configured"
+    env_lock = os.environ.get("TF_GPU_LOCK")
+    if env_lock:
+        return Path(env_lock), "configured_env"
+    return Path(tempfile.gettempdir()) / DEFAULT_SHARED_LOCK_NAME, "default_shared"
+
+
 def git_info(repo_root: Path, ref: str = "HEAD") -> Tuple[str, bool]:
     """Return (resolved 40-char SHA, dirty_flag) for a local git checkout."""
     sha = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", ref], text=True).strip()
     dirty = bool(subprocess.check_output(["git", "-C", str(repo_root), "status", "--porcelain"], text=True).strip())
     return sha, dirty
-
-
-def _sanitize_text(text: str) -> str:
-    """Strip local home paths so host diagnostics stay safe for publication."""
-    return re.sub(r"/(?:Users|home)/[^/\s'\"]+", "<home>", text).strip()
 
 
 class ExclusiveAccelLock:
@@ -129,7 +178,7 @@ def collect_host_snapshot() -> Dict[str, Any]:
     free_gib = round(vm_stats["pages_free"] * page_size / (1024 ** 3), 2) if "pages_free" in vm_stats else None
     wired_gib = round(vm_stats["pages_wired"] * page_size / (1024 ** 3), 2) if "pages_wired" in vm_stats else None
 
-    therm = _sanitize_text(_run_quick(["pmset", "-g", "therm"]))
+    therm = sanitize_text(_run_quick(["pmset", "-g", "therm"]))
     ps_raw = _run_quick(["ps", "-Ao", "pid=,comm="])
     competing: List[str] = []
     my_pid = os.getpid()
@@ -151,7 +200,7 @@ def collect_host_snapshot() -> Dict[str, Any]:
     return {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "os": f"{platform.system()} {os_ver}" + (f" ({os_build})" if os_build else ""),
-        "chip": _sanitize_text(chip),
+        "chip": sanitize_text(chip),
         "ram_gib": ram_gib,
         "free_ram_gib": free_gib,
         "wired_ram_gib": wired_gib,
@@ -218,10 +267,10 @@ def apply_ergo_barrier_patch_text(src_text: str) -> Tuple[str, Dict[str, Any]]:
     }
 
 
-def build_fork_artifacts(repo_root: Path, zig_bin: str) -> Dict[str, Any]:
+def build_fork_artifacts(repo_root: Path, zig_bin: str, *, build_timeout_s: float = 600.0) -> Dict[str, Any]:
     """Build fork ReleaseFast mlx_tf and mlx_tf_sweep_worker binaries and return paths + SHA-256 digests."""
     mlx_dir = repo_root / "engines" / "mlx_tf"
-    subprocess.run([zig_bin, "build", "install", "sweep-worker", "-Drelease=true"], cwd=mlx_dir, check=True)
+    run_bounded([zig_bin, "build", "install", "sweep-worker", "-Drelease=true"], mlx_dir, build_timeout_s, check=True)
     mlx_bin = mlx_dir / "zig-out" / "bin" / "mlx_tf"
     worker_bin = mlx_dir / "zig-out" / "bin" / "mlx_tf_sweep_worker"
     return {
@@ -244,6 +293,7 @@ class UpstreamWorktree:
         wait_timeout_ms: Optional[int] = None,
         ergo_barrier_fix: bool = False,
         keep_worktree: bool = False,
+        build_timeout_s: float = 600.0,
     ):
         self.repo_root = repo_root
         self.upstream_ref = upstream_ref
@@ -251,6 +301,7 @@ class UpstreamWorktree:
         self.wait_timeout_ms = wait_timeout_ms
         self.ergo_barrier_fix = ergo_barrier_fix
         self.keep_worktree = keep_worktree
+        self.build_timeout_s = build_timeout_s
         self.tmp_parent: Optional[Path] = None
         self.worktree_dir: Optional[Path] = None
         self.git_sha: str = ""
@@ -267,10 +318,11 @@ class UpstreamWorktree:
         ).strip()
         self.tmp_parent = Path(tempfile.mkdtemp(prefix="tf-sweep-armd-"))
         self.worktree_dir = self.tmp_parent / "upstream"
-        subprocess.run(
+        run_bounded(
             ["git", "-C", str(self.repo_root), "worktree", "add", "--detach", str(self.worktree_dir), self.git_sha],
+            self.repo_root,
+            300.0,
             check=True,
-            stdout=subprocess.DEVNULL,
         )
         if self.wait_timeout_ms is not None:
             m4_path = self.worktree_dir / "engines" / "mlx_tf" / "src" / "metal4.zig"
@@ -290,7 +342,7 @@ class UpstreamWorktree:
     def _build(self) -> None:
         assert self.worktree_dir is not None
         mlx_dir = self.worktree_dir / "engines" / "mlx_tf"
-        subprocess.run([self.zig_bin, "build", "-Drelease=true"], cwd=mlx_dir, check=True)
+        run_bounded([self.zig_bin, "build", "-Drelease=true"], mlx_dir, self.build_timeout_s, check=True)
         self.mlx_tf_bin = mlx_dir / "zig-out" / "bin" / "mlx_tf"
         self.mlx_tf_sha256 = file_sha256(self.mlx_tf_bin)
 
@@ -298,7 +350,7 @@ class UpstreamWorktree:
         out_bin = mlx_dir / "zig-out" / "bin" / "upstream_sweep_worker"
         shutil.copyfile(UPSTREAM_WORKER_SRC, staged_src)
         try:
-            subprocess.run(
+            run_bounded(
                 [
                     self.zig_bin,
                     "build-exe",
@@ -321,7 +373,8 @@ class UpstreamWorktree:
                     f"-Mshaders={mlx_dir / 'kernels' / 'embed.zig'}",
                     f"-femit-bin={out_bin}",
                 ],
-                cwd=mlx_dir,
+                mlx_dir,
+                self.build_timeout_s,
                 check=True,
             )
         finally:
@@ -334,10 +387,10 @@ class UpstreamWorktree:
         if self.keep_worktree:
             return
         if self.worktree_dir is not None:
-            subprocess.run(
+            run_bounded(
                 ["git", "-C", str(self.repo_root), "worktree", "remove", "--force", str(self.worktree_dir)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                self.repo_root,
+                60.0,
             )
         if self.tmp_parent is not None and self.tmp_parent.exists():
             shutil.rmtree(self.tmp_parent, ignore_errors=True)
@@ -352,16 +405,34 @@ class ArmWorkerSession:
         self.request_timeout_s = request_timeout_s
         self.proc: Optional[subprocess.Popen] = None
         self.ready_info: Dict[str, Any] = {}
+        self._rx_buf = bytearray()
+        self.alive = False
+        self.last_error: str = ""
+        self.last_error_detail: str = ""
+
+    def _pop_buffered_line(self) -> Optional[Dict[str, Any]]:
+        while b"\n" in self._rx_buf:
+            idx = self._rx_buf.index(b"\n")
+            raw = bytes(self._rx_buf[:idx]).decode("utf-8", errors="replace").strip()
+            del self._rx_buf[: idx + 1]
+            if raw:
+                return json.loads(raw)
+        return None
 
     def _read_json_line(self, timeout_s: float) -> Dict[str, Any]:
+        cached = self._pop_buffered_line()
+        if cached is not None:
+            return cached
         assert self.proc is not None and self.proc.stdout is not None
         fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + timeout_s
-        chunks = bytearray()
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise TimeoutError(f"worker timed out after {timeout_s:.1f}s")
+                self.alive = False
+                self.last_error = "WorkerTimeout"
+                self.last_error_detail = f"worker timed out after {timeout_s:.1f}s"
+                return {"ok": False, "ready": False, "error": self.last_error, "error_detail": self.last_error_detail}
             rlist, _, _ = select.select([fd], [], [], min(rem, 1.0))
             if not rlist:
                 if self.proc.poll() is not None:
@@ -370,21 +441,25 @@ class ArmWorkerSession:
             data = os.read(fd, 65536)
             if not data:
                 break
-            chunks.extend(data)
-            if b"\n" in chunks:
-                line = bytes(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-                if line:
-                    return json.loads(line)
-                chunks = bytearray(bytes(chunks).split(b"\n", 1)[1])
+            self._rx_buf.extend(data)
+            parsed = self._pop_buffered_line()
+            if parsed is not None:
+                return parsed
+        self.alive = False
         stderr_txt = ""
         if self.proc.stderr is not None:
             try:
                 stderr_txt = self.proc.stderr.read().decode("utf-8", errors="replace")[-1000:]
             except OSError:
                 pass
+        clean_err = sanitize_text(stderr_txt)
         if "GpuTimeout" in stderr_txt:
-            return {"ok": False, "ready": False, "error": "GpuTimeout", "error_detail": _sanitize_text(stderr_txt)}
-        raise RuntimeError(f"worker exited unexpectedly (rc={self.proc.poll()}): {_sanitize_text(stderr_txt)}")
+            self.last_error = "GpuTimeout"
+            self.last_error_detail = clean_err
+            return {"ok": False, "ready": False, "error": "GpuTimeout", "error_detail": clean_err}
+        self.last_error = f"WorkerExited({self.proc.poll()})"
+        self.last_error_detail = clean_err
+        return {"ok": False, "ready": False, "error": self.last_error, "error_detail": clean_err}
 
     def __enter__(self) -> "ArmWorkerSession":
         self.proc = subprocess.Popen(
@@ -394,25 +469,42 @@ class ArmWorkerSession:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        self.alive = True
         try:
             self.ready_info = self._read_json_line(self.startup_timeout_s)
         except Exception:
             self.close()
             raise
         if not self.ready_info.get("ready"):
-            err = self.ready_info.get("error", "startup_failed")
+            err = str(self.ready_info.get("error") or "startup_failed")
+            detail = str(self.ready_info.get("error_detail") or "")
+            self.last_error = err
+            self.last_error_detail = detail
             self.close()
-            raise RuntimeError(f"worker failed startup: {err}")
+            raise RuntimeError(f"worker failed startup: {err}" + (f" ({detail})" if detail else ""))
         return self
 
     def request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        assert self.proc is not None and self.proc.stdin is not None
+        if not self.alive or self.proc is None or self.proc.stdin is None or self.proc.poll() is not None:
+            self.alive = False
+            return {
+                "ok": False,
+                "error": self.last_error or "WorkerExited",
+                "error_detail": self.last_error_detail,
+            }
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-        self.proc.stdin.write(line)
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+        except OSError as exc:
+            self.alive = False
+            self.last_error = self.last_error or f"PipeError({type(exc).__name__})"
+            self.last_error_detail = self.last_error_detail or str(exc)
+            return {"ok": False, "error": self.last_error, "error_detail": self.last_error_detail}
         return self._read_json_line(self.request_timeout_s)
 
     def close(self) -> None:
+        self.alive = False
         if self.proc is None:
             return
         proc = self.proc

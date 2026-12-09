@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Reproducible 4-arm Ergo-dspark temperature-sweep benchmark and parity harness."""
 import argparse
+from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
-import re
-import subprocess
 import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -14,76 +12,67 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.bench.ergo_dspark_sweep import analysis, matrix, runtime, synth
+from tools.bench.ergo_dspark_sweep import analysis, matrix, pr8_audit, runtime, synth
 
 
-def _sanitize_arg(arg: str) -> str:
-    return re.sub(r"/(?:Users|home)/[^/\s'\"]+", "<home>", arg)
+@dataclass(frozen=True)
+class WorkerConfig:
+    """Bundled paths and runtime flags for launching one arm's isolated sweep worker."""
+
+    fork_worker_bin: Path
+    upstream_worker_bin: Path
+    model_dir: Path
+    draft_dir: Path
+    fork_draft_quant: str
+    upstream_draft_quant: str
+    max_context: int
+    force_simd: bool
+
+    def cmd_for_arm(self, arm: str) -> List[str]:
+        if arm == "upstream-6322":
+            cmd = [
+                str(self.upstream_worker_bin),
+                "--model",
+                str(self.model_dir),
+                "--draft",
+                str(self.draft_dir),
+                "--max-context",
+                str(self.max_context),
+            ]
+            if self.upstream_draft_quant == "bf16":
+                cmd.append("--bf16-draft")
+        else:
+            cmd = [
+                str(self.fork_worker_bin),
+                "--mode",
+                arm,
+                "--model",
+                str(self.model_dir),
+                "--max-context",
+                str(self.max_context),
+            ]
+            if arm != "target-only":
+                cmd.extend(["--draft", str(self.draft_dir), "--draft-quant", self.fork_draft_quant])
+        if self.force_simd:
+            cmd.append("--force-simd")
+        return cmd
 
 
-def _worker_cmd(
-    arm: str,
-    *,
-    fork_worker_bin: Path,
-    upstream_worker_bin: Path,
-    model_dir: Path,
-    draft_dir: Path,
-    draft_quant: str,
-    upstream_bf16_draft: bool,
-    max_context: int,
-    force_simd: bool,
-) -> List[str]:
-    if arm == "upstream-6322":
-        cmd = [
-            str(upstream_worker_bin),
-            "--model",
-            str(model_dir),
-            "--draft",
-            str(draft_dir),
-            "--max-context",
-            str(max_context),
-        ]
-        if upstream_bf16_draft:
-            cmd.append("--bf16-draft")
-    else:
-        cmd = [
-            str(fork_worker_bin),
-            "--mode",
-            arm,
-            "--model",
-            str(model_dir),
-            "--max-context",
-            str(max_context),
-        ]
-        if arm != "target-only":
-            cmd.extend(["--draft", str(draft_dir), "--draft-quant", draft_quant])
-    if force_simd:
-        cmd.append("--force-simd")
-    return cmd
+def _tokenize_all(cmd: Sequence[str], prompts: Sequence[matrix.PromptSpec], label: str) -> Dict[str, List[int]]:
+    out: Dict[str, List[int]] = {}
+    with runtime.ArmWorkerSession(cmd) as worker:
+        for p in prompts:
+            resp = worker.request({"cmd": "tokenize", "prompt": p.text, "use_chat": p.use_chat, "think": p.think})
+            if not resp.get("ok"):
+                raise RuntimeError(f"{label} tokenize failed for {p.prompt_id}: {resp}")
+            out[p.prompt_id] = [int(x) for x in resp["prompt_token_ids"]]
+    return out
 
 
-def _pin_prompts(
-    prompts: Sequence[matrix.PromptSpec],
-    *,
-    fork_cmd: Sequence[str],
-    upstream_cmd: Sequence[str],
-) -> List[Dict[str, Any]]:
+def _pin_prompts(prompts: Sequence[matrix.PromptSpec], cfg: WorkerConfig) -> List[Dict[str, Any]]:
     """Tokenize all prompts on both fork and upstream to pin shared prompt_token_ids and audit tokenizer drift."""
-    fork_ids: Dict[str, List[int]] = {}
-    upstream_ids: Dict[str, List[int]] = {}
-    with runtime.ArmWorkerSession(fork_cmd) as fw:
-        for p in prompts:
-            resp = fw.request({"cmd": "tokenize", "prompt": p.text, "use_chat": p.use_chat, "think": p.think})
-            if not resp.get("ok"):
-                raise RuntimeError(f"fork tokenize failed for {p.prompt_id}: {resp}")
-            fork_ids[p.prompt_id] = [int(x) for x in resp["prompt_token_ids"]]
-
-    with runtime.ArmWorkerSession(upstream_cmd) as uw:
-        for p in prompts:
-            resp = uw.request({"cmd": "tokenize", "prompt": p.text, "use_chat": p.use_chat, "think": p.think})
-            if not resp.get("ok"):
-                raise RuntimeError(f"upstream tokenize failed for {p.prompt_id}: {resp}")
-            upstream_ids[p.prompt_id] = [int(x) for x in resp["prompt_token_ids"]]
+    fork_ids = _tokenize_all(cfg.cmd_for_arm("target-only"), prompts, "fork")
+    upstream_ids = _tokenize_all(cfg.cmd_for_arm("upstream-6322"), prompts, "upstream")
 
     pinned: List[Dict[str, Any]] = []
     for p in prompts:
@@ -101,6 +90,54 @@ def _pin_prompts(
             }
         )
     return pinned
+
+
+def _trial_record(
+    resp: Dict[str, Any],
+    *,
+    arm: str,
+    arm_order: Sequence[str],
+    round_idx: int,
+    cell: matrix.SweepCell,
+    seed: int,
+    prompt_ids: Sequence[int],
+    warmup: bool,
+) -> Dict[str, Any]:
+    ok = bool(resp.get("ok"))
+    return {
+        "ok": ok,
+        "error": "" if ok else str(resp.get("error") or "unknown_error"),
+        "error_detail": "" if ok else str(resp.get("error_detail") or ""),
+        "warmup": warmup,
+        "arm": arm,
+        "arm_order": list(arm_order),
+        "round_idx": round_idx,
+        "prompt_id": cell.prompt_id,
+        "cell_id": cell.cell_id,
+        "temperature": cell.temperature,
+        "top_p": cell.top_p,
+        "top_k": cell.top_k,
+        "min_p": cell.min_p,
+        "conf_thresh": cell.conf_thresh,
+        "control_seed_pair": list(cell.control_seed_pair) if cell.control_seed_pair else None,
+        "seed": int(seed),
+        "prompt_token_ids": list(prompt_ids),
+        "prompt_tokens": int(resp.get("prompt_tokens", len(prompt_ids))),
+        "completion_tokens": int(resp.get("completion_tokens", 0)),
+        "rounds": int(resp.get("rounds", 0)),
+        "drafts_accepted": int(resp.get("drafts_accepted", 0)),
+        "drafts_proposed": int(resp.get("drafts_proposed", 0)),
+        "prefill_ms": resp.get("prefill_ms"),
+        "decode_ms": resp.get("decode_ms"),
+        "wall_ms": resp.get("wall_ms"),
+        "tok_per_sec": resp.get("tok_per_sec"),
+        "e2e_tok_per_sec": resp.get("e2e_tok_per_sec"),
+        "draft_ms": resp.get("draft_ms"),
+        "verify_ms": resp.get("verify_ms"),
+        "ingest_ms": resp.get("ingest_ms"),
+        "token_sha256": str(resp.get("token_sha256") or ""),
+        "token_ids": resp.get("token_ids") or [],
+    }
 
 
 def _run_trial(
@@ -128,47 +165,89 @@ def _run_trial(
         "stop_on_eos": True,
     }
     resp = worker.request(req)
-    ok = bool(resp.get("ok"))
-    return {
-        "ok": ok,
-        "error": "" if ok else str(resp.get("error") or "unknown_error"),
-        "error_detail": "" if ok else str(resp.get("error_detail") or ""),
-        "warmup": warmup,
-        "arm": arm,
-        "arm_order": list(arm_order),
-        "round_idx": round_idx,
-        "prompt_id": cell.prompt_id,
-        "cell_id": cell.cell_id,
-        "temperature": cell.temperature,
-        "top_p": cell.top_p,
-        "top_k": cell.top_k,
-        "min_p": cell.min_p,
-        "conf_thresh": cell.conf_thresh,
-        "seed": int(seed),
-        "prompt_token_ids": list(prompt_ids),
-        "prompt_tokens": int(resp.get("prompt_tokens", len(prompt_ids))),
-        "completion_tokens": int(resp.get("completion_tokens", 0)),
-        "rounds": int(resp.get("rounds", 0)),
-        "drafts_accepted": int(resp.get("drafts_accepted", 0)),
-        "drafts_proposed": int(resp.get("drafts_proposed", 0)),
-        "prefill_ms": resp.get("prefill_ms"),
-        "decode_ms": resp.get("decode_ms"),
-        "wall_ms": resp.get("wall_ms"),
-        "tok_per_sec": resp.get("tok_per_sec"),
-        "e2e_tok_per_sec": resp.get("e2e_tok_per_sec"),
-        "draft_ms": resp.get("draft_ms"),
-        "verify_ms": resp.get("verify_ms"),
-        "ingest_ms": resp.get("ingest_ms"),
-        "token_sha256": str(resp.get("token_sha256") or ""),
-        "token_ids": resp.get("token_ids") or [],
-    }
+    return _trial_record(
+        resp,
+        arm=arm,
+        arm_order=arm_order,
+        round_idx=round_idx,
+        cell=cell,
+        seed=seed,
+        prompt_ids=prompt_ids,
+        warmup=warmup,
+    )
+
+
+def _run_arm_session(
+    cmd: Sequence[str],
+    *,
+    arm: str,
+    arm_order: Sequence[str],
+    round_idx: int,
+    cells: Sequence[matrix.SweepCell],
+    prompt_ids_by_id: Dict[str, List[int]],
+    warmup_tokens: int,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Run one single-process arm session, cleanly recording startup or mid-run GpuTimeout failures."""
+    out: List[Dict[str, Any]] = []
+    try:
+        with runtime.ArmWorkerSession(cmd) as worker:
+            ready = dict(worker.ready_info)
+            first_cell = cells[0]
+            out.append(
+                _run_trial(
+                    worker,
+                    arm=arm,
+                    arm_order=arm_order,
+                    round_idx=round_idx,
+                    cell=first_cell,
+                    seed=first_cell.seeds[0],
+                    prompt_ids=prompt_ids_by_id[first_cell.prompt_id],
+                    warmup=True,
+                    max_tokens_override=warmup_tokens,
+                )
+            )
+            for cell in cells:
+                pids = prompt_ids_by_id[cell.prompt_id]
+                for seed in cell.seeds:
+                    out.append(
+                        _run_trial(
+                            worker,
+                            arm=arm,
+                            arm_order=arm_order,
+                            round_idx=round_idx,
+                            cell=cell,
+                            seed=seed,
+                            prompt_ids=pids,
+                            warmup=False,
+                        )
+                    )
+            return out, ready
+    except RuntimeError as exc:
+        err_msg = str(exc)
+        err_code = "GpuTimeout" if "GpuTimeout" in err_msg else "StartupFailed"
+        fail_resp = {"ok": False, "error": err_code, "error_detail": runtime.sanitize_text(err_msg)}
+        for cell in cells:
+            pids = prompt_ids_by_id[cell.prompt_id]
+            for seed in cell.seeds:
+                out.append(
+                    _trial_record(
+                        fail_resp,
+                        arm=arm,
+                        arm_order=arm_order,
+                        round_idx=round_idx,
+                        cell=cell,
+                        seed=seed,
+                        prompt_ids=pids,
+                        warmup=False,
+                    )
+                )
+        return out, {"ready": False, "error": err_code, "error_detail": runtime.sanitize_text(err_msg)}
 
 
 def _execute_sweep(
     spec: matrix.MatrixSpec,
     pinned_prompts: Sequence[Dict[str, Any]],
-    *,
-    cmd_for_arm,
+    cfg: WorkerConfig,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """Run paired rotating 4-arm trials strictly one process at a time with explicit warmup exclusion."""
     prompt_ids_by_id = {p["prompt_id"]: p["pinned_prompt_token_ids"] for p in pinned_prompts}
@@ -176,93 +255,40 @@ def _execute_sweep(
     arm_ready: Dict[str, Dict[str, Any]] = {}
 
     if spec.rotation_granularity == "round":
-        for round_idx in range(spec.repeats):
-            order = matrix.rotated_arms(round_idx, spec.arms)
-            for arm in order:
-                with runtime.ArmWorkerSession(cmd_for_arm(arm)) as worker:
-                    arm_ready[arm] = dict(worker.ready_info)
-                    first_cell = spec.cells[0]
-                    trials.append(
-                        _run_trial(
-                            worker,
-                            arm=arm,
-                            arm_order=order,
-                            round_idx=round_idx,
-                            cell=first_cell,
-                            seed=first_cell.seeds[0],
-                            prompt_ids=prompt_ids_by_id[first_cell.prompt_id],
-                            warmup=True,
-                            max_tokens_override=spec.warmup_tokens,
-                        )
-                    )
-                    for cell in spec.cells:
-                        pids = prompt_ids_by_id[cell.prompt_id]
-                        for seed in cell.seeds:
-                            trials.append(
-                                _run_trial(
-                                    worker,
-                                    arm=arm,
-                                    arm_order=order,
-                                    round_idx=round_idx,
-                                    cell=cell,
-                                    seed=seed,
-                                    prompt_ids=pids,
-                                    warmup=False,
-                                )
-                            )
+        batches = [(r, matrix.rotated_arms(r, spec.arms), spec.cells) for r in range(spec.repeats)]
     else:
-        for cell_idx, cell in enumerate(spec.cells):
-            pids = prompt_ids_by_id[cell.prompt_id]
-            for round_idx in range(spec.repeats):
-                order = matrix.rotated_arms(round_idx + cell_idx, spec.arms)
-                for arm in order:
-                    with runtime.ArmWorkerSession(cmd_for_arm(arm)) as worker:
-                        arm_ready[arm] = dict(worker.ready_info)
-                        trials.append(
-                            _run_trial(
-                                worker,
-                                arm=arm,
-                                arm_order=order,
-                                round_idx=round_idx,
-                                cell=cell,
-                                seed=cell.seeds[0],
-                                prompt_ids=pids,
-                                warmup=True,
-                                max_tokens_override=spec.warmup_tokens,
-                            )
-                        )
-                        for seed in cell.seeds:
-                            trials.append(
-                                _run_trial(
-                                    worker,
-                                    arm=arm,
-                                    arm_order=order,
-                                    round_idx=round_idx,
-                                    cell=cell,
-                                    seed=seed,
-                                    prompt_ids=pids,
-                                    warmup=False,
-                                )
-                            )
+        batches = [
+            (r, matrix.rotated_arms(r + ci, spec.arms), (cell,))
+            for ci, cell in enumerate(spec.cells)
+            for r in range(spec.repeats)
+        ]
+
+    for round_idx, order, cells in batches:
+        for arm in order:
+            arm_trials, ready = _run_arm_session(
+                cfg.cmd_for_arm(arm),
+                arm=arm,
+                arm_order=order,
+                round_idx=round_idx,
+                cells=cells,
+                prompt_ids_by_id=prompt_ids_by_id,
+                warmup_tokens=spec.warmup_tokens,
+            )
+            trials.extend(arm_trials)
+            arm_ready[arm] = ready
     return trials, arm_ready
 
 
 def _parse_float_list(raw: Optional[str]) -> Optional[List[float]]:
-    if not raw:
-        return None
-    return [float(x.strip()) for x in raw.split(",") if x.strip()]
+    return [float(x.strip()) for x in raw.split(",") if x.strip()] if raw else None
 
 
 def _parse_int_list(raw: Optional[str]) -> Optional[List[int]]:
-    if not raw:
-        return None
-    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+    return [int(x.strip()) for x in raw.split(",") if x.strip()] if raw else None
 
 
 def _parse_str_list(raw: Optional[str]) -> Optional[List[str]]:
-    if not raw:
-        return None
-    return [x.strip() for x in raw.split(",") if x.strip()]
+    return [x.strip() for x in raw.split(",") if x.strip()] if raw else None
 
 
 def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
@@ -281,16 +307,8 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
         rotation_granularity=args.rotation_granularity,
     )
 
-    lock_env = os.environ.get("TF_GPU_LOCK")
-    lock_path_str = args.lock_file or lock_env
-    ephemeral_lock_dir = None
-    if lock_path_str:
-        lock_path = Path(lock_path_str)
-        lock_kind = "configured"
-    else:
-        ephemeral_lock_dir = tempfile.TemporaryDirectory(prefix="tf-sweep-lock-")
-        lock_path = Path(ephemeral_lock_dir.name) / "accel.lock"
-        lock_kind = "ephemeral"
+    lock_path, lock_kind = runtime.resolve_lock_path(args.lock_file)
+    upstream_draft_quant = args.draft_quant if args.upstream_draft_quant == "match" else args.upstream_draft_quant
 
     synth_tmp = None
     try:
@@ -311,9 +329,10 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
             host_before = runtime.collect_host_snapshot()
             fork_arts = runtime.build_fork_artifacts(REPO_ROOT, zig_bin)
             if args.build_force_simd:
-                subprocess.run(
+                runtime.run_bounded(
                     [zig_bin, "build", "test-dspark", "-Dforce-simd=true"],
-                    cwd=REPO_ROOT / "engines" / "mlx_tf",
+                    REPO_ROOT / "engines" / "mlx_tf",
+                    900.0,
                     check=True,
                 )
 
@@ -326,40 +345,31 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                 keep_worktree=args.keep_worktree,
             ) as up_wt:
                 assert up_wt.worker_bin is not None
-
-                def cmd_for_arm(arm: str) -> List[str]:
-                    return _worker_cmd(
-                        arm,
-                        fork_worker_bin=fork_arts["worker_bin"],
-                        upstream_worker_bin=up_wt.worker_bin,
-                        model_dir=model_dir,
-                        draft_dir=draft_dir,
-                        draft_quant=args.draft_quant,
-                        upstream_bf16_draft=args.upstream_bf16_draft,
-                        max_context=args.max_context,
-                        force_simd=args.force_simd,
-                    )
-
-                pinned_prompts = _pin_prompts(
-                    spec.prompts,
-                    fork_cmd=cmd_for_arm("target-only"),
-                    upstream_cmd=cmd_for_arm("upstream-6322"),
+                wcfg = WorkerConfig(
+                    fork_worker_bin=fork_arts["worker_bin"],
+                    upstream_worker_bin=up_wt.worker_bin,
+                    model_dir=model_dir,
+                    draft_dir=draft_dir,
+                    fork_draft_quant=args.draft_quant,
+                    upstream_draft_quant=upstream_draft_quant,
+                    max_context=args.max_context,
+                    force_simd=args.force_simd,
                 )
-                trials, arm_ready = _execute_sweep(spec, pinned_prompts, cmd_for_arm=cmd_for_arm)
+                pinned_prompts = _pin_prompts(spec.prompts, wcfg)
+                trials, arm_ready = _execute_sweep(spec, pinned_prompts, wcfg)
 
                 if args.check_upstream_pr8_gates:
                     assert up_wt.worktree_dir is not None
-                    pr8_audit = runtime.run_upstream_pr8_audit(
+                    pr8_result = pr8_audit.run_upstream_pr8_audit(
                         up_wt.worktree_dir,
                         up_wt.git_sha,
                         zig_bin,
                         run_contract=not args.skip_upstream_contract,
                     )
                 else:
-                    pr8_audit = {"ran": False, "reason": "not requested (pass --check-upstream-pr8-gates)"}
+                    pr8_result = {"ran": False, "reason": "not requested (pass --check-upstream-pr8-gates)"}
 
                 host_after = runtime.collect_host_snapshot()
-
                 parity = analysis.evaluate_parity_gates(trials, expected_arms=spec.arms)
                 summary = analysis.aggregate_metrics(trials)
                 payload: Dict[str, Any] = {
@@ -372,16 +382,16 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                         "upstream_ref": args.upstream_ref,
                         "upstream_git_sha": up_wt.git_sha,
                         "upstream_local_patches": up_wt.local_patches,
-                        "draft_quant": args.draft_quant,
-                        "upstream_bf16_draft": bool(args.upstream_bf16_draft),
+                        "fork_draft_quant": args.draft_quant,
+                        "upstream_draft_quant": upstream_draft_quant,
                         "force_simd": bool(args.force_simd),
                         "build_force_simd_checked": bool(args.build_force_simd),
-                        "cli_args": [_sanitize_arg(a) for a in raw_argv],
+                        "cli_args": [runtime.sanitize_text(a) for a in raw_argv],
                         "lock": {
                             "exclusive": True,
                             "acquired": lock.acquired,
                             "kind": lock_kind,
-                            "path": _sanitize_arg(str(lock_path)) if lock_kind == "configured" else "<ephemeral>",
+                            "path": runtime.sanitize_text(str(lock_path)),
                         },
                         "binaries": {
                             "fork_mlx_tf_sha256": fork_arts["mlx_tf_sha256"],
@@ -400,24 +410,18 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                     "prompts": pinned_prompts,
                     "parity": parity,
                     "summary": summary,
-                    "upstream_pr8_gates": pr8_audit,
+                    "upstream_pr8_gates": pr8_result,
                     "trials": trials,
                 }
     finally:
         if synth_tmp is not None:
             synth_tmp.cleanup()
-        if ephemeral_lock_dir is not None:
-            ephemeral_lock_dir.cleanup()
 
     md_text = analysis.render_markdown_report(payload)
     if args.out_json:
-        out_j = Path(args.out_json)
-        out_j.parent.mkdir(parents=True, exist_ok=True)
-        out_j.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        runtime.write_text_atomic(Path(args.out_json), json.dumps(payload, indent=2) + "\n")
     if args.out_md:
-        out_m = Path(args.out_md)
-        out_m.parent.mkdir(parents=True, exist_ok=True)
-        out_m.write_text(md_text, encoding="utf-8")
+        runtime.write_text_atomic(Path(args.out_md), md_text)
     else:
         print(md_text)
 
@@ -434,7 +438,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if args.out_md:
         payload["parity"] = parity
         payload["summary"] = analysis.aggregate_metrics(payload.get("trials") or [])
-        Path(args.out_md).write_text(analysis.render_markdown_report(payload), encoding="utf-8")
+        runtime.write_text_atomic(Path(args.out_md), analysis.render_markdown_report(payload))
     if not parity["passed"]:
         print(json.dumps(parity, indent=2), file=sys.stderr)
         return 1
@@ -444,21 +448,20 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_upstream_gates(args: argparse.Namespace) -> int:
     zig_bin = runtime.resolve_zig_bin(args.zig_bin)
-    lock_path = Path(args.lock_file) if args.lock_file else None
+    lock_path, _ = runtime.resolve_lock_path(args.lock_file)
     with runtime.ExclusiveAccelLock(lock_path, timeout_s=args.lock_timeout):
         with runtime.UpstreamWorktree(
             REPO_ROOT, args.upstream_ref, zig_bin, keep_worktree=args.keep_worktree
         ) as up_wt:
             assert up_wt.worktree_dir is not None
-            audit = runtime.run_upstream_pr8_audit(
+            audit = pr8_audit.run_upstream_pr8_audit(
                 up_wt.worktree_dir,
                 up_wt.git_sha,
                 zig_bin,
                 run_contract=not args.skip_contract,
             )
     if args.out_json:
-        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out_json).write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+        runtime.write_text_atomic(Path(args.out_json), json.dumps(audit, indent=2) + "\n")
     else:
         print(json.dumps(audit, indent=2))
     return 0
@@ -482,7 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--synth-dir", help="directory for generated synthetic weights (defaults to tempdir)")
     r.add_argument("--draft-quant", choices=("bf16", "qk4"), default="bf16")
     r.add_argument("--upstream-ref", default="80f66f0c6", help="upstream commit/ref for Arm D (#6322)")
-    r.add_argument("--upstream-bf16-draft", action="store_true", help="enable bf16_weights=true on Arm D")
+    r.add_argument("--upstream-draft-quant", choices=("match", "bf16", "qk4"), default="match")
     r.add_argument("--upstream-wait-timeout-ms", type=int, default=None, help="optional local Arm D waitIdle ms override")
     r.add_argument(
         "--upstream-ergo-barrier-fix",
@@ -490,7 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="apply isolated ergo_tg_sum_256 trailing barrier fix in Arm D worktree and log diff in provenance",
     )
     r.add_argument("--max-context", type=int, default=2048)
-    r.add_argument("--lock-file", help="path to exclusive accelerator flock file (defaults to TF_GPU_LOCK or ephemeral)")
+    r.add_argument("--lock-file", help="exclusive accelerator flock path (defaults to TF_GPU_LOCK or shared temp lock)")
     r.add_argument("--lock-timeout", type=float, default=60.0)
     r.add_argument("--force-simd", action="store_true", help="pass --force-simd (Metal 3.1 SIMD fallback) to all arms")
     r.add_argument("--build-force-simd", action="store_true", help="also run zig build test-dspark -Dforce-simd=true")
@@ -517,7 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("upstream-gates", help="run PR #8 macOS base-branch test and contract audit on upstream Arm D")
     u.add_argument("--upstream-ref", default="80f66f0c6")
     u.add_argument("--skip-contract", action="store_true")
-    u.add_argument("--lock-file", help="optional exclusive accelerator lock path")
+    u.add_argument("--lock-file", help="exclusive accelerator lock path (defaults to TF_GPU_LOCK or shared temp lock)")
     u.add_argument("--lock-timeout", type=float, default=60.0)
     u.add_argument("--out-json", help="output JSON path")
     u.add_argument("--zig-bin", help="path to Zig 0.17.0 binary")

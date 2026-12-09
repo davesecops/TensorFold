@@ -1,11 +1,9 @@
 """Audit upstream main / Arm D against the macOS base-branch test and Metal contract failures repaired by PR #8."""
-import os
 from pathlib import Path
-import re
-import signal
-import subprocess
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional
+
+from .runtime import run_bounded, sanitize_text
 
 PR8_REPAIR_SPECS = (
     {
@@ -74,10 +72,6 @@ PR8_REPAIR_SPECS = (
 )
 
 
-def _sanitize_text(text: str) -> str:
-    return re.sub(r"/(?:Users|home)/[^/\s'\"]+", "<home>", text).strip()
-
-
 def classify_pr8_upstream_gates(
     *,
     test_exit: Optional[int],
@@ -102,7 +96,7 @@ def classify_pr8_upstream_gates(
             evidence = "gate skipped"
         elif matched_lines:
             status = "still_fails_upstream"
-            evidence = _sanitize_text(matched_lines[0][:180])
+            evidence = sanitize_text(matched_lines[0][:180])
         elif rc == 0:
             status = "fixed_upstream"
             evidence = "gate exited 0 with no matching failure"
@@ -129,31 +123,6 @@ def classify_pr8_upstream_gates(
     return results
 
 
-def _run_bounded(cmd: Sequence[str], cwd: Path, timeout_s: float) -> Tuple[int, str]:
-    proc = subprocess.Popen(
-        list(cmd),
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        text=True,
-    )
-    try:
-        out, _ = proc.communicate(timeout=timeout_s)
-        return int(proc.returncode), out
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            out, _ = proc.communicate(timeout=5.0)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            out, _ = proc.communicate()
-        return 124, out + f"\nERROR: timed out after {timeout_s:.0f}s\n"
-
-
 def run_upstream_pr8_audit(
     worktree_dir: Path,
     upstream_sha: str,
@@ -164,12 +133,12 @@ def run_upstream_pr8_audit(
     contract_timeout_s: float = 7200.0,
 ) -> Dict[str, Any]:
     """Run base-branch zig build test and unfiltered tf-kernel-contract in Arm D's upstream worktree."""
-    t_rc, t_out = _run_bounded([zig_bin, "build", "test", "-Dcpu=apple_m1"], worktree_dir, test_timeout_s)
+    t_rc, t_out = run_bounded([zig_bin, "build", "test", "-Dcpu=apple_m1"], worktree_dir, test_timeout_s)
     c_rc: Optional[int] = None
     c_out = ""
     summary_line = ""
     if run_contract:
-        b_rc, b_out = _run_bounded(
+        b_rc, b_out = run_bounded(
             [zig_bin, "build", "tf-rotary-sweep", "tf-kernel-contract", "-Dcpu=apple_m1"],
             worktree_dir,
             test_timeout_s,
@@ -179,7 +148,7 @@ def run_upstream_pr8_audit(
         else:
             with tempfile.TemporaryDirectory(prefix="tf-pr8-rotary-") as rdir:
                 rot_path = Path(rdir) / "rotary.json"
-                s_rc, s_out = _run_bounded(
+                s_rc, s_out = run_bounded(
                     [str(worktree_dir / "zig-out" / "bin" / "tf-rotary-sweep"), "--out", str(rot_path)],
                     worktree_dir,
                     test_timeout_s,
@@ -187,7 +156,7 @@ def run_upstream_pr8_audit(
                 if s_rc != 0:
                     c_rc, c_out = s_rc, s_out
                 else:
-                    c_rc, c_out = _run_bounded(
+                    c_rc, c_out = run_bounded(
                         [
                             str(worktree_dir / "zig-out" / "bin" / "tf-kernel-contract"),
                             "--rotary-accuracy",
@@ -213,13 +182,13 @@ def run_upstream_pr8_audit(
         "upstream_git_sha": upstream_sha,
         "zig_build_test": {
             "exit_code": t_rc,
-            "tail": _sanitize_text("\n".join(t_out.splitlines()[-40:])),
+            "tail": sanitize_text("\n".join(t_out.splitlines()[-40:])),
         },
         "kernel_contract": {
             "ran": run_contract,
             "exit_code": c_rc,
             "summary_line": summary_line,
-            "tail": _sanitize_text("\n".join(c_out.splitlines()[-40:])),
+            "tail": sanitize_text("\n".join(c_out.splitlines()[-40:])),
         },
         "pr8_items": items,
     }
