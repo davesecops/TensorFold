@@ -332,5 +332,152 @@ class Pr8NamedSkipAttributionR2Tests(unittest.TestCase):
             self.assertEqual(it["status"], "undetermined", it)
 
 
+class Round3ConfBoundaryAndBudgetQATests(unittest.TestCase):
+    def _verify_cli(self, payload: dict, *, require_full: bool = False) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "receipt.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            cmd = [sys.executable, str(CLI_PATH), "verify", str(p)]
+            if require_full:
+                cmd.append("--require-full")
+            return subprocess.run(cmd, capture_output=True, text=True)
+
+    def test_conf_thresh_zero_vs_1e7_boundary_in_both_directions(self):
+        base = _build_full_receipt(matrix.build_matrix_spec(profile="smoke", repeats=3))
+
+        # 1. Consistently setting t1.0_noconf to 1e-7 (enabling truncation) loses full_4arm status.
+        no_off = copy.deepcopy(base)
+        for c in no_off["matrix"]["cells"]:
+            if c["cell_id"].endswith("__t1.0_noconf"):
+                c["conf_thresh"] = 1e-7
+        for t in no_off["trials"]:
+            if t["cell_id"].endswith("__t1.0_noconf"):
+                t["conf_thresh"] = 1e-7
+        no_off["parity"] = analysis.validate_receipt(no_off)
+        self.assertTrue(no_off["parity"]["passed"])
+        self.assertEqual(no_off["parity"]["scope"], "scoped_4arm")
+        self.assertFalse(no_off["parity"]["full_4arm_qualified"])
+        self.assertTrue(any("conf_thresh_expected_0" in m for m in no_off["parity"]["full_scope_missing"]))
+        self.assertEqual(self._verify_cli(no_off).returncode, 0)
+        self.assertIn("OK [scoped_4arm]", self._verify_cli(no_off).stdout)
+        self.assertNotEqual(self._verify_cli(no_off, require_full=True).returncode, 0)
+        self.assertIn("scoped 4-arm subset", analysis.render_markdown_report(no_off))
+
+        # 2. Declaring conf_thresh=1e-7 in matrix while executing trials at 0.0 fails even scoped verification.
+        mis_on_off = copy.deepcopy(base)
+        for c in mis_on_off["matrix"]["cells"]:
+            if c["cell_id"].endswith("__t1.0_conf"):
+                c["conf_thresh"] = 1e-7
+        for t in mis_on_off["trials"]:
+            if t["cell_id"].endswith("__t1.0_conf"):
+                t["conf_thresh"] = 0.0
+        par_b = analysis.validate_receipt(mis_on_off)
+        self.assertFalse(par_b["passed"])
+        self.assertTrue(par_b["param_mismatches"])
+        self.assertNotEqual(self._verify_cli(mis_on_off).returncode, 0)
+
+        # 3. Reverse direction: declaring 0.0 in matrix while executing trials at 1e-7 also fails scoped verification.
+        mis_off_on = copy.deepcopy(base)
+        for t in mis_off_on["trials"]:
+            if t["cell_id"].endswith("__t1.0_noconf"):
+                t["conf_thresh"] = 1e-7
+        par_c = analysis.validate_receipt(mis_off_on)
+        self.assertFalse(par_c["passed"])
+        self.assertTrue(par_c["param_mismatches"])
+        self.assertNotEqual(self._verify_cli(mis_off_on).returncode, 0)
+
+        # 4. Valid matching positive conf_thresh=1e-7 on t1.0_conf (with 0.0 on t1.0_noconf) stays full_4arm.
+        pos_small = copy.deepcopy(base)
+        for c in pos_small["matrix"]["cells"]:
+            if c["cell_id"].endswith("__t1.0_conf"):
+                c["conf_thresh"] = 1e-7
+        for t in pos_small["trials"]:
+            if t["cell_id"].endswith("__t1.0_conf"):
+                t["conf_thresh"] = 1e-7
+        par_ok = analysis.validate_receipt(pos_small)
+        self.assertTrue(par_ok["passed"] and par_ok["full_4arm_qualified"])
+        self.assertEqual(self._verify_cli(pos_small, require_full=True).returncode, 0)
+
+    def test_profile_token_budgets_enforce_canonical_full_and_receipt_caps_while_preserving_valid_cases(self):
+        # 1. Ten-token full profile run passes scoped parity but fails strict --require-full.
+        ten_payload = _build_full_receipt(matrix.build_matrix_spec(profile="full", max_tokens=10, repeats=3))
+        self.assertTrue(ten_payload["parity"]["passed"])
+        self.assertEqual(ten_payload["parity"]["scope"], "scoped_4arm")
+        self.assertFalse(ten_payload["parity"]["full_4arm_qualified"])
+        self.assertTrue(any("10!=128" in m for m in ten_payload["parity"]["full_scope_missing"]))
+        self.assertTrue(any("prose_seeded__t0.8_receipt:10!=64" in m for m in ten_payload["parity"]["full_scope_missing"]))
+        self.assertEqual(self._verify_cli(ten_payload).returncode, 0)
+        self.assertIn("OK [scoped_4arm]", self._verify_cli(ten_payload).stdout)
+        self.assertNotEqual(self._verify_cli(ten_payload, require_full=True).returncode, 0)
+        self.assertIn("scoped 4-arm subset", analysis.render_markdown_report(ten_payload))
+
+        # 2. Intact default full profile (128 ordinary, 64 receipt) + early EOS + optional extra cells earn full_4arm.
+        full_spec = matrix.build_matrix_spec(profile="full", repeats=3, long_reasoning_tokens=256)
+        full_payload = _build_full_receipt(full_spec)
+        # Note _build_full_receipt generates 4-token outputs (legitimate early EOS well below 128/64/256 caps).
+        self.assertTrue(full_payload["parity"]["passed"])
+        self.assertTrue(full_payload["parity"]["full_4arm_qualified"])
+        self.assertEqual(full_payload["parity"]["scope"], "full_4arm")
+        self.assertEqual(self._verify_cli(full_payload, require_full=True).returncode, 0)
+        self.assertIn("PASS (full default 4-arm sweep)", analysis.render_markdown_report(full_payload))
+
+        # 3. Independently lowering only reasoning_think cap (64 != 128) loses full_4arm.
+        low_reason = copy.deepcopy(full_payload)
+        for p in low_reason["matrix"]["prompts"] + low_reason["prompts"]:
+            if p["prompt_id"] == "reasoning_think":
+                p["max_tokens"] = 64
+        for c in low_reason["matrix"]["cells"]:
+            if c["prompt_id"] == "reasoning_think":
+                c["max_tokens"] = 64
+        par_r = analysis.validate_receipt(low_reason)
+        self.assertTrue(par_r["passed"])
+        self.assertFalse(par_r["full_4arm_qualified"])
+        self.assertTrue(any("reasoning_think" in m and "64!=128" in m for m in par_r["full_scope_missing"]))
+        self.assertNotEqual(self._verify_cli(low_reason, require_full=True).returncode, 0)
+
+        # 4. Independently lowering only prose_seeded__t0.8_receipt cap (32 != 64) loses full_4arm.
+        low_rec = copy.deepcopy(full_payload)
+        for c in low_rec["matrix"]["cells"]:
+            if c["cell_id"] == "prose_seeded__t0.8_receipt":
+                c["max_tokens"] = 32
+        par_rc = analysis.validate_receipt(low_rec)
+        self.assertTrue(par_rc["passed"])
+        self.assertFalse(par_rc["full_4arm_qualified"])
+        self.assertIn("cell_budget_mismatch:prose_seeded__t0.8_receipt:32!=64", par_rc["full_scope_missing"])
+        self.assertNotEqual(self._verify_cli(low_rec, require_full=True).returncode, 0)
+
+        # 5. Intact default smoke profile (16 tokens everywhere) retains full_4arm.
+        smoke_payload = _build_full_receipt(matrix.build_matrix_spec(profile="smoke", repeats=3))
+        self.assertTrue(smoke_payload["parity"]["passed"] and smoke_payload["parity"]["full_4arm_qualified"])
+        self.assertEqual(self._verify_cli(smoke_payload, require_full=True).returncode, 0)
+
+        # 6. Null matrix.prompts, optional-prompt cap tamper, and scoped cell-vs-prompt cap mismatch all fail closed.
+        null_p = copy.deepcopy(smoke_payload)
+        null_p["matrix"]["prompts"] = None
+        par_np = analysis.validate_receipt(null_p)
+        self.assertFalse(par_np["full_4arm_qualified"])
+        self.assertIn("invalid_prompts:matrix", par_np["full_scope_missing"])
+
+        scoped = _build_full_receipt(matrix.build_matrix_spec(profile="full", prompt_filter=["dijkstra_code"], repeats=1))
+        for c in scoped["matrix"]["cells"]:
+            if c["cell_id"] == "dijkstra_code__t0.8":
+                c["max_tokens"] = 12
+        par_sc = analysis.validate_receipt(scoped)
+        self.assertFalse(par_sc["passed"])
+        self.assertTrue(any(e.get("error") == "cell_prompt_cap_mismatch" for e in par_sc["control_design_errors"]))
+
+        # 7. Trial temperature=5e-7 on a greedy cell still anchors greedy divergence (no <= 1e-6 vs <= 0.0 drift).
+        drift = copy.deepcopy(smoke_payload)
+        for t in drift["trials"]:
+            if t["cell_id"] == "dijkstra_code__t0.0":
+                t["temperature"] = 5e-7
+            elif t["prompt_id"] == "dijkstra_code" and t["temperature"] > 0.0:
+                t["token_ids"] = [1, 2, 3, 4]
+                t["token_sha256"] = matrix.token_sha256([1, 2, 3, 4])
+        par_dr = analysis.validate_receipt(drift)
+        self.assertFalse(par_dr["passed"])
+        self.assertTrue(par_dr["greedy_divergence_failures"])
+
+
 if __name__ == "__main__":
     unittest.main()

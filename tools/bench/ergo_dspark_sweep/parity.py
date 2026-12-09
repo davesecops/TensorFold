@@ -5,13 +5,8 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .matrix import (
-    ARM_ORDER,
-    FORK_ARMS,
-    SEED_MAX,
-    SEED_MIN,
-    evaluate_full_scope_qualification,
-    token_sha256,
-    validate_seed,
+    ARM_ORDER, FORK_ARMS, SEED_MAX, SEED_MIN, check_cell_prompt_cap_consistency,
+    conf_truncation_enabled, evaluate_full_scope_qualification, is_greedy_temperature, token_sha256, validate_seed,
 )
 
 _SHA64 = re.compile(r"^[0-9a-f]{64}$")
@@ -184,15 +179,16 @@ def _validate_matrix_design(
             control_errors.append({"error": "invalid_cell_max_tokens", "cell_id": cid, "max_tokens": max_toks})
             continue
 
-        temp = _finite_float(cell.get("temperature"))
-        if temp is None or temp < 0.0:
+        temp_greedy = is_greedy_temperature(cell.get("temperature"))
+        if temp_greedy is None:
             control_errors.append({"error": "invalid_cell_temperature", "cell_id": cid, "temperature": cell.get("temperature")})
             continue
+        temp = float(cell["temperature"])
         conf = _finite_float(cell.get("conf_thresh", 0.0))
         if conf is None or conf < 0.0 or conf > 1.0:
             control_errors.append({"error": "invalid_cell_conf_thresh", "cell_id": cid, "conf_thresh": cell.get("conf_thresh")})
             continue
-        if temp <= 0.0:
+        if temp_greedy:
             greedy_prompts.add(pid)
         else:
             sampled_prompts.add(pid)
@@ -218,8 +214,12 @@ def _validate_matrix_design(
                         )
         cells_by_id[cid] = {**cell, "seeds": valid_seeds, "temperature": temp, "conf_thresh": conf}
 
+    control_errors.extend(
+        check_cell_prompt_cap_consistency(cells_by_id, matrix_spec.get("prompts"), payload_prompts)
+    )
     full_scope_missing = evaluate_full_scope_qualification(
-        cells_by_id, repeats, matrix_prompts=matrix_spec.get("prompts", []), payload_prompts=payload_prompts
+        cells_by_id, repeats, profile=matrix_spec.get("profile"),
+        matrix_prompts=matrix_spec.get("prompts"), payload_prompts=payload_prompts,
     )
     is_full = not full_scope_missing and not arm_errors and not control_errors
     scope = "full_4arm" if is_full else "scoped_4arm"
@@ -246,7 +246,7 @@ def _check_divergence_controls(
     greedy_failures: List[Dict[str, Any]] = []
     for (prompt_id, cell_id), seed_map in sorted(cell_seeds.items()):
         temp = cell_temp[(prompt_id, cell_id)]
-        if temp <= 0.0:
+        if is_greedy_temperature(temp) is not False:
             continue
         distinct_shas = {sha for sha, _ in seed_map.values()}
         if len(seed_map) >= 2 and len(distinct_shas) < 2:
@@ -323,7 +323,13 @@ def _check_trial_params(
     """Reconcile a measured trial's prompt_id and sampling parameters against its declared matrix cell."""
     if str(t.get("prompt_id") or "") != str(cell["prompt_id"]):
         out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "prompt_id", "expected": cell["prompt_id"], "actual": t.get("prompt_id")})
-    for fname in ("temperature", "top_p", "min_p", "conf_thresh"):
+    t_conf_on, c_conf_on = conf_truncation_enabled(t.get("conf_thresh")), conf_truncation_enabled(cell.get("conf_thresh", 0.0))
+    if t_conf_on is None or c_conf_on is None or t_conf_on != c_conf_on or not _float_close(t.get("conf_thresh"), cell.get("conf_thresh", 0.0)):
+        out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "conf_thresh", "expected": cell.get("conf_thresh"), "actual": t.get("conf_thresh")})
+    tg, cg = is_greedy_temperature(t.get("temperature")), is_greedy_temperature(cell.get("temperature", 0.0))
+    if tg is None or cg is None or tg != cg or not _float_close(t.get("temperature"), cell.get("temperature", 0.0)):
+        out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": "temperature", "expected": cell.get("temperature"), "actual": t.get("temperature")})
+    for fname in ("top_p", "min_p"):
         if not _float_close(t.get(fname), cell.get(fname, 0.0)):
             out.append({"arm": arm, "cell_id": cid, "round_idx": round_idx, "seed": seed, "field": fname, "expected": cell.get(fname), "actual": t.get(fname)})
     if not _is_int(t.get("top_k")) or int(t["top_k"]) != int(cell.get("top_k", 0)):
@@ -462,7 +468,7 @@ def evaluate_parity_gates(
             ftemp = _finite_float(fref.get("temperature"))
             if ftemp is None and cell_id in cells_by_id:
                 ftemp = float(cells_by_id[cell_id]["temperature"])
-            if ftemp is not None and ftemp <= 0.0 and prompt_id not in fork_greedy_anchor_by_prompt:
+            if is_greedy_temperature(ftemp) is True and prompt_id not in fork_greedy_anchor_by_prompt:
                 fork_greedy_anchor_by_prompt[prompt_id] = (fref_sha, fref_ids)
             for ft in fork_group:
                 if str(ft.get("token_sha256") or "") != fref_sha:
@@ -478,13 +484,13 @@ def evaluate_parity_gates(
         tuple_sha[(prompt_id, cell_id, seed)] = ref_sha
         temp = _finite_float(ref.get("temperature"))
         if temp is None:
-            temp = float(cells_by_id[cell_id]["temperature"]) if cell_id in cells_by_id else -1.0
-        cell_temp[(prompt_id, cell_id)] = temp
+            temp = float(cells_by_id[cell_id]["temperature"]) if cell_id in cells_by_id else None
+        cell_temp[(prompt_id, cell_id)] = temp if temp is not None else -1.0
         cell_seeds[(prompt_id, cell_id)][seed] = (ref_sha, ref_ids)
         cp = cells_by_id[cell_id].get("control_seed_pair") if cell_id in cells_by_id else ref.get("control_seed_pair")
         if cp:
             cell_control_pair[(prompt_id, cell_id)] = (int(cp[0]), int(cp[1]))
-        if temp <= 0.0 and prompt_id not in greedy_anchor_by_prompt:
+        if is_greedy_temperature(temp) is True and prompt_id not in greedy_anchor_by_prompt:
             greedy_anchor_by_prompt[prompt_id] = (ref_sha, ref_ids)
 
         for t in group_sorted:
