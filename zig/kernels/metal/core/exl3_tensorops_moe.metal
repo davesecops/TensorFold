@@ -150,9 +150,9 @@ inline ushort tf_to_moe_a9_state(uint c0, uint c1) {
 }
 
 // 4 simdgroups x 32 cols = 128 cols: zero wt TG staging, zero K-loop barriers, direct W[N,K]*X^T[K,M] MMA.
-template <uint H, uint TOTAL_M, uint RED_M, bool Mcg = false>
+template <uint H, uint TOTAL_M, uint RED_M, bool Mcg = false, typename Y = bfloat>
 inline void tf_exl3_to_moe_a9_reg_gemm(const device TfExl3Expert& d, const TfExl3ToMoeTile tile,
-                                       const device uint* order, const device half* x_rot, device bfloat* y,
+                                       const device uint* order, const device half* x_rot, device Y* y,
                                        constant TfExl3ToMoeGemmArgs& a, threadgroup float* red,
                                        uint sg, uint lane, uint bn) {
   constexpr uint RM = TOTAL_M / 8u;
@@ -247,7 +247,7 @@ inline void tf_exl3_to_moe_a9_reg_gemm(const device TfExl3Expert& d, const TfExl
         const uint n = bn * 128u + lane + 32u * q;
         float out = (out_v[q] * 0.08838834764831845f) * tf_exl3_to_moe_scale(d.sv, n, d.sv_signs);
         if (d.has_bias != 0u) out += float(d.bias[n]);
-        y[ulong(slot) * a.y_stride + n] = bfloat(out);
+        y[ulong(slot) * a.y_stride + n] = Y(out);
       }
     }
   }
@@ -581,8 +581,8 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
   const uint aligned4 = ((ulong(d.trellis) | d.tile_k_stride | d.tile_n_stride) & 3ul) == 0ul ? 1u : 0u;
 #ifdef TF_EXL3_SGMM_MOE
   if (BM == 32 && aligned4 != 0u && (d.codebook == 2u || d.codebook == 1u)) {
-    if (d.codebook == 1u) tf_exl3_to_moe_a9_reg_gemm<H, uint(BM), uint(BM), true>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
-    else tf_exl3_to_moe_a9_reg_gemm<H, uint(BM), uint(BM), false>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
+    if (d.codebook == 1u) tf_exl3_to_moe_a9_reg_gemm<H, uint(BM), uint(BM), true, Y>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
+    else tf_exl3_to_moe_a9_reg_gemm<H, uint(BM), uint(BM), false, Y>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
     return;
   }
   constexpr uint RM = uint(BM) / 8u;
