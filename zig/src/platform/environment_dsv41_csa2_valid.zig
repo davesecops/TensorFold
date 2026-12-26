@@ -37,6 +37,13 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_DSV41_LBF11", .raw = "0", .n = 0 },
             .{ .name = "TF_DSV41_LBF11", .raw = "1", .n = 1 },
             .{ .name = "TF_DSV41_HYBRID_EXL3_DIR", .raw = "/tmp/exl3", .n = 0 },
+            .{ .name = "TF_DSV41_DSPINE2_DIR", .raw = "/tmp/dspine2", .n = 0 },
+            .{ .name = "TF_DSV41_DSPINE2_TAIL_CACHE", .raw = "0", .n = 0 },
+            .{ .name = "TF_DSV41_DSPINE2_TAIL_CACHE", .raw = "1", .n = 1 },
+            .{ .name = "TF_DSV41_DSPINE2_FP8_BRIDGE", .raw = "0", .n = 0 },
+            .{ .name = "TF_DSV41_DSPINE2_FP8_BRIDGE", .raw = "1", .n = 1 },
+            .{ .name = "TF_DSV41_DSPINE2_CONF_SCALE", .raw = "1.0", .n = @bitCast(@as(f64, 1.0)) },
+            .{ .name = "TF_DSV41_DSPINE2_CONF_SCALE_GREEDY", .raw = "2.0", .n = @bitCast(@as(f64, 2.0)) },
             .{ .name = "TF_DSV41_EXL3_SSD_GIB", .raw = "0", .n = 0 },
             .{ .name = "TF_DSV41_EXL3_SSD_GIB", .raw = "80", .n = 80 },
             .{ .name = "TF_DSV41_EXL3_PIN_LAYERS", .raw = "0", .n = 0 },
@@ -49,6 +56,12 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_DSV41_EXL3_PREFILL_OVERLAP", .raw = "1", .n = 1 },
             .{ .name = "TF_DSV41_EXL3_FORECAST", .raw = "0", .n = 0 },
             .{ .name = "TF_DSV41_EXL3_FORECAST", .raw = "1", .n = 1 },
+            .{ .name = "TF_DSV41_EXL3_DECODE_OVERLAP", .raw = "0", .n = 0 },
+            .{ .name = "TF_DSV41_EXL3_DECODE_OVERLAP", .raw = "1", .n = 1 },
+            .{ .name = "TF_DSV41_LBF11_FAST", .raw = "0", .n = 0 },
+            .{ .name = "TF_DSV41_LBF11_FAST", .raw = "1", .n = 1 },
+            .{ .name = "TF_EXL3_APPLE9_FAST", .raw = "0", .n = 0 },
+            .{ .name = "TF_EXL3_APPLE9_FAST", .raw = "1", .n = 1 },
         } ++ @import("environment_dsv41_valid.zig").cases(Case);
     };
 }

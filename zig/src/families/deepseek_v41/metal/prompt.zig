@@ -483,7 +483,11 @@ pub const Prompt = struct {
         const f = tail.done;
         const rows = b - a;
         const H = c.hidden;
-        const x = p.px(env, slot, ch, a, b);
+        var x = p.px(env, slot, ch, a, b);
+        if (slot.dspine2_l40 != null) {
+            x.dspine2_n = n;
+            x.dspine2_taps = p.taps;
+        }
         const bb = &p.b;
         // the tail's rows [a, b) into the first streams, as at most two ring runs
         const r0 = a % tail.cap;
@@ -520,6 +524,20 @@ pub const Prompt = struct {
             ran = L + 1;
         }
         if (ran == c.layers) {
+            if (slot.dspine2_l40) |l40_dst| {
+                const t0 = @max(a, n - p.taps);
+                if (t0 < b) {
+                    try ch.room(env.queue);
+                    const mark_ds2 = ch.used();
+                    const last = (c.layers - p.d) % 2;
+                    const l40_at = plus(whole(l40_dst), @as(usize, t0 - (n - p.taps)) * H * 2);
+                    cl.hcpre(env.p, ch.e, x.at(bb.streams[last], t0, 8 * H), x.at(bb.pres[last], t0, 16), bb.hf, b - t0, H);
+                    ch.e.barrier();
+                    g.rmsnorm(&env.p.glue, ch.e, bb.hf, env.model.top.norm, l40_at, b - t0, H, c.eps);
+                    ch.e.barrier();
+                    ch.spent(mark_ds2);
+                }
+            }
             const h0 = @max(a, n - p.head);
             if (h0 < b) {
                 try ch.room(env.queue);

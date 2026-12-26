@@ -171,10 +171,12 @@ pub const Depth = struct {
         return &s.*.?;
     }
 
-    /// Fixed non-verify ms for a single-slot round at `pos`: joint==2 host_ms plus optional context slope.
+    /// Fixed non-verify ms for a single-slot round at `pos` when opt-in `ctx_ms_per_k > 0`:
+    /// adds joint==2 host_ms plus the context-dependent slope (returns 0 when default ctx_ms_per_k == 0).
     pub fn slotFixedMs(d: *const Depth, pos: u64) f64 {
+        if (d.set.ctx_ms_per_k <= 0.0) return 0.0;
         const host: f64 = if (d.set.joint == 2) d.set.host_ms else 0.0;
-        const ctx: f64 = if (d.set.ctx_ms_per_k > 0.0 and pos < std.math.maxInt(u64)) (@as(f64, @floatFromInt(pos)) / 1024.0) * d.set.ctx_ms_per_k else 0.0;
+        const ctx: f64 = if (pos < std.math.maxInt(u64)) (@as(f64, @floatFromInt(pos)) / 1024.0) * d.set.ctx_ms_per_k else 0.0;
         return host + ctx;
     }
 

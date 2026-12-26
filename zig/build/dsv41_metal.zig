@@ -244,6 +244,10 @@ pub fn hostSteps(b: *std.Build) void {
     tail.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{ "EXL3 tail", "EXL3 stage" } })).step);
     tail.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = @import("dsv41_cuda.zig").module(b, b.graph.host, "cuda_test.zig", false), .filters = &.{ "EXL3 tail", "EXL3 stage" } })).step);
     tail.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = @import("dsv41_cuda.zig").module(b, b.graph.host, "device_host_test.zig", false), .filters = &.{ "EXL3 tail", "EXL3 stage" } })).step);
+    const ds2_host = b.step("test-dspine2-host", "DeepSeek-V4.1 DSpine2-b8, early_dspine2, snapshots, and FSR host tests without touching Metal GPU");
+    ds2_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{ "dspine2", "early_dspine2", "snapshots", "fsr_exl3" } })).step);
+    ds2_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = @import("dsv41_shared.zig").module(b, b.graph.host, "dspine2_ref.zig") })).step);
+    ds2_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = @import("dsv41_shared.zig").module(b, b.graph.host, "dspine2_config.zig") })).step);
 }
 
 /// `test-dsv41-metal`: package, layer and forward checks on this GPU; `test-dsv41-metal-real`: a TF_DSV41_REAL layer.
@@ -447,6 +451,16 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     // tensorfold-dsv41 over Metal: the native server with this family's lane engine (the CUDA pair's macOS twin)
     const exe = @import("dsv41_draft.zig").serverOn(b, b.graph.host, .ReleaseSafe, engine(b, metal, sources, .ReleaseFast));
     b.step("dsv41-metal-serve", "Install tensorfold-dsv41 over Metal (DeepSeek-V4.1 release checkpoints on this Mac)").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    // Standalone DSpine2-b8 GPU-vs-CPU parity & real-weights microsecond profiler binary (compile-only during build!)
+    const ds2_parity_mod = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_metal/dspine2_gpu_parity_test.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "dsv41_metal", .module = quick.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "dsv41", .module = quick.host }, .{ .name = "kernel_sources", .module = sources } },
+    });
+    const ds2_parity_exe = b.addExecutable(.{ .name = "dspine2-gpu-parity", .root_module = ds2_parity_mod });
+    b.step("dspine2-gpu-parity", "Build standalone DSpine2-b8 GPU parity & profiling binary without executing it").dependOn(&b.addInstallArtifact(ds2_parity_exe, .{}).step);
     const pocket_mod = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_metal/pocket_test.zig"),
         .target = b.graph.host,

@@ -71,6 +71,10 @@ pub const Slot = struct {
     a: std.mem.Allocator,
     /// the last launch's DSpark taps (null without targets): row r, target t at (r * targets + t) * hidden
     taps: ?mtl.Buffer = null,
+    /// non-owning DSpine2 target capture buffers (owned by target_slot.Slot.dspine2_cap; null when DSpine2 is off)
+    dspine2_l40: ?mtl.Buffer = null,
+    dspine2_sel_l32: ?mtl.Buffer = null,
+    dspine2_sel_l36: ?mtl.Buffer = null,
 
     /// Every backbone layer's regions for positions [0, limit) and the taps, zeroed; the carry's scores start at -inf.
     pub fn init(a: std.mem.Allocator, device: mtl.Device, c: *const Config, limit: u32) !Slot {

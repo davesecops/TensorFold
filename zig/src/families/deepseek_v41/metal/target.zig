@@ -25,6 +25,7 @@ const pool_ = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const pooled = @import("target_pool.zig");
 const tail_target = @import("tail_target.zig");
+const dspine2_ctx = @import("dspine2_ctx.zig");
 const iface = host.iface;
 const lanes = host.lanes;
 const Config = host.config.Config;
@@ -59,6 +60,8 @@ pub const Options = struct {
     /// optional MCDMA RoCE front-stage client for 3-node disaggregated EXL3 tail serving (owned by Target once given)
     front: ?*host.front_rpc.Client = null,
     front_timing: bool = false,
+    /// allocate per-slot DSpine2 target capture buffers (L40 hidden + L32/L36 sparse indices)
+    dspine2: bool = false,
 };
 /// The drafter's work behind a window: `queue` right after its command buffers, `drain` before the target writes.
 pub const Behind = struct {
@@ -150,7 +153,14 @@ pub const Target = struct {
             errdefer ptaps.deinit();
             const ring = try a.alloc(u16, @as(usize, ringRows(c)) * tapWidth(c));
             @memset(ring, 0);
-            s.* = .{ .kv = st, .tail = tail, .ring = ring, .ptaps = ptaps };
+            var ds2_cap: ?dspine2_ctx.Capture = if (opt.dspine2) try dspine2_ctx.Capture.init(a, env.device, c) else null;
+            errdefer if (ds2_cap) |*dc| dc.deinit();
+            if (ds2_cap) |dc| {
+                st.dspine2_l40 = dc.l40;
+                st.dspine2_sel_l32 = dc.sel_l32;
+                st.dspine2_sel_l36 = dc.sel_l36;
+            }
+            s.* = .{ .kv = st, .tail = tail, .ring = ring, .ptaps = ptaps, .dspine2_cap = ds2_cap };
             made += 1;
         }
         t.slots = slots;
@@ -328,7 +338,7 @@ pub const Target = struct {
         };
         const at: u32 = if (hit) |e| @intCast(e.ids.len) else 0;
         if (hit) |e| {
-            t.cache.restore(c, e, &s.kv, s.high, s.ring);
+            t.cache.restore(c, e, &s.kv, s.high, s.ring, if (s.dspine2_cap) |*dc| dc else null);
             t.stats.hits += 1;
             t.stats.cached_rows += at;
         } else snapshots.clear(c, &s.kv, s.high);
@@ -352,7 +362,7 @@ pub const Target = struct {
             t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
             t.ringTaps(s, end);
         }
-        t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.opt.prompt.isReplay()) catch {};
+        t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.opt.prompt.isReplay(), if (s.dspine2_cap) |*dc| dc else null) catch {};
     }
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
@@ -361,6 +371,7 @@ pub const Target = struct {
         const p = &t.pr.?;
         const tr = p.tapRows(c);
         for (0..p.taps) |i| t.ringPut(s, end - p.taps + i, tr[i * tapWidth(c) ..][0..tapWidth(c)]);
+        if (s.dspine2_cap) |*cap| cap.recordRows(end - p.taps, p.taps);
     }
 
     /// The prompt's rows are in (`hit`: a kept state's logits, else the prompt head's): taps, choice, the slot live.
@@ -386,7 +397,7 @@ pub const Target = struct {
         s.live = true;
         s.whole = true;
         // a thinking prompt is kept short of its <think> instead (keepPoints)
-        if (t.cache.on() and !s.prompt_rows_mode and s.resumed < n and t.keepPoints(s.hist.items, s.resumed)[1] == 0) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, t.opt.prompt.isReplay()) catch {};
+        if (t.cache.on() and !s.prompt_rows_mode and s.resumed < n and t.keepPoints(s.hist.items, s.resumed)[1] == 0) t.cache.save(c, &s.kv, s.hist.items, s.ring, logits, t.opt.prompt.isReplay(), if (s.dspine2_cap) |*dc| dc else null) catch {};
         return choice;
     }
 
@@ -426,6 +437,7 @@ pub const Target = struct {
             const pos = n - s.ptaps_rows + i;
             @memcpy(out[i * w ..][0..w], s.ring[(pos % ringRows(c)) * w ..][0..w]);
         }
+        if (s.dspine2_cap) |*cap| cap.fillOrdered(n - s.ptaps_rows, s.ptaps_rows);
     }
 
     pub fn fail(t: *Target, e: anyerror) anyerror {
@@ -562,6 +574,7 @@ pub const Target = struct {
         const tb = s.kv.taps orelse return;
         const w = tapWidth(t.env.c);
         for (0..m) |r| t.ringPut(s, s.base + r, tb.slice(u16, @as(usize, s.rows) * w)[r * w ..][0..w]);
+        if (s.dspine2_cap) |*cap| cap.recordRows(s.base, m);
     }
 
     /// Committed rows' taps [start, start + rows) from the ring, in order, in the prompt-taps buffer.
@@ -577,6 +590,7 @@ pub const Target = struct {
         if (w == 0 or s.after_prompt or rows == 0 or start + rows > end or start + ringRows(c) < end) return null;
         const out = s.ptaps.slice(u16, @as(usize, rows) * w);
         for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((start + i) % ringRows(c)) * w ..][0..w]);
+        if (s.dspine2_cap) |*cap| cap.fillOrdered(start, rows);
         t.stats.history_rows += rows;
         return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = rows, .stride = @intCast(w) };
     }
@@ -605,7 +619,7 @@ pub const Target = struct {
         s.live = false;
         if (s.open) t.commitTaps(s, s.rows);
         s.open = false;
-        if (s.whole and t.cache.on() and !s.prompt_rows_mode) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, t.opt.prompt.isReplay()) catch {};
+        if (s.whole and t.cache.on() and !s.prompt_rows_mode) t.cache.save(t.env.c, &s.kv, s.hist.items, s.ring, null, t.opt.prompt.isReplay(), if (s.dspine2_cap) |*dc| dc else null) catch {};
     }
 
     /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.

@@ -43,6 +43,9 @@ pub const Px = struct {
     ch: ?*@import("prompt_chunk.zig").Chunk = null,
     queue: ?mtl.Queue = null,
     worker: ?*@import("hetero.zig").Worker = null,
+    /// prompt end `n` and `taps` count when DSpine2 capture is active (0: off)
+    dspine2_n: u32 = 0,
+    dspine2_taps: u32 = 0,
 
     /// Position `pos`'s row of a buffer of `bytes` a row.
     pub fn at(x: *const Px, r: Ref, pos: u32, bytes: usize) Ref {
@@ -315,6 +318,7 @@ pub fn indexerSelect(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Laye
     const src = x.slot.source(c, w.layer).?;
     const masked = c.usesCandidates(w.layer);
     if (try fast.indexerSelectDirect(x, e, w, ratio, o)) {
+        captureDspine2Sel(x, e, w, o);
         try cut(x, .ix_score);
         try cut(x, .ix_select);
         return;
@@ -359,8 +363,24 @@ pub fn indexerSelect(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Laye
         if (x.stop != .ix_score) g.topk512(x.p.topk512, e, s.scores, vis, x.at(s.sel, t, 4 * attn.max_selected), rows, @max(keys, 1));
         e.barrier();
     }
+    captureDspine2Sel(x, e, w, o);
     try cut(x, .ix_score);
     try cut(x, .ix_select);
+}
+
+fn captureDspine2Sel(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) void {
+    const s = x.s;
+    if (x.stop != .ix_score and x.dspine2_taps > 0) {
+        const cap_sel = if (w.layer == 32) x.slot.dspine2_sel_l32 else if (w.layer == 36) x.slot.dspine2_sel_l36 else null;
+        if (cap_sel) |dst| {
+            const base = x.dspine2_n - x.dspine2_taps;
+            const c0 = @max(o, base);
+            if (c0 < x.b) {
+                g.scatter(&x.p.glue, e, x.at(s.sel, c0, 4 * attn.max_selected), whole(dst), s.metaAt(s.rec.iota + (c0 - base)), x.b - c0, 4 * attn.max_selected, 1);
+                e.barrier();
+            }
+        }
+    }
 }
 
 /// The MoE of rows [o, b): the route, the routed experts, the shared expert, the join.

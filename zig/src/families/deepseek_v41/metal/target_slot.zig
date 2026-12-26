@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const kv = @import("kv.zig");
 const prompt = @import("prompt.zig");
 const vrows = @import("vision_rows.zig");
+const dspine2_ctx = @import("dspine2_ctx.zig");
 
 /// A slot: its device state, prompt tail, ids (rows run, the last window's included until its keep) and taps.
 pub const Slot = struct {
@@ -41,8 +42,11 @@ pub const Slot = struct {
     began: u64 = 0,
     /// the target's launches when the begun prompt's last piece ran (Stats.most_between: other slots' rounds between)
     mark: u64 = 0,
+    /// optional DSpine2 target capture buffers (L40 hidden + L32/L36 sparse indices; null when DSpine2 is off)
+    dspine2_cap: ?dspine2_ctx.Capture = null,
 
     pub fn deinit(s: *Slot, a: std.mem.Allocator) void {
+        if (s.dspine2_cap) |*cap| cap.deinit();
         s.kv.deinit();
         s.tail.deinit();
         s.ptaps.deinit();
@@ -60,6 +64,7 @@ pub const Slot = struct {
             inline for (.{ "carry", "inputs" }) |f| if (@field(r, f)) |b| try out.append(a, b);
         }
         if (s.kv.taps) |b| try out.append(a, b);
+        if (s.dspine2_cap) |*cap| try cap.appendBuffers(a, out);
         try out.appendSlice(a, &.{ s.tail.x, s.tail.pre, s.ptaps });
     }
 };

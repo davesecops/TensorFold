@@ -53,6 +53,7 @@ pub fn select(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
         top512(x, e, scores, vis, px.row(s.sel, attn_max * 4), px.row(s.bounds, s.chunks * 4), px.rows, width, keys);
     }
     e.barrier();
+    captureDspine2Sel(x, e, l);
 }
 
 /// Every slot's rows at once, scores a row of s.keys: the scores, the candidate blocks, the top-512, barriers between.
@@ -77,6 +78,22 @@ fn selectAll(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rati
     }
     top512(x, e, s.scores, vis, s.sel, s.bounds, x.rows, s.keys, most);
     e.barrier();
+    captureDspine2Sel(x, e, l);
+}
+
+/// Capture Target L32/L36 top-512 sparse indices per slot when DSpine2 is active (zero work when off).
+fn captureDspine2Sel(x: *const Ctx, e: mtl.ComputeEncoder, layer: u32) void {
+    const is_l32 = layer == 32;
+    const is_l36 = layer == 36;
+    if (!is_l32 and !is_l36) return;
+    var any = false;
+    var buf: [pipelines.max_rows]Ctx = undefined;
+    for (x.parts(&buf)) |*px| {
+        const dst = (if (is_l32) px.slot.dspine2_sel_l32 else px.slot.dspine2_sel_l36) orelse continue;
+        g.scatter(&x.p.glue, e, px.row(x.s.sel, attn_max * 4), .{ .buf = dst }, x.s.metaAt(Meta.iota + px.r0), px.rows, attn_max * 4, 1);
+        any = true;
+    }
+    if (any) e.barrier();
 }
 
 /// The top-512 of `rows` score rows `width` apart: past topk_bounded.long keys in the longest, by chunk bounds.

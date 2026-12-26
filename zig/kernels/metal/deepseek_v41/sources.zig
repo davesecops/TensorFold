@@ -110,3 +110,9 @@ pub const dspark_head = @embedFile("dspark_head.metal");
 pub const fast_prefill = @embedFile("fast_prefill.metal");
 pub const fast_experts = @embedFile("fast_experts.metal");
 pub const dense_mxfp4 = @embedFile("dense_mxfp4.metal");
+/// DeepSeek-V4.1 DSpine2-b8 Shared-KV Online Flash-MQA, union_l32_l36, and Hybrid Own-SWA Residual kernels.
+pub const dspine2_attn = @embedFile("dspine2_attn.metal");
+/// DeepSeek-V4.1 DSpine2-b8 Aux-Hidden Fusion, Slot-0/Ctx Entry Fusion, and Pre-MoE 2-Hop Token Spine + mHC Lift kernels.
+pub const dspine2_spine = @embedFile("dspine2_spine.metal");
+/// DeepSeek-V4.1 DSpine2-b8 Pass-1 Top-1024 Shortlist and Hoisted 7-Step Single-Vocab E SwiGLU Tail kernels.
+pub const dspine2_tail = @embedFile("dspine2_tail.metal");

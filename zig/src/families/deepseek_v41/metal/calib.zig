@@ -18,7 +18,7 @@ const ingest_rows = 3;
 /// What a measurement runs on: the served target and pass and the plain numbers of the model.
 pub const Subject = struct {
     t: *target_.Target,
-    ad: ?*pass_.Pass,
+    pass: ?host.iface.Pass,
     slots: u32,
     limit: u32,
     vocab: u32,
@@ -72,13 +72,13 @@ const Rig = struct {
     /// The last rows of the slot's prompt into the drafter's rings, as a round's commit does before its pass.
     fn ingest(ctx: *anyopaque, slot: u32) anyerror!void {
         const r = of(ctx);
-        const ad = r.s.ad orelse return;
+        const p = r.s.pass orelse return;
         const taps = r.s.t.target().taps(slot);
         const n = @min(taps.rows, ingest_rows);
         if (n == 0) return;
         var rows: [ingest_rows]u32 = undefined;
         for (rows[0..n], 0..) |*x, i| x.* = taps.rows - n + @as(u32, @intCast(i));
-        try ad.pass().ingest(slot, length(r.s.t, slot) - n, taps, rows[0..n]);
+        try p.ingest(slot, length(r.s.t, slot) - n, taps, rows[0..n]);
     }
 };
 
@@ -102,7 +102,7 @@ const Held = struct {
         const wiped = wipe(h.s.t);
         if (h.s.report) |r| r.* = .{ .prompts = now.prompts - h.stats.prompts, .prompt_rows = now.prompt_rows - h.stats.prompt_rows, .windows = now.windows - h.stats.windows, .wiped = wiped };
         h.s.t.stats = h.stats;
-        if (h.s.ad) |p| for (0..h.s.slots) |i| p.pass().reset(@intCast(i));
+        if (h.s.pass) |p| for (0..h.s.slots) |i| p.reset(@intCast(i));
     }
 };
 
@@ -117,7 +117,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
     const dev: calib_lanes.Device = .{
         .ctx = &rig,
         .target = s.t.target(),
-        .pass = if (s.ad) |p| p.pass() else null,
+        .pass = s.pass,
         .slots = s.slots,
         .limit = s.limit,
         .rows = @min(cm.max_rows, pipelines.max_rows),
@@ -129,7 +129,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
         .has_pending = Rig.pending,
         .drop_window = Rig.drop,
         .detach = Rig.detach,
-        .ingest = if (s.ad != null) Rig.ingest else null,
+        .ingest = if (s.pass != null) Rig.ingest else null,
         .wide = &cm.launch_wide,
         .base = cm.launch_bound,
         .store = std.ascii.eqlIgnoreCase(mode, "zig"),
@@ -186,6 +186,15 @@ fn wipe(t: *target_.Target) Wiped {
         }
         @memset(s.ptaps.contents()[0..s.ptaps.length()], 0);
         @memset(s.ring, 0);
+        if (s.dspine2_cap) |*dc| {
+            @memset(dc.l40.contents()[0..dc.l40.length()], 0);
+            @memset(dc.l40_ptaps.contents()[0..dc.l40_ptaps.length()], 0);
+            @memset(dc.l40_ring, 0);
+            @memset(dc.sel_l32.slice(i32, @as(usize, dc.cap_rows) * pipelines.attn.max_selected), -1);
+            @memset(dc.sel_l36.slice(i32, @as(usize, dc.cap_rows) * pipelines.attn.max_selected), -1);
+            @memset(&dc.sel_l32_last, -1);
+            @memset(&dc.sel_l36_last, -1);
+        }
         w.bytes += s.ptaps.length() + s.ring.len * 2;
         s.hist.clearRetainingCapacity();
         s.tail.end = 0;

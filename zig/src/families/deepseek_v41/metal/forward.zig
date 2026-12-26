@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
 const ctx_ = @import("ctx.zig");
+const scratch = @import("scratch.zig");
 const weights = @import("weights.zig");
 const pipelines = @import("pipelines.zig");
 const layer = @import("layer.zig");
@@ -246,6 +247,18 @@ pub fn encodeHead(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
 fn encodeHeadProj(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs) !void {
     const c = x.c;
     const gp = &x.p.glue;
+    // Capture Target post-norm L40 hidden per slot when DSpine2 is active (zero dispatches when off).
+    {
+        var any_cap = false;
+        var buf: [R]Ctx = undefined;
+        for (x.parts(&buf)) |*px| {
+            const dst = px.slot.dspine2_l40 orelse continue;
+            const src = ctx_.plus(b.hfn, @as(usize, px.r0) * c.hidden * 2);
+            g.scatter(gp, e, src, .{ .buf = dst }, x.s.metaAt(scratch.Meta.iota + px.r0), px.rows, c.hidden * 2, 1);
+            any_cap = true;
+        }
+        if (any_cap) e.barrier();
+    }
     // each head below picks its kernel by shape, never row count: a row's logits match at any rows (#11182)
     if (m.top.head_x3) |h| {
         try x.x3Proj(e, h, b.hfn, b.logits, true);

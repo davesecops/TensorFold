@@ -25,6 +25,9 @@ pub const handoff_codec = @import("handoff/codec.zig");
 pub const handoff_fp4 = @import("handoff/fp4.zig");
 /// The drafter's host half: Params, the Markov heads, the candidate lists and the chain.
 pub const dspark = @import("draft/dspark.zig");
+/// Official Tencent DSpine2-b8 config schema, stage adapter, and bit-exact CPU parity reference.
+pub const dspine2_config = @import("dspine2_config.zig");
+pub const dspine2_ref = @import("dspine2_ref.zig");
 /// The lanes' contract with a backend (Target, Pass) and the served engine over one (serve_lanes.Model).
 pub const iface = @import("draft/iface.zig");
 /// The draft trees' settings (TF_DSV41_TREE / _DUP_MS / _ROWS), as serve_lanes reads them at open.

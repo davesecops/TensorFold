@@ -7,6 +7,7 @@ const Mode = pipelines.Mode;
 const exact_dense = pipelines.exl3.exact_dense;
 const model_weights = @import("model_weights.zig");
 const dspark = @import("dspark.zig");
+const dspine2 = @import("dspine2.zig");
 const rope = @import("rope.zig");
 const scratch = @import("scratch.zig");
 const forward = @import("forward.zig");
@@ -86,6 +87,7 @@ pub const Boot = struct {
     p: pipelines.Pipelines,
     w: *model_weights.Model,
     ds: ?dspark.Weights = null,
+    ds2: ?dspine2.Weights = null,
     tables: rope.Tables,
     s: scratch.Scratch,
     map_bytes: []align(4) u8 = &.{},
@@ -104,6 +106,7 @@ pub const Boot = struct {
         errdefer a.destroy(b);
         b.a = a;
         b.ds = null;
+        b.ds2 = null;
         b.map_bytes = &.{};
         b.rows = null;
         b.st_rows = null;
@@ -116,8 +119,23 @@ pub const Boot = struct {
         if (tail) try host.stage_range.validate(c);
         const first_layer: u32 = if (tail) host.stage_range.ranges[2].first else 0;
         const slots: u32 = if (tail) 1 else o.slots;
-        const blocks = try blocksOf(c.dspark_block);
-        c.dspark_block = blocks.wide;
+        const dspine2_dir = try environment.path("TF_DSV41_DSPINE2_DIR", environment.Process.get(.{}, "TF_DSV41_DSPINE2_DIR"));
+        if (dspine2_dir != null and tail) return error.DSpine2TailUnsupported;
+        var narrow_block: u32 = 0;
+        if (o.drafts and dspine2_dir != null) {
+            const dc = try host.dspine2_config.DSpine2Config.read(a, io, dspine2_dir.?);
+            try dc.validateAgainstTarget(c);
+            c.dspark_targets = dc.target_layer_ids;
+            c.dspark_block = dc.block_size;
+            c.dspark_noise_token = dc.mask_token_id;
+            c.mtp_layers = dc.num_stages;
+            c.dspark_experts = dc.n_routed_experts;
+            c.dspark_topk = dc.num_experts_per_tok;
+        } else {
+            const blocks = try blocksOf(c.dspark_block);
+            c.dspark_block = blocks.wide;
+            narrow_block = blocks.narrow;
+        }
         admission.checkDrafts(c, o.drafts) catch |err| {
             std.log.err("dsv41 metal: DSpark drafts need mtp blocks with targets, routed experts and a block of 1-16;", .{});
             std.log.err("dsv41 metal: this {s} pack does not carry them: serve it with --no-drafts", .{@tagName(c.format)});
@@ -168,7 +186,12 @@ pub const Boot = struct {
         // TF_DSV41_EXL3_EXACT: the tensor-unit copies are made before the pool is sized, so `fits` counts them
         if (b.p.x3) |*xp| try exact_dense.repackModel(a, b.device, xp, b.w.layers, b.w.top.head_x3, if (b.w.resident) |*r| r.follow() else null, "backbone");
         if (ps) |x| try fits(b.device, c, x, slots);
-        if (o.drafts and c.mtp_layers > 0) b.ds = try dspark.loadWeights(a, io, b.device, &pack, c);
+        if (o.drafts and dspine2_dir != null) {
+            b.ds2 = try dspine2.loadWeights(a, io, b.device, b.queue, dspine2_dir.?, &pack, c, &b.w.top, &b.p);
+        } else if (o.drafts and c.mtp_layers > 0) {
+            b.ds = try dspark.loadWeights(a, io, b.device, &pack, c);
+        }
+        errdefer if (b.ds2) |*w| w.deinit();
         errdefer if (b.ds) |*w| w.deinit();
         // the drafter's copies follow its weights, which main also loads after `fits`: that check holds neither
         if (b.ds) |*d| if (b.p.x3) |*xp| try exact_dense.repackModel(a, b.device, xp, d.stages, d.main_proj_x3, null, "drafter");
@@ -194,7 +217,8 @@ pub const Boot = struct {
         const r = b.w.report();
         var seat_buf: [256]u8 = undefined;
         const seats = pool.seatWords(&seat_buf, slots, limit, ps, pool_bufs.bytesPerBlock(c));
-        std.log.info("dsv41 metal: layers {d}..{d} ({d} shards, {d} MiB mapped, {d} MiB copied), {s}, DSpark {s}", .{ first_layer, c.layers - 1, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, if (b.ds != null) "on" else "off" });
+        const draft_label: []const u8 = if (b.ds2 != null) "DSpine2-b8 on" else if (b.ds != null) "DSpark on" else "drafts off";
+        std.log.info("dsv41 metal: layers {d}..{d} ({d} shards, {d} MiB mapped, {d} MiB copied), {s}, {s}", .{ first_layer, c.layers - 1, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, draft_label });
         const replay = try @import("prefill_mode.zig").read();
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
@@ -204,10 +228,10 @@ pub const Boot = struct {
         const front_timing = try environment.read(bool, "TF_DSV41_3NODE_TIMING", false);
         const cache_bytes = resolveCacheBytes(tail, o.cache_bytes, b.device.allocated() +| kv_reserve, b.device.maxWorkingSet());
         if (o.bound) |bn| try bn.referenced();
-        const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = cache_bytes, .engram_ram_bytes = if (b.st_rows) |sr| sr.totalRamBytes() else null, .prompt = blk: {
+        const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .dspine2 = if (b.ds2) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = cache_bytes, .engram_ram_bytes = if (b.st_rows) |sr| sr.totalRamBytes() else null, .prompt = blk: {
             const pc = defaultPromptChunk(b.p.xnax != null, mtl.ResidencySet.totalRam() orelse 0, limit);
             break :blk .{ .chunk = pc.chunk, .seg = pc.seg, .solo_chunk = solo_chunk, .replay = replay };
-        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound, hybrid_exl3_dir) });
+        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = narrow_block, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null or b.ds2 != null, o.bound, hybrid_exl3_dir, dspine2_dir) });
         front_owned = false;
         return served;
     }
@@ -249,13 +273,17 @@ pub const Boot = struct {
     }
 
     /// What a stored cost table is specific to: the chip, the config, the weight index and whether DSpark is loaded.
-    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8) !u64 {
+    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8, dspine2_dir: ?[]const u8) !u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.span(device.name()));
         h.update(&.{@intFromBool(drafts)});
         if (hybrid_exl3_dir) |hd| {
             h.update("hybrid_exl3:");
             h.update(hd);
+        }
+        if (dspine2_dir) |dd| {
+            h.update("dspine2:");
+            h.update(dd);
         }
         if (bound) |bn| {
             const cfg_bytes = try bn.readConfig(a);
@@ -360,6 +388,7 @@ pub const Boot = struct {
         b.closeEngram();
         b.s.deinit();
         b.tables.deinit();
+        if (b.ds2) |*w| w.deinit();
         if (b.ds) |*w| w.deinit();
         b.closeVision();
         b.w.deinit();

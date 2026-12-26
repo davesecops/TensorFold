@@ -4,10 +4,12 @@ const mtl = @import("metal");
 const host = @import("dsv41");
 const weights = @import("weights.zig");
 const dspark = @import("dspark.zig");
+const dspine2 = @import("dspine2.zig");
 const prompt = @import("prompt.zig");
 const target_ = @import("target.zig");
 const pass_ = @import("pass.zig");
 const early_ = @import("early.zig");
+const early_ds2_ = @import("early_dspine2.zig");
 const pipelines = @import("pipelines.zig");
 const vision_prepare = @import("vision_prepare.zig");
 const pool = @import("pool.zig");
@@ -27,6 +29,8 @@ pub const Parts = struct {
     top: *const weights.Top,
     /// the drafter's weights (null: serial windows, no drafts)
     dspark: ?*const dspark.Weights,
+    /// standalone DSpine2-b8 drafter weights (null: use DSpark if present)
+    dspine2: ?*const dspine2.Weights = null,
     owner: ?Owner = null,
     /// the weights' residency owner the target's buffers join (null: none join)
     resident: ?*mtl.resident.Resident = null,
@@ -118,10 +122,12 @@ pub const Metal = struct {
     opt: Options,
     t: *target_.Target,
     dp: ?*dspark.Pass = null,
+    ds2: ?*dspine2.Pass = null,
     /// the idle ticker's target: the weights' residency set (the target's buffers joined it), on a queue of its own
     warm: ?mtl.keepalive.Target = null,
     ad: pass_.Pass = undefined,
     early: ?*early_.Early = null,
+    early_ds2: ?*early_ds2_.Early = null,
     rp: ?*round_prof.RoundProf = null,
     prep: Prep = undefined,
     /// the highest device allocation seen by the memory hook
@@ -133,7 +139,7 @@ pub const Metal = struct {
         const m = try a.create(Metal);
         errdefer a.destroy(m);
         m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };
-        m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing });
+        m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing, .dspine2 = opt.drafts and parts.dspine2 != null });
         errdefer m.t.deinit();
         if (opt.round_prof) {
             // a diagnostic: without memory for it the server runs unprofiled
@@ -142,15 +148,25 @@ pub const Metal = struct {
         }
         errdefer if (m.rp) |p| p.deinit();
         const e = parts.env;
-        if (opt.drafts) if (parts.dspark) |w| {
-            m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .markov_topk = opt.markov_topk, .trees = opt.trees, .narrow = opt.narrow });
-            errdefer m.dp.?.deinit();
-            m.ad = .{ .x = m.dp.?, .t = m.t };
-            if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
-            m.ad.early = m.early;
-            m.t.behind = m.ad.behind();
-            m.dp.?.prof = m.rp;
-        };
+        if (opt.drafts) {
+            if (parts.dspine2) |w| {
+                m.ds2 = try dspine2.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, m.t, opt.slots);
+                errdefer m.ds2.?.deinit();
+                if (opt.early) m.early_ds2 = try early_ds2_.Early.init(a, m.ds2.?);
+                errdefer if (m.early_ds2) |ey| ey.deinit();
+                m.ds2.?.early = m.early_ds2;
+                m.t.behind = m.ds2.?.behind();
+                m.ds2.?.prof = m.rp;
+            } else if (parts.dspark) |w| {
+                m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .markov_topk = opt.markov_topk, .trees = opt.trees, .narrow = opt.narrow });
+                errdefer m.dp.?.deinit();
+                m.ad = .{ .x = m.dp.?, .t = m.t };
+                if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
+                m.ad.early = m.early;
+                m.t.behind = m.ad.behind();
+                m.dp.?.prof = m.rp;
+            }
+        }
         try m.holdWarm();
         m.logBudget() catch |err| std.log.warn("dsv41 budget: {t}", .{err});
         return m;
@@ -190,11 +206,11 @@ pub const Metal = struct {
             .shape = dshape,
             .target = targetFn,
             .pass = passFn,
-            .draft_kv = if (m.dp) |d| .{ .bytes = d.rings.len * d.rings[0].length(), .dtype = .bf16, .scope = .rank } else null,
+            .draft_kv = if (m.dp) |d| .{ .bytes = d.rings.len * d.rings[0].length(), .dtype = .bf16, .scope = .rank } else if (m.ds2) |d| .{ .bytes = d.cx.own_swa_rings.len * d.cx.own_swa_rings[0].length(), .dtype = .bf16, .scope = .rank } else null,
             .calibrate = calibrate,
-            .spec_default = m.early != null,
-            .spec_nucleus_default = m.early != null,
-            .hybrid_default = m.dp != null and m.parts.env.c.format != .exl3 and m.parts.front == null,
+            .spec_default = m.early != null or m.early_ds2 != null,
+            .spec_nucleus_default = m.early != null or m.early_ds2 != null,
+            .hybrid_default = (m.dp != null or m.ds2 != null) and m.parts.env.c.format != .exl3 and m.parts.front == null,
             .memory = .{ .ctx = m, .read = memory },
             .health = .{ .ctx = m, .read = healthy },
             .keepalive = m.keepalive(),
@@ -255,6 +271,7 @@ pub const Metal = struct {
 
     fn passFn(ctx: *anyopaque) ?iface.Pass {
         const m = self(ctx);
+        if (m.ds2) |d| return d.pass();
         return if (m.dp != null) m.ad.pass() else null;
     }
 
@@ -264,7 +281,7 @@ pub const Metal = struct {
 
     /// `calibrate`, with what the measurement did written to `report` (the tests bound it).
     pub fn calibrateReport(m: *Metal, a: Allocator, io: std.Io, dir: []const u8, k: host.calib_env.Knobs, want: host.calib_env.Shape, report: ?*calib.Report) !host.calib_lanes.Boot {
-        return calib.run(a, io, dir, k, want, .{ .t = m.t, .ad = if (m.dp != null) &m.ad else null, .slots = m.opt.slots, .limit = m.opt.limit, .vocab = m.parts.env.c.vocab, .shape = m.dsparkShape(), .report = report });
+        return calib.run(a, io, dir, k, want, .{ .t = m.t, .pass = if (m.ds2) |d| d.pass() else if (m.dp != null) m.ad.pass() else null, .slots = m.opt.slots, .limit = m.opt.limit, .vocab = m.parts.env.c.vocab, .shape = m.dsparkShape(), .report = report });
     }
 
     /// The device's allocated bytes now, the wired weights and the 230 GiB budget beside them.
@@ -325,8 +342,14 @@ pub const Metal = struct {
             std.log.info("dsv41 metal: {s}", .{e.describe(&buf)});
             e.deinit();
         }
+        if (m.early_ds2) |e| {
+            var buf: [160]u8 = undefined;
+            std.log.info("dsv41 metal: {s}", .{e.describe(&buf)});
+            e.deinit();
+        }
         m.t.behind = null;
         if (m.warm) |w| w.queue.deinit();
+        if (m.ds2) |p| p.deinit();
         if (m.dp) |p| p.deinit();
         if (m.rp) |p| p.log();
         m.t.deinit();

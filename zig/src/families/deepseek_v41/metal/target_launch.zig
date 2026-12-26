@@ -115,6 +115,7 @@ pub fn finishPromptShort(t: *Target, s: *target_.Slot, n: u32) !?[]const f32 {
             const tr = tb.slice(u16, @as(usize, step) * w);
             for (0..step) |i| t.ringPut(s, pos + @as(u32, @intCast(i)), tr[i * w ..][0..w]);
         }
+        if (s.dspine2_cap) |*cap| cap.recordRows(pos, step);
         pos += step;
         last_step = step;
     }

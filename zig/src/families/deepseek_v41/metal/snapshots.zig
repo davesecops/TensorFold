@@ -3,6 +3,8 @@ const std = @import("std");
 const mtl = @import("metal");
 const Config = @import("dsv41").config.Config;
 const kv = @import("kv.zig");
+const dspine2_ctx = @import("dspine2_ctx.zig");
+const max_sel = @import("pipelines.zig").attn.max_selected;
 
 /// One kept state: the slot after `ids` (every row run), and the choice's logits when it ended a prompt.
 pub const Entry = struct {
@@ -11,18 +13,24 @@ pub const Entry = struct {
     bytes: []u8,
     /// the taps ring: position p's row at p % ring rows
     taps: []u16,
+    /// optional DSpine2 L40 hidden ring + latest L32/L36 sparse indices (null when DSpine2 is off)
+    l40: ?[]u16 = null,
+    sel_l32: ?[max_sel]i32 = null,
+    sel_l36: ?[max_sel]i32 = null,
     logits: ?[]f32,
     tick: u64 = 0,
     replay: bool = false,
 
     fn size(e: *const Entry) u64 {
-        return e.ids.len * 4 + e.bytes.len + e.taps.len * 2 + if (e.logits) |l| l.len * 4 else 0;
+        const l40_b: u64 = if (e.l40) |x| x.len * 2 + 2 * max_sel * 4 else 0;
+        return e.ids.len * 4 + e.bytes.len + e.taps.len * 2 + l40_b + if (e.logits) |l| l.len * 4 else 0;
     }
 
     fn free(e: *Entry, a: std.mem.Allocator) void {
         a.free(e.ids);
         a.free(e.bytes);
         a.free(e.taps);
+        if (e.l40) |x| a.free(x);
         if (e.logits) |l| a.free(l);
         a.destroy(e);
     }
@@ -124,7 +132,7 @@ pub const Store = struct {
     }
 
     /// The slot's state after `ids` kept (the oldest entries make room); one entry a distinct `(ids, replay)`.
-    pub fn save(st: *Store, c: *const Config, slot: *const kv.Slot, ids: []const u32, ring: []const u16, logits: ?[]const f32, replay: bool) !void {
+    pub fn save(st: *Store, c: *const Config, slot: *const kv.Slot, ids: []const u32, ring: []const u16, logits: ?[]const f32, replay: bool, cap: ?*const dspine2_ctx.Capture) !void {
         if (!st.on() or ids.len == 0) return;
         st.tick += 1;
         for (st.entries.items) |e| if (e.replay == replay and std.mem.eql(u32, e.ids, ids)) {
@@ -142,7 +150,8 @@ pub const Store = struct {
         const rs = runs(c, slot, ids.len, &buf);
         var total: usize = 0;
         for (rs) |r| total += r.len;
-        const size = ids.len * 4 + total + ring.len * 2 + if (logits) |l| l.len * 4 else 0;
+        const cap_bytes: usize = if (cap) |dc| dc.l40_ring.len * 2 + 2 * max_sel * 4 else 0;
+        const size = ids.len * 4 + total + ring.len * 2 + cap_bytes + if (logits) |l| l.len * 4 else 0;
         if (size > st.cap) return;
         while (st.held + size > st.cap) st.evict();
         const e = try st.a.create(Entry);
@@ -158,13 +167,19 @@ pub const Store = struct {
         }
         e.taps = try st.a.dupe(u16, ring);
         errdefer st.a.free(e.taps);
+        if (cap) |dc| {
+            e.l40 = try st.a.dupe(u16, dc.l40_ring);
+            e.sel_l32 = dc.sel_l32_last;
+            e.sel_l36 = dc.sel_l36_last;
+        }
+        errdefer if (e.l40) |x| st.a.free(x);
         if (logits) |l| e.logits = try st.a.dupe(f32, l);
         try st.entries.append(st.a, e);
         st.held += e.size();
     }
 
     /// The entry's state into `slot` (zeroing only the un-overwritten tail up to `high`) and its taps into `ring`.
-    pub fn restore(_: *const Store, c: *const Config, e: *const Entry, slot: *const kv.Slot, high: u64, ring: []u16) void {
+    pub fn restore(_: *const Store, c: *const Config, e: *const Entry, slot: *const kv.Slot, high: u64, ring: []u16, cap: ?*dspine2_ctx.Capture) void {
         var ebuf: [4 * 64]Run = undefined;
         var hbuf: [4 * 64]Run = undefined;
         const ers = runs(c, slot, e.ids.len, &ebuf);
@@ -176,6 +191,11 @@ pub const Store = struct {
             at += er.len;
         }
         @memcpy(ring, e.taps);
+        if (cap) |dc| {
+            if (e.l40) |saved| @memcpy(dc.l40_ring, saved) else @memset(dc.l40_ring, 0);
+            if (e.sel_l32) |s32| dc.sel_l32_last = s32 else @memset(&dc.sel_l32_last, -1);
+            if (e.sel_l36) |s36| dc.sel_l36_last = s36 else @memset(&dc.sel_l36_last, -1);
+        }
     }
 
     fn evict(st: *Store) void {
@@ -285,7 +305,7 @@ test "snapshots save: logits for a kept prompt stay within the cap, evicting old
         st.held += e.size();
     }
     const logits: [50]f32 = @splat(0.5);
-    try st.save(undefined, undefined, &.{3}, &.{}, &logits, false);
+    try st.save(undefined, undefined, &.{3}, &.{}, &logits, false, null);
     try std.testing.expectEqual(@as(usize, 2), st.entries.items.len);
     for (st.entries.items) |e| try std.testing.expect(e.ids[0] != 1);
     try std.testing.expect(st.best(&.{3}, false).?.logits != null);
@@ -299,7 +319,7 @@ test "snapshots save: logits for a kept prompt stay within the cap, evicting old
         try big.entries.append(a, e);
         big.held += e.size();
     }
-    try big.save(undefined, undefined, &.{8}, &.{}, &logits, false);
+    try big.save(undefined, undefined, &.{8}, &.{}, &logits, false, null);
     try std.testing.expectEqual(@as(usize, 2), big.entries.items.len);
     for (big.entries.items) |e| try std.testing.expect(e.logits == null);
     try std.testing.expectEqual(heldOf(&big), big.held);
