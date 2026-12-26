@@ -24,7 +24,7 @@ pub const Out = enum { f32, bf16 };
 /// One row's launch record: `wbase` -1 reads the window as a ring of 128 slots; decode's RoPE row is pos + rope.
 pub const Meta = extern struct { pos: i32, wofs: i32, wbase: i32, cofs: i32, ncomp: i32, rope: i32 = 0, wlo: i32 = 0, pad: i32 = 0 };
 
-pub const Call = struct { rows: u32, heads: u32, out: Out = .bf16 };
+pub const Call = struct { rows: u32, heads: u32, out: Out = .bf16, o_groups: u32 = 0 };
 
 /// One DSpark ask's bidirectional block-attention record (matches dspark_attn.metal TfDsparkAttnAsk).
 pub const DsparkAsk = extern struct { base: u32, first_mod: u32, ctx_count: u32, start_pos: u32 };
@@ -136,6 +136,7 @@ pub const Pipelines = struct {
 };
 
 pub fn check(c: Call) !void {
+    if (c.o_groups != 0 and (c.out != .bf16 or c.heads % c.o_groups != 0)) return error.BadAttnShape;
     if (c.rows == 0 or c.heads == 0 or c.heads % heads_per_sg != 0) return error.BadAttnShape;
 }
 
@@ -184,7 +185,7 @@ pub fn naxCall(c: Call) nax.Call {
 fn bind(e: mtl.ComputeEncoder, b: Bind, c: Call) void {
     const refs = [_]Ref{ b.q, b.w, b.c, b.i, b.m, b.sk, b.cs, b.o };
     for (refs, 0..) |r, n| e.setBuffer(r.buf, r.off, n);
-    e.setValue(Args{ .rows = c.rows, .heads = c.heads, .scale = scale() }, 8);
+    e.setValue(Args{ .rows = c.rows, .heads = c.heads, .scale = scale(), .pad = c.o_groups }, 8);
 }
 
 /// Decode rows: any positions and windows, ring or linear; a threadgroup is one row by 2 heads, a simdgroup a chunk.
@@ -279,6 +280,7 @@ pub fn encodeDecodeSegsComp(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind,
 /// Prompt rows: consecutive positions of one stream over a linear window buffer (`wbase` >= 0); bits equal decode's.
 pub fn encodePrompt(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Call) !void {
     try check(c);
+    if (c.o_groups != 0) return error.BadAttnShape;
     try checkPromptHeads(c.heads);
     e.setPipeline(p.pre[@backingInt(c.out)]);
     bind(e, b, c);
@@ -288,16 +290,26 @@ pub fn encodePrompt(p: *const Pipelines, e: mtl.ComputeEncoder, b: Bind, c: Call
 
 /// DSpark bidirectional block attention: `asks` blocks of `n` rows sharing each block's ring+block KV rows.
 pub fn encodeDspark(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, ring: Ref, asks_ref: Ref, sk: Ref, cs: Ref, o: Ref, asks: u32, n: u32, heads: u32, win: u32) !void {
+    try encodeDsparkActq(p, e, q, ring, asks_ref, sk, cs, o, asks, n, heads, win, 0);
+}
+
+/// DSpark bidirectional block attention, with optional fused 0-ULP act_quant + group transpose when `o_groups > 0`.
+pub fn encodeDsparkActq(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, ring: Ref, asks_ref: Ref, sk: Ref, cs: Ref, o: Ref, asks: u32, n: u32, heads: u32, win: u32, o_groups: u32) !void {
     const dp = p.dspark orelse return error.BadAttnShape;
-    try encodeDsparkPipe(dp, e, q, ring, asks_ref, sk, cs, o, asks, n, heads, win);
+    try encodeDsparkPipeActq(dp, e, q, ring, asks_ref, sk, cs, o, asks, n, heads, win, o_groups);
 }
 
 /// Encode `tf_dsv41_attn_dspark_bf16` on an explicit pipeline handle (shared by runtime and contract tests).
 pub fn encodeDsparkPipe(dp: mtl.Pipeline, e: mtl.ComputeEncoder, q: Ref, ring: Ref, asks_ref: Ref, sk: Ref, cs: Ref, o: Ref, asks: u32, n: u32, heads: u32, win: u32) !void {
+    try encodeDsparkPipeActq(dp, e, q, ring, asks_ref, sk, cs, o, asks, n, heads, win, 0);
+}
+
+pub fn encodeDsparkPipeActq(dp: mtl.Pipeline, e: mtl.ComputeEncoder, q: Ref, ring: Ref, asks_ref: Ref, sk: Ref, cs: Ref, o: Ref, asks: u32, n: u32, heads: u32, win: u32, o_groups: u32) !void {
+    if (o_groups != 0 and heads % o_groups != 0) return error.BadAttnShape;
     if (asks == 0 or n == 0 or n > 16 or heads == 0 or win == 0) return error.BadAttnShape;
     e.setPipeline(dp);
     for ([_]Ref{ q, ring, asks_ref, sk, cs, o }, 0..) |r, idx| e.setBuffer(r.buf, r.off, idx);
-    e.setValue(DsparkArgs{ .asks = asks, .n = n, .heads = heads, .window = win, .scale = scale() }, 6);
+    e.setValue(DsparkArgs{ .asks = asks, .n = n, .heads = heads, .window = win, .scale = scale(), .pad = o_groups }, 6);
     e.dispatchGroups(mtl.Size.of(heads, asks, 1), mtl.Size.of(32 * n, 1, 1));
 }
 

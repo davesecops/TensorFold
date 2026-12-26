@@ -73,19 +73,33 @@ pub fn pack(x: *const Ctx, e: mtl.ComputeEncoder, ratio: u32, tab: Ref) void {
     cp.fp4packSegs(&x.p.compress, e, x.s.ikr, tab, segs.rowSlots(x), x.rows, p);
 }
 
+/// Multi-slot fused rope(latn) + fp4rt into each slot's compressed rows.
+pub fn latRopeFp4Rt(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio: u32, tab: Ref) !void {
+    try f.latRopeFp4RtSegs(&x.p.fused, e, cv(f.Ref, x.s.latn), cv(f.Ref, x.byRatio(Meta.cpos, ratio)), cv(f.Ref, x.table(w.layer)), cv(f.Ref, x.byRatio(Meta.dest, ratio)), cv(f.Ref, tab), cv(f.Ref, segs.rowSlots(x)), x.rows, x.c.head_dim, @intCast(x.tables.positions));
+}
+
+/// Multi-slot fused rmsnorm(ik) + rope + fp4pack into each slot's index keys.
+pub fn ikNormRopePack(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio: u32, tab: Ref) void {
+    f.ikNormRopePackSegs(&x.p.fused, e, cv(f.Ref, x.s.ik), cv(f.Ref, w.ix_k_norm.?), cv(f.Ref, x.byRatio(Meta.cpos, ratio)), cv(f.Ref, x.table(w.layer)), cv(f.Ref, x.byRatio(Meta.dest, ratio)), cv(f.Ref, tab), cv(f.Ref, segs.rowSlots(x)), x.rows, @intCast(x.tables.positions), x.c.eps);
+}
+
 /// Sparse attention of every row over its slot's window and selected compressed rows.
 pub fn attend(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio: u32, tab: Ref) !void {
+    try attendWith(x, e, w, ratio, tab, x.s.qrope, x.s.o, 0);
+}
+
+pub fn attendWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ratio: u32, tab: Ref, q_ref: Ref, out_ref: Ref, o_groups: u32) !void {
     const c = x.c;
     const s = x.s;
     const b: attn.Bind = .{
-        .q = cv(attn.Ref, s.qrope),
-        .w = cv(attn.Ref, s.qrope),
-        .c = cv(attn.Ref, s.qrope),
+        .q = cv(attn.Ref, q_ref),
+        .w = cv(attn.Ref, q_ref),
+        .c = cv(attn.Ref, q_ref),
         .i = cv(attn.Ref, s.sel),
         .m = cv(attn.Ref, x.metaRow(if (ratio > 0) Meta.attn_comp else Meta.attn_swa, 8)),
         .sk = cv(attn.Ref, w.sink),
         .cs = cv(attn.Ref, x.table(w.layer)),
-        .o = cv(attn.Ref, s.o),
+        .o = cv(attn.Ref, out_ref),
     };
     var most: u32 = 0;
     var max_keys: u32 = 0;
@@ -99,7 +113,7 @@ pub fn attend(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, rat
             max_keys = @max(max_keys, keys);
         }
     }
-    const call: attn.Call = .{ .rows = x.rows, .heads = c.heads, .out = .bf16 };
+    const call: attn.Call = .{ .rows = x.rows, .heads = c.heads, .out = .bf16, .o_groups = o_groups };
     if (x.p.attn.decodeNax()) |np| {
         if (attn.nax.eligible(call.heads)) {
             try attn.nax.encodeDecodeSegs(np, e, attn.naxBind(b), cv(attn.nax.Ref, tab), cv(attn.nax.Ref, segs.rowSlots(x)), attn.naxCall(call), if (ratio == 0) 0 else max_keys);

@@ -105,6 +105,8 @@ pub const Scratch = struct {
     sgmm_parts: Ref = undefined,
     /// an EXL3 pack's launch scratch (rotated rows, then fp32 sums), last so a launch past it fails its bounds check
     x3: Ref = undefined,
+    /// optional EXL3 routed scratch buffer for hybrid release_fp8 + EXL3 packs
+    x3_buf: ?mtl.Buffer = null,
     /// optional native TFQ routed scratch buffer, allocated only when .tffp6 shards are loaded
     tfq6_buf: ?mtl.Buffer = null,
     tfq6: pipelines.tfq6.ScratchRefs = undefined,
@@ -132,7 +134,17 @@ pub const Scratch = struct {
         s.tfq6_buf = buf;
     }
 
+    pub fn initExl3(s: *Scratch, device: mtl.Device, c: *const Config) !void {
+        if (s.x3_buf != null) return;
+        const cap = @max(try pipelines.exl3.scratchBytesForced(c), 256);
+        const buf = try device.buffer(cap, mtl.ResourceOptions.shared);
+        @memset(buf.contents()[0..cap], 0);
+        s.x3_buf = buf;
+        s.x3 = .{ .buf = buf, .off = 0 };
+    }
+
     pub fn deinit(s: *Scratch) void {
+        if (s.x3_buf) |b| b.deinit();
         if (s.tfq6_buf) |b| b.deinit();
         s.buf.deinit();
     }

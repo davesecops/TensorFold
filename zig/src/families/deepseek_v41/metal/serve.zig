@@ -97,9 +97,14 @@ const candidates = 64;
 /// EXL3 verifies at most eight rows: the fast-decode contract's `rows <= 8` and a block drafter's block + 1.
 pub const exl3_forward_rows: u32 = 8;
 
+/// The widest decode window a pack may verify: eight for EXL3 or hybrid EXL3 routed experts, the release's sixteen otherwise.
+pub fn forwardRowsFor(c: *const host.config.Config, hybrid_exl3: bool) u32 {
+    return if (c.format == .exl3 or hybrid_exl3) @min(pipelines.max_rows, exl3_forward_rows) else pipelines.max_rows;
+}
+
 /// The widest decode window a pack may verify: eight for EXL3, the release's sixteen otherwise.
 pub fn forwardRows(c: *const host.config.Config) u32 {
-    return if (c.format == .exl3) @min(pipelines.max_rows, exl3_forward_rows) else pipelines.max_rows;
+    return forwardRowsFor(c, false);
 }
 
 /// Whether `serve` advertises kept states: an EXL3 pack keeps them but runs no speculative warm pass, nor its cut.
@@ -165,7 +170,11 @@ pub const Metal = struct {
         return if (m.warm != null) .{ .ctx = &m.warm.?, .tick = mtl.keepalive.Target.tick, .probe = mtl.keepalive.Target.busy } else null;
     }
 
-    /// The lanes' view: one slot a stream, rows of 16 a forward, the release's DSpark shape on one device.
+    fn hasHybridExl3(m: *const Metal) bool {
+        return m.parts.env.model.layers.len > 0 and m.parts.env.model.layers[0].x3_routed != null;
+    }
+
+    /// The lanes' view: one slot a stream, rows of 16 a forward (8 for EXL3 or hybrid EXL3), the release's DSpark shape on one device.
     pub fn model(m: *Metal) serve_lanes.Model {
         const dshape = m.dsparkShape();
         return .{
@@ -177,7 +186,7 @@ pub const Metal = struct {
             .world = 1,
             .prefill_step = m.opt.prompt.chunk,
             .solo_prefill_step = m.opt.prompt.solo_chunk,
-            .forward_rows = forwardRows(m.parts.env.c),
+            .forward_rows = forwardRowsFor(m.parts.env.c, m.hasHybridExl3()),
             .shape = dshape,
             .target = targetFn,
             .pass = passFn,

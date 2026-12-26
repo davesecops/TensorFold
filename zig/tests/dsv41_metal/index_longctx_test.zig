@@ -378,12 +378,13 @@ test "dsv41 metal index longctx: isolated GPU timing old vs dynamic decode and s
         }
     }
     const mma_rows = [_]usize{ 1, 2, 4, 8 };
-    for (keys_list) |keys| {
+    const serve_keys = [_]u32{ 1024, 2048, 4096, 6800, 13600, 25600, 51200, 262144, 1048576 };
+    for (serve_keys) |keys| {
         var rig = try DecRig.init(device, keys, 68, 8);
         defer rig.deinit();
         for (mma_rows) |rows| {
             const f_rows: u32 = @intCast(rows);
-            const reps: usize = if (keys >= 1048576 and rows >= 4) 1 else 2;
+            const reps: usize = if (keys >= 1048576 and rows >= 4) 1 else if (keys <= 51200) 10 else 2;
             var dec_samples: [3]f64 = undefined;
             for (&dec_samples) |*out| {
                 const t0 = std.Io.Clock.awake.now(testing.io);

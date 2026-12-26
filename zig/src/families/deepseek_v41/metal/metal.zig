@@ -9,6 +9,7 @@ pub const mv_mma = @import("exl3_proj").metal_mv_mma;
 pub const gate_fast = @import("gate_fast.zig");
 pub const weights = @import("weights.zig");
 pub const fsr = @import("fsr.zig");
+pub const fsr_exl3 = @import("fsr_exl3.zig");
 pub const ssd_macro = @import("ssd_macro.zig");
 pub const mapped = @import("mapped.zig");
 pub const model_weights = @import("model_weights.zig");
@@ -69,6 +70,7 @@ pub const shared_nax_funnel = @import("shared_nax_funnel.zig");
 test {
     _ = @import("non_bos_guard_test.zig");
     _ = fsr;
+    _ = fsr_exl3;
     _ = @import("ssd_macro_test.zig");
     _ = @import("published_admission_test.zig");
     _ = @import("shared_nax_funnel_test.zig");

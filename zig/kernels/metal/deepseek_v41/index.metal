@@ -460,3 +460,220 @@ static inline float tf_ix_r1_ext_group(const threadgroup half* qh, const uint he
     if (fn == 0u && valid) S[key] = live ? score : -INFINITY;
   }
 }
+
+// Branchless exact FP4 pair decode to half2 (bit-identical to tf_ix_lut for all 16 codes including -0.0h).
+static inline half2 tf_ix_fp4_h2(const uint b) {
+  const uint mags = ((b & 0x77u) * 0x00200200u) & 0x0E000E00u;
+  const uint signs = ((b & 0x88u) * 0x01001000u) & 0x80008000u;
+  return as_type<half2>(mags | signs) * half2(16384.0h);
+}
+
+// TF-11B-v3: Lane-packed uint4 FP16 Q & K-pairs -> 4x/8x fewer loads, zero TG, pure register MMA!
+// =================================================================================================
+
+struct TfDsv41IxUnpackQArgs {
+  uint rows, w_stride;
+  float w_scale;
+};
+
+[[kernel]] void tf_dsv41_ix_unpack_q_f16(
+    const device uchar* Q [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device half* QF [[buffer(2)]], device float* WE [[buffer(3)]],
+    constant TfDsv41IxUnpackQArgs& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+  const uint h = gid.x;
+  const uint row = gid.y;
+  if (h >= IH || row >= a.rows) return;
+  // Preserve the reference scale order. Only the raw E2M1 values enter half storage.
+  WE[size_t(row) * IH + h] = float(W[size_t(row) * a.w_stride + h]) * a.w_scale;
+  const device uchar* src = Q + size_t(row) * QROW + h * (ID / 2u);
+  // Lane-packed QF[row][h][fn_idx = 0..3][ks = 0..15] as half2 -> 4 contiguous uint4 loads per lane!
+  device half2* dst = (device half2*)(QF + (size_t(row) * IH + h) * ID);
+  UNR for (uint g = 0u; g < 4u; ++g) {
+    UNR for (uint s = 0u; s < 4u; ++s) {
+      const uint ks = g * 4u + s;
+      UNR for (uint f = 0u; f < 4u; ++f) {
+        dst[f * 16u + ks] = tf_ix_fp4_h2(src[g * 16u + s * 4u + f]);
+      }
+    }
+  }
+}
+
+struct TfDsv41IxUnpackKArgs {
+  uint keys, ik_stride;
+};
+
+[[kernel]] void tf_dsv41_ix_unpack_k_f16(
+    const device uchar* IK [[buffer(0)]], device half* KF [[buffer(1)]], device uchar* KS [[buffer(2)]],
+    constant TfDsv41IxUnpackKArgs& a [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+  const uint kp = gid;
+  const uint ka = kp * 2u;
+  if (ka >= a.keys) return;
+  const uint kb = min(ka + 1u, a.keys - 1u);
+  const device uchar* pa = IK + size_t(ka) * a.ik_stride;
+  const device uchar* pb = IK + size_t(kb) * a.ik_stride;
+
+  // Four E8M0 bytes use the same space as the previous per-key float.
+  UNR for (uint g = 0u; g < 4u; ++g) {
+    KS[ka * 4u + g] = pa[ID / 2u + g];
+    if (kb != ka) KS[kb * 4u + g] = pb[ID / 2u + g];
+  }
+
+  // Pair-packed KF[kp][fm = 0..7][ks = 0..15] as half2(a[8*ks+fm], b[8*ks+fm]) -> 4 contiguous uint4 loads per lane!
+  device half2* dst = (device half2*)(KF + size_t(kp) * (2u * ID));
+  UNR for (uint g = 0u; g < 4u; ++g) {
+    UNR for (uint s = 0u; s < 4u; ++s) {
+      const uint ks = g * 4u + s;
+      UNR for (uint f = 0u; f < 4u; ++f) {
+        const half2 va = tf_ix_fp4_h2(pa[g * 16u + s * 4u + f]);
+        const half2 vb = tf_ix_fp4_h2(pb[g * 16u + s * 4u + f]);
+        dst[(2u * f) * 16u + ks] = half2(va.x, vb.x);
+        dst[(2u * f + 1u) * 16u + ks] = half2(va.y, vb.y);
+      }
+    }
+  }
+}
+
+#ifndef IXKT_F16
+#define IXKT_F16 2u
+#endif
+
+template <uint KT>
+static inline void tf_ix_tile_f16(
+    const device uint4* qrow4, const device float* WE, const device half* KF, const device uchar* KS, const device uchar* QS,
+    constant TfDsv41IxArgs& a, uint row, uint fm, uint fn, uint key0, thread float (*sacc)[2]) {
+  simdgroup_matrix<half, 8, 8> bq[KT][16];
+  float sk[KT][2][4];
+  UNR for (uint kf = 0u; kf < KT; ++kf) {
+    const uint ka = min(key0 + 8u * kf + fn, a.keys - 1u);
+    const uint kb = min(ka + 1u, a.keys - 1u);
+    const uint kp = ka >> 1u;
+    const device uint4* k4 = (const device uint4*)(KF + (size_t(kp) * 8u + fm) * 32u);
+    UNR for (uint v = 0u; v < 4u; ++v) {
+      const uint4 w = k4[v];
+      UNR for (uint j = 0u; j < 4u; ++j) {
+        const half2 h2 = as_type<half2>(w[j]);
+        bq[kf][v * 4u + j].thread_elements()[0] = h2.x;
+        bq[kf][v * 4u + j].thread_elements()[1] = h2.y;
+      }
+    }
+    UNR for (uint g = 0u; g < 4u; ++g) {
+      sk[kf][0][g] = tf_ix_e8m0(KS[ka * 4u + g]);
+      sk[kf][1][g] = tf_ix_e8m0(KS[kb * 4u + g]);
+    }
+  }
+  const device float* wrow = WE + size_t(row) * IH;
+#if TF_CTL == 2
+  for (uint h = IH - 1u; h >= 1u; --h) {
+#else
+  for (uint h = 0u; h < IH; ++h) {
+#endif
+    const float wv = wrow[h];
+    const device uint4* qh4 = qrow4 + h * 16u;
+    float t01[KT][2], t23[KT][2];
+    UNR for (uint g = 0u; g < 4u; ++g) {
+      simdgroup_matrix<float, 8, 8> acc[KT];
+      UNR for (uint kf = 0u; kf < KT; ++kf) acc[kf] = simdgroup_matrix<float, 8, 8>(0.0f);
+      const uint4 qv = qh4[g];
+      UNR for (uint j = 0u; j < 4u; ++j) {
+        simdgroup_matrix<half, 8, 8> aq;
+        const half2 h2 = as_type<half2>(qv[j]);
+        aq.thread_elements()[0] = h2.x;
+        aq.thread_elements()[1] = h2.y;
+        UNR for (uint kf = 0u; kf < KT; ++kf)
+          simdgroup_multiply_accumulate(acc[kf], aq, bq[kf][g * 4u + j], acc[kf]);
+      }
+      const float qs_g = tf_ix_e8m0(QS[size_t(row) * QSROW + h * 4u + g]);
+      UNR for (uint kf = 0u; kf < KT; ++kf)
+        UNR for (uint e = 0u; e < 2u; ++e) {
+          float p = acc[kf].thread_elements()[e];
+#if TF_CTL == 3 // gate 4's control: the group sums accumulated in half
+          p = float(half(p));
+#endif
+          const float term = (p * qs_g) * sk[kf][e][g];
+          if (g == 0u) t01[kf][e] = term;
+          else if (g == 1u) t01[kf][e] += term;
+          else if (g == 2u) t23[kf][e] = term;
+          else t23[kf][e] += term;
+        }
+    }
+    UNR for (uint kf = 0u; kf < KT; ++kf)
+      UNR for (uint e = 0u; e < 2u; ++e) {
+        const float prod = t01[kf][e] + t23[kf][e];
+        sacc[kf][e] += tf_ix_relu(prod) * wv;
+      }
+  }
+}
+
+template <bool MASKED>
+static inline void tf_ix_scores_f16_run(
+    const device half* QF, const device float* WE, const device half* KF, const device uchar* KS, const device uchar* QS,
+    device float* S, const device uchar* CM, constant TfDsv41IxArgs& a, uint2 tg, uint sg, uint lane) {
+  const uint r0 = (tg.y * IXR + sg) * 8u;
+  if (r0 >= a.rows) return;
+  const uint qid = lane >> 2u;
+  const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+  const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+  const bool row_ok = r0 + fm < a.rows;
+  const uint row = row_ok ? r0 + fm : a.rows - 1u;
+  const uint visible = (a.start + row) / a.ratio;
+  const uint vmax = (a.start + min(r0 + 8u, a.rows) - 1u) / a.ratio;
+  const uint first = tg.x * a.chunk;
+  const uint last = min(first + a.chunk, a.keys);
+  const uint row_vis = MASKED ? min(visible, last) : 0u;
+  const size_t cm_base = MASKED ? size_t(row) * a.mask_stride : 0u;
+  const device uint4* qrow4 = (const device uint4*)(QF + size_t(row) * (IH * ID) + (fn >> 1u) * 32u);
+  for (uint key0 = first; key0 < last; key0 += IXKT_F16 * 8u) {
+    float sacc[IXKT_F16][2];
+    UNR for (uint kf = 0u; kf < IXKT_F16; ++kf) sacc[kf][0] = sacc[kf][1] = 0.0f;
+    if (!MASKED) {
+      if (key0 < vmax) tf_ix_tile_f16<IXKT_F16>(qrow4, WE, KF, KS, QS, a, row, fm, fn, key0, sacc);
+    } else if (key0 < vmax) {
+      bool kf_live[IXKT_F16];
+      bool any_live = false;
+      bool all_live = true;
+      UNR for (uint kf = 0u; kf < IXKT_F16; ++kf) {
+        const uint k_lo = key0 + 8u * kf;
+        bool live_blk = k_lo < vmax;
+        if (live_blk) {
+          bool lane_hit = false;
+          if (row_ok && k_lo < row_vis) {
+            const uint b0 = k_lo / CBS;
+            const uint b1 = min(k_lo + 7u, row_vis - 1u) / CBS;
+            for (uint b = b0; b <= b1; ++b) lane_hit = lane_hit || CM[cm_base + b] != 0u;
+          }
+          live_blk = simd_any(lane_hit);
+        }
+        kf_live[kf] = live_blk;
+        any_live = any_live || live_blk;
+        all_live = all_live && live_blk;
+      }
+      if (all_live) {
+        tf_ix_tile_f16<IXKT_F16>(qrow4, WE, KF, KS, QS, a, row, fm, fn, key0, sacc);
+      } else if (any_live) {
+        UNR for (uint kf = 0u; kf < IXKT_F16; ++kf)
+          if (kf_live[kf]) tf_ix_tile_f16<1u>(qrow4, WE, KF, KS, QS, a, row, fm, fn, key0 + 8u * kf, &sacc[kf]);
+      }
+    }
+    if (!row_ok) continue;
+    UNR for (uint kf = 0u; kf < IXKT_F16; ++kf)
+      UNR for (uint e = 0u; e < 2u; ++e) {
+        const uint key = key0 + 8u * kf + fn + e;
+        if (key >= last) continue;
+        const bool live = key < visible && (!MASKED || CM[cm_base + key / CBS] != 0u);
+#if TF_CTL == 4
+        if (row == a.rows - 1u && key == a.keys - 1u) S[size_t(a.rows) * a.out_stride] = 1.0f;
+#endif
+        S[size_t(row) * a.out_stride + key] = live ? sacc[kf][e] : -INFINITY;
+      }
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(32 * IXR)]] void tf_dsv41_ix_scores_f16(
+    const device half* QF [[buffer(0)]], const device float* WE [[buffer(1)]],
+    const device half* KF [[buffer(2)]], const device uchar* KS [[buffer(3)]],
+    device float* S [[buffer(4)]], const device uchar* CM [[buffer(5)]],
+    constant TfDsv41IxArgs& a [[buffer(6)]], const device uchar* QS [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  if (a.mask_stride == 0u) tf_ix_scores_f16_run<false>(QF, WE, KF, KS, QS, S, CM, a, tg, sg, lane);
+  else tf_ix_scores_f16_run<true>(QF, WE, KF, KS, QS, S, CM, a, tg, sg, lane);
+}

@@ -109,13 +109,20 @@ pub const Target = struct {
         t.* = .{ .a = a, .env = env, .opt = opt, .b = undefined, .pr = null, .front = null, .slots = &.{}, .cache = .{ .a = a, .cap = opt.cache_bytes } };
         t.b = try forward.Bufs.init(env.device, c);
         errdefer t.b.deinit();
+        errdefer if (t.pr) |*p| p.deinit();
+        errdefer if (t.front) |fs| fs.deinit();
         if (opt.front) |client| {
             t.front = try tail_target.FrontState.init(a, client, opt.front_timing);
         } else {
             t.pr = try prompt.Prompt.initWith(env.device, c, opt.prompt, opt.limit, env.p.tfq6 != null);
+            if (env.p.x3) |*xp| {
+                if (xp.apple9_fast and c.format == .exl3) {
+                    try t.pr.?.initExl3(env.device, 160 * 1024 * 1024);
+                } else if (c.format != .exl3) {
+                    try t.pr.?.initExl3(env.device, try pipelines.exl3.scratchBytesForced(c));
+                }
+            }
         }
-        errdefer if (t.pr) |*p| p.deinit();
-        errdefer if (t.front) |fs| fs.deinit();
         t.pick_vals = try a.alloc(f64, launch_.pick_rows * @as(usize, c.vocab));
         errdefer a.free(t.pick_vals);
         t.pick_ids = try a.alloc(u64, c.vocab);
@@ -165,7 +172,11 @@ pub const Target = struct {
     }
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
-        if (t.pr) |p| try out.appendSlice(t.a, &.{ p.s.buf, p.b.buf });
+        if (t.env.s.x3_buf) |b| try out.append(t.a, b);
+        if (t.pr) |p| {
+            try out.appendSlice(t.a, &.{ p.s.buf, p.b.buf });
+            if (p.s.x3_buf) |b| try out.append(t.a, b);
+        }
         try pooled.appendBuffers(t, out);
         for (t.slots) |*s| try s.appendBuffers(t.a, out);
     }
@@ -220,6 +231,10 @@ pub const Target = struct {
                 if (address >= lo and address < lo + b.length()) return .{ .buf = b, .off = @intCast(address - lo) };
             };
         }
+        for (t.tree.open) |o| if (o.taps_buf) |b| {
+            const lo = @intFromPtr(b.contents());
+            if (address >= lo and address < lo + b.length()) return .{ .buf = b, .off = @intCast(address - lo) };
+        };
         return null;
     }
 
@@ -272,6 +287,7 @@ pub const Target = struct {
         if (st.hit) |e| if (e.ids.len == prompt_ids.len) return t.endPrompt(s, e.logits.?, smp, draw);
         steps.updateChunk(t, slot);
         for (t.keepPoints(prompt_ids, s.resumed)) |end| if (end > 0) try t.keepAt(s, end);
+        if (try launch_.finishPromptShort(t, s, @intCast(prompt_ids.len))) |lg| return t.endPrompt(s, lg, smp, draw);
         t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, prompt_ids) catch |e| return t.fail(e);
         return t.endPrompt(s, null, smp, draw);
     }
@@ -332,8 +348,10 @@ pub const Target = struct {
 
     /// The prompt's rows to `end`, short of its end, with the decoder's cone there: its taps and that state kept.
     pub fn keepAt(t: *Target, s: *Slot, end: u32) !void {
-        t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
-        t.ringTaps(s, end);
+        if (try launch_.finishPromptShort(t, s, end) == null) {
+            t.pr.?.run(t.promptEnv(), &s.kv, &s.tail, s.hist.items[0..end]) catch |e| return t.fail(e);
+            t.ringTaps(s, end);
+        }
         t.cache.save(t.env.c, &s.kv, s.hist.items[0..end], s.ring, null, t.opt.prompt.isReplay()) catch {};
     }
 
@@ -390,7 +408,7 @@ pub const Target = struct {
         const e = t.env;
         return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
     }
-    fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
+    pub fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
         const w = tapWidth(t.env.c);
         if (w == 0) return;
         const at: usize = @intCast(pos % ringRows(t.env.c));
@@ -568,6 +586,7 @@ pub const Target = struct {
         const s = &t.slots[slot];
         const w: u32 = @intCast(tapWidth(t.env.c));
         if (s.after_prompt) return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = s.ptaps_rows, .stride = w };
+        if (t.tree.tapsOf(slot)) |tt| return .{ .address = @intFromPtr(tt.buf.contents()), .rows = tt.rows, .stride = w, .map = tt.map };
         const tb = s.kv.taps orelse return .{ .address = 0, .rows = 0, .stride = w };
         return .{ .address = @intFromPtr(tb.contents()), .rows = s.rows, .stride = w, .map = t.tree.map(slot) };
     }

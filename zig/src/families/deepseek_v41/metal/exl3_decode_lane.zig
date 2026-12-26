@@ -19,6 +19,42 @@ fn at(r: Ref, bytes: usize) Ref {
     return .{ .buf = r.buf, .off = r.off + bytes };
 }
 
+/// Publish independent input rotations together, then all the products, then all output rotations.
+pub fn apple9Wave(fp: *const x3_fast.Pipelines, proj: *const x3.Pipelines, e: mtl.ComputeEncoder, items: anytype, rows: u32, scratch: Ref, trail_barrier: bool) !bool {
+    if (items.len > 8 or rows > 16) return false;
+    var rot: [8]x3.View = undefined;
+    var sums: [8]x3.View = undefined;
+    var bytes: usize = 0;
+    for (items, 0..) |it, i| {
+        if (!x3_fast.encode.apple9Eligible(fp, it.m, rows)) return false;
+        rot[i] = view(at(scratch, bytes));
+        bytes += try x3_fast.sumsOffset(it.m.k, rows);
+        sums[i] = view(at(scratch, bytes));
+        bytes += it.m.n * rows * 4;
+    }
+    if (bytes > scratch.buf.length() -| scratch.off) return false;
+    for (items, 0..) |it, i| try x3_fast.encode.apple9Rotate(fp, e, it.m, view(it.in), rot[i], rows);
+    e.barrier();
+    for (items, 0..) |it, i| try x3_fast.encode.apple9Sums(fp, e, it.m, rot[i], sums[i], rows);
+    e.barrier();
+    for (items, 0..) |it, i| try x3_fd.rotateOut(proj, e, it.m, sums[i], view(it.out), rows, it.f32_out);
+    if (trail_barrier) e.barrier();
+    return true;
+}
+
+/// The shared gate and up have separate waves. Each may borrow the space above its sums until the next barrier.
+pub fn sharedSums(fp: *const x3_fast.Pipelines, fd: *const x3_fd.Pipelines, e: mtl.ComputeEncoder, m: Matrix, in: x3.View, sums: x3.View, rows: u32) !void {
+    if (rows > 1 and x3_fast.encode.apple9Eligible(fp, m, rows)) {
+        const rot: x3.View = .{ .buffer = sums.buffer, .offset = sums.offset + rows * m.n * 4 };
+        if (rot.buffer.length() -| rot.offset >= try x3_fast.sumsOffset(m.k, rows)) {
+            try x3_fast.encode.apple9Rotate(fp, e, m, in, rot, rows);
+            e.barrier();
+            return x3_fast.encode.apple9Sums(fp, e, m, rot, sums, rows);
+        }
+    }
+    return x3_fd.encodeSums(fd, e, m, in, sums, rows);
+}
+
 /// The SwiGLU epilogue over two fp32 sums slices `sg` and `su` (also TF_DSV41_EXL3_EXACT's).
 pub fn swigluSums(gate_up: *const x3.gate_up.Pipelines, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in: x3.View, y: Ref, yq: Ref, sg: x3.View, su: x3.View, rows: u32, limit: f32) !void {
     const r: x3.Rows = .{ .count = rows, .x_stride = w1.k, .y_stride = w1.n };
@@ -54,9 +90,9 @@ fn encodeSharedRaw(fd: *const x3_fd.Pipelines, oz_small: ?*const x3_oz_small.Pip
 }
 
 /// Routed pass as the fast encoder dispatches it: 32-column tiles when eligible, else 16, then a barrier.
-fn routedPass(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, rot: x3.View, descriptors: x3.View, routes: x3.View, sums: x3.View, a: x3_fast.FastArgs) void {
+fn routedPass(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, rot: x3.View, descriptors: x3.View, routes: x3.View, sums: x3.View, a: x3_fast.FastArgs, h5_mcg: bool) void {
     const wide = x3_fast.encode.routed32_default and a.n % 32 == 0;
-    e.setPipeline(if (wide) fp.routed_narrow32 else fp.routed_narrow);
+    e.setPipeline(if (wide) (if (h5_mcg) fp.routed_h5mcg32 else fp.routed_narrow32) else fp.routed_narrow);
     bindView(e, rot, 0);
     bindView(e, descriptors, 1);
     bindView(e, routes, 2);
@@ -64,6 +100,21 @@ fn routedPass(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, rot: x3.View,
     e.setValue(a, 4);
     bindView(e, viewBuf(fp.codebook_table), 5);
     e.dispatchGroups(.{ .width = if (wide) a.n / 32 else a.n / 16, .height = a.rows }, .{ .width = 256 });
+    e.barrier();
+}
+
+/// Halves-5 mcg shared-expert multi-row routed pass (#11679): each expert decoded once across rows, then barrier.
+fn routedPassRows(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, rot: x3.View, descriptors: x3.View, plan: x3.View, sums: x3.View, a: x3_fast.FastArgs) void {
+    inline for (0..4) |bi| {
+        e.setPipeline(fp.moe_rows[bi]);
+        bindView(e, rot, 0);
+        bindView(e, descriptors, 1);
+        bindView(e, plan, 2);
+        bindView(e, sums, 3);
+        e.setValue(a, 4);
+        if (bi == 0) bindView(e, viewBuf(fp.codebook_table), 5);
+        e.dispatchIndirect(plan.buffer, plan.offset + bi * 16, .{ .width = 256 });
+    }
     e.barrier();
 }
 
@@ -77,17 +128,21 @@ fn planMulti(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, descriptors: x
     e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
 }
 
-/// The coalesced multi-row routed pass: five indirect buckets and one trailing barrier.
-fn routedPassMulti(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, rot: x3.View, descriptors: x3.View, plan: x3.View, sums: x3.View, a: x3_fast.FastArgs) void {
+/// The coalesced multi-row routed pass: indirect buckets filtered by `mask`, plus one trailing barrier.
+fn routedPassMulti(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, rot: x3.View, descriptors: x3.View, plan: x3.View, sums: x3.View, a: x3_fast.FastArgs, mask: u8) void {
+    const x3w = @import("weights_exl3.zig");
+    const eff_mask: u8 = if (fp.apple9 == null and (mask & x3w.mask_has_mcg) != 0) (mask | x3w.mask_bucket_other) else mask;
     inline for (0..5) |bi| {
-        e.setPipeline(fp.moe_multi_buckets[bi]);
-        bindView(e, rot, 0);
-        bindView(e, descriptors, 1);
-        bindView(e, plan, 2);
-        bindView(e, sums, 3);
-        e.setValue(a, 4);
-        bindView(e, viewBuf(fp.codebook_table), 5);
-        e.dispatchIndirect(plan.buffer, plan.offset + bi * 16, .{ .width = 256 });
+        if ((eff_mask & (@as(u8, 1) << bi)) != 0) {
+            e.setPipeline(fp.moe_multi_buckets[bi]);
+            bindView(e, rot, 0);
+            bindView(e, descriptors, 1);
+            bindView(e, plan, 2);
+            bindView(e, sums, 3);
+            e.setValue(a, 4);
+            bindView(e, viewBuf(fp.codebook_table), 5);
+            e.dispatchIndirect(plan.buffer, plan.offset + bi * 16, .{ .width = 256 });
+        }
     }
     e.barrier();
 }
@@ -111,8 +166,8 @@ fn viewBuf(b: mtl.Buffer) x3.View {
     return .{ .buffer = b, .offset = 0 };
 }
 
-/// The shared w1/w3 sum slices at the top of the decode lane's scratch.
-pub const SharedViews = struct { sg: x3.View, su: x3.View };
+/// The shared w1/w3 sum and rotated-input slices at the top of the decode lane's scratch.
+pub const SharedViews = struct { sg: x3.View, su: x3.View, rot1: x3.View = undefined, rot3: x3.View = undefined };
 
 const FastLayout = struct {
     slots: usize,
@@ -122,6 +177,8 @@ const FastLayout = struct {
     routes_bytes: usize,
     fast_need: usize,
     gu_stride: usize,
+    rot_gu: usize,
+    w2_stride: usize,
     tail: usize,
     gu_sums_off: usize,
     dn_sums_off: usize,
@@ -138,7 +195,10 @@ fn fastLayout(w1: Matrix, w2: Matrix, rows: u32, hidden: u32, expert_width: u32,
     const fast_need = plan_tail + 2 * routes_bytes;
     const gu_stride = x3_fast.align16(@as(usize, rows) * w1.n * 4);
     const gu_scratch = try x3.scratchBytes(hidden, w1.n, rows);
-    const shared_need = @max(gu_stride + gu_scratch, x3_fast.align16(@as(usize, rows) * w2.n * 4));
+    const rot_gu = try x3_fast.sumsOffset(hidden, rows);
+    const w2_stride = x3_fast.align16(@as(usize, rows) * w2.n * 4);
+    const rot_w2 = try x3_fast.sumsOffset(expert_width, rows);
+    const shared_need = @max(@max(gu_stride + gu_scratch, 2 * gu_stride + 2 * rot_gu), w2_stride + rot_w2);
     const len = scratch.buf.length() -| scratch.off;
     if (len < shared_need) return error.ScratchTooSmall;
     const tail = (len - shared_need) & ~@as(usize, 15);
@@ -150,10 +210,29 @@ fn fastLayout(w1: Matrix, w2: Matrix, rows: u32, hidden: u32, expert_width: u32,
         .routes_bytes = routes_bytes,
         .fast_need = fast_need,
         .gu_stride = gu_stride,
+        .rot_gu = rot_gu,
+        .w2_stride = w2_stride,
         .tail = tail,
         .gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots),
         .dn_sums_off = try x3_fast.sumsOffset(expert_width, slots),
     };
+}
+
+/// Whether both shared gate and up can rotate concurrently in Wave 1 and sum concurrently in Wave 2.
+pub fn apple9SharedEligible(fp: *const x3_fast.Pipelines, w1: Matrix, w3: Matrix, rows: u32) bool {
+    return rows > 1 and x3_fast.encode.apple9Eligible(fp, w1, rows) and x3_fast.encode.apple9Eligible(fp, w3, rows);
+}
+
+/// Concurrent Wave 1 input rotations for shared w1 and w3 (caller closes the wave).
+pub fn apple9SharedRotate(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in: x3.View, sv: SharedViews, rows: u32) !void {
+    try x3_fast.encode.apple9Rotate(fp, e, w1, in, sv.rot1, rows);
+    try x3_fast.encode.apple9Rotate(fp, e, w3, in, sv.rot3, rows);
+}
+
+/// Concurrent Wave 2 sums for shared w1 and w3 (caller closes the wave).
+pub fn apple9SharedSums(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, sv: SharedViews, rows: u32) !void {
+    try x3_fast.encode.apple9Sums(fp, e, w1, sv.rot1, sv.sg, rows);
+    try x3_fast.encode.apple9Sums(fp, e, w3, sv.rot3, sv.su, rows);
 }
 
 /// Whether every fast-decode constraint holds, including the routed tail fitting below the shared slices.
@@ -174,6 +253,8 @@ pub fn sharedViews(w1: Matrix, w2: Matrix, rows: u32, hidden: u32, expert_width:
     return .{
         .sg = .{ .buffer = scratch.buf, .offset = scratch.off + l.tail },
         .su = .{ .buffer = scratch.buf, .offset = scratch.off + l.tail + l.gu_stride },
+        .rot1 = .{ .buffer = scratch.buf, .offset = scratch.off + l.tail + 2 * l.gu_stride },
+        .rot3 = .{ .buffer = scratch.buf, .offset = scratch.off + l.tail + 2 * l.gu_stride + l.rot_gu },
     };
 }
 
@@ -347,7 +428,7 @@ pub fn moeFastDecodeWith(
 
     // stage 3: the shared w2 sums beside the routed gate and up, then one barrier
     const ep_w2 = try encodeSharedRaw(fd, oz_small, e, w2, view(sactq), sg, rows, 0);
-    if (use_multi) routedPassMulti(fp, e, base, gate_desc, gu_plan, gu_sums_gate, a_gu) else routedPass(fp, e, base, gate_desc, fused_ids, gu_sums_gate, a_gu);
+    if (use_multi) routedPassMulti(fp, e, base, gate_desc, gu_plan, gu_sums_gate, a_gu, t.gu_multi_mask) else routedPass(fp, e, base, gate_desc, fused_ids, gu_sums_gate, a_gu, t.h5_mcg);
     x3_fast.encode.encodeRotSwiGLUPreRotate(fp, e, gu_sums_gate, gu_sums_up, view(wts), view(picks), fused_ids, gate_desc, down_desc, base, .{
         .rows = @intCast(slots),
         .k = expert_width,
@@ -367,7 +448,7 @@ pub fn moeFastDecodeWith(
     }
 
     // stage 5: the routed down, closed by its own trailing barrier
-    if (use_multi) routedPassMulti(fp, e, base, down_desc, dn_plan, dn_sums, a_dn) else routedPass(fp, e, base, down_desc, view(picks), dn_sums, a_dn);
+    if (use_multi) routedPassMulti(fp, e, base, down_desc, dn_plan, dn_sums, a_dn, t.dn_multi_mask) else routedPass(fp, e, base, down_desc, view(picks), dn_sums, a_dn, t.h5_mcg);
 
     // stage 6: the combine over both halves, closed by its trailing barrier
     x3_fast.encode.encodeRotCombine(fp, e, dn_sums, view(sout), view(picks), down_desc, view(out), .{
@@ -540,8 +621,16 @@ pub fn moeFastDecodeRestPostWith(
         .experts = t.count,
     });
 
-    // Wave 4: shared w2 sums beside the routed rotate_in, closed by its trailing barrier.
-    const ep_w2 = try encodeSharedRaw(fd, oz_small, e, w2, view(sactq), sg, rows, 0);
+    // Wave 4-6: on Apple9 fast rows>1 (when Ozaki is inactive), pipeline shared w2 rotate (Wave 4), w2 sums (Wave 5),
+    // w2 rotate_out (Wave 6) directly beside routed rotate_in, gate+up, and SwiGLU+prerotate with zero extra barriers.
+    const a9_w2 = oz_small == null and rows > 1 and x3_fast.encode.apple9Eligible(fp, w2, rows);
+    const rot_w2: x3.View = .{ .buffer = scratch.buf, .offset = scratch.off + l.tail + l.w2_stride };
+    var ep_w2: u32 = 0;
+    if (a9_w2) {
+        try x3_fast.encode.apple9Rotate(fp, e, w2, view(sactq), rot_w2, rows);
+    } else {
+        ep_w2 = try encodeSharedRaw(fd, oz_small, e, w2, view(sactq), sg, rows, 0);
+    }
     if (use_multi) {
         planMulti(fp, e, gate_desc, fused_ids, gu_plan, a_gu);
         planMulti(fp, e, down_desc, view(picks), dn_plan, a_dn);
@@ -556,15 +645,18 @@ pub fn moeFastDecodeRestPostWith(
         .routes = .{ .ids = fused_ids, .repeat = 1 },
     }, fused_ids, gate_desc);
 
-    // Wave 5: shared w2 rotate_out (inline rare-row fixup) beside routed gate/up (zero extra barrier).
-    if (ep_w2 != 0) {
+    // Wave 5: shared w2 sums (Apple9) or rotate_out hidden beside the routed gate/up, closed by its barrier.
+    if (a9_w2) {
+        try x3_fast.encode.apple9Sums(fp, e, w2, rot_w2, sg, rows);
+    } else if (ep_w2 != 0) {
         try x3_oz_small.encodeRotOut(oz_small.?, e, w2, view(sactq), sg, view(sout), rows, false, 0, ep_w2);
     } else {
         try x3_fd.rotateOut(proj, e, w2, sg, view(sout), rows, false);
     }
-    if (use_multi) routedPassMulti(fp, e, base, gate_desc, gu_plan, gu_sums_gate, a_gu) else routedPass(fp, e, base, gate_desc, fused_ids, gu_sums_gate, a_gu);
+    if (use_multi) routedPassMulti(fp, e, base, gate_desc, gu_plan, gu_sums_gate, a_gu, t.gu_multi_mask) else routedPass(fp, e, base, gate_desc, fused_ids, gu_sums_gate, a_gu, t.h5_mcg);
 
-    // Wave 6: routed SwiGLU/down rotate_in.
+    // Wave 6: the routed SwiGLU and down rotate_in (plus Apple9 shared w2 rotate_out in parallel).
+    if (a9_w2) try x3_fd.rotateOut(proj, e, w2, sg, view(sout), rows, false);
     x3_fast.encode.encodeRotSwiGLUPreRotate(fp, e, gu_sums_gate, gu_sums_up, view(wts), view(picks), fused_ids, gate_desc, down_desc, base, .{
         .rows = @intCast(l.slots),
         .k = expert_width,
@@ -576,9 +668,168 @@ pub fn moeFastDecodeRestPostWith(
         .limit = limit,
     });
 
-    // Wave 7: the routed down, then the combine over both halves.
-    if (use_multi) routedPassMulti(fp, e, base, down_desc, dn_plan, dn_sums, a_dn) else routedPass(fp, e, base, down_desc, view(picks), dn_sums, a_dn);
+    // Wave 7: the routed down, then the combine (and optional hc_post) over both halves.
+    if (use_multi) routedPassMulti(fp, e, base, down_desc, dn_plan, dn_sums, a_dn, t.dn_multi_mask) else routedPass(fp, e, base, down_desc, view(picks), dn_sums, a_dn, t.h5_mcg);
     x3_fast.encode.encodeRotCombineTail(fp, e, dn_sums, view(sout), view(picks), down_desc, view(out), hc, .{
+        .rows = rows,
+        .n = hidden,
+        .picks = topk,
+        .experts = t.count,
+        .shared_stride = hidden,
+        .y_stride = hidden,
+        .has_shared = 1,
+    });
+}
+
+/// Prepared routed views for hybrid decode MoE (native FP8 shared w2 overlaps routed gate+up).
+pub const HybridPlan = struct {
+    base: x3.View,
+    gate_desc: x3.View,
+    down_desc: x3.View,
+    fused_ids: x3.View,
+    gu_plan: x3.View,
+    dn_plan: x3.View,
+    gu_sums_gate: x3.View,
+    gu_sums_up: x3.View,
+    dn_sums: x3.View,
+    a_gu: x3_fast.FastArgs,
+    a_dn: x3_fast.FastArgs,
+    slots: usize,
+    use_multi: bool,
+    use_rows_walk: bool,
+};
+
+/// Expands routes, builds multi-row (or #11679 h5_mcg shared-expert) plans and runs routed gate/up rotate_in for hybrid decode MoE.
+pub fn hybridRoutedStart(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, t: xe.Tables, in: Ref, picks: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32) !?HybridPlan {
+    const slots: usize = @as(usize, rows) * topk;
+    const gu_slots: usize = slots * 2;
+    if (rows == 0 or topk == 0 or gu_slots > 128) return null;
+    const gu_part = try x3_fast.partialsOffset(hidden, expert_width, gu_slots);
+    const dn_part = try x3_fast.partialsOffset(expert_width, hidden, slots);
+    const plan_tail = @max(gu_part + x3_fast.moe_plan_bytes, dn_part + x3_fast.moe_plan_bytes);
+    const plan_off = plan_tail - x3_fast.moe_plan_bytes;
+    const routes_bytes = x3_fast.align16(gu_slots * 4);
+    const need = plan_tail + 2 * routes_bytes;
+    if (need > scratch.buf.length() -| scratch.off) return null;
+
+    const base = view(scratch);
+    const gate_desc: x3.View = .{ .buffer = t.gate.buf, .offset = t.gate.off };
+    const down_desc: x3.View = .{ .buffer = t.down.buf, .offset = t.down.off };
+    const fused_ids = view(at(scratch, plan_tail));
+    const fused_sources = view(at(scratch, plan_tail + routes_bytes));
+    const use_rows_walk = t.h5_mcg and rows >= 2 and slots <= x3_fast.moe_rows_max_slots and !fp.prefer_moe128 and expert_width % 32 == 0 and hidden % 32 == 0;
+    const use_multi = !use_rows_walk and rows >= 2 and gu_slots <= 128 and slots <= 128;
+    const dn_plan = if (use_rows_walk) view(at(scratch, plan_off)) else view(at(scratch, plan_off + 4096));
+    const gu_plan = if (use_rows_walk) view(at(scratch, plan_off + x3_fast.moe_rows_plan_bytes)) else view(at(scratch, plan_off));
+    const gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots);
+    const dn_sums_off = try x3_fast.sumsOffset(expert_width, slots);
+    const gu_sums_gate: x3.View = .{ .buffer = scratch.buf, .offset = scratch.off + gu_sums_off };
+    const gu_sums_up: x3.View = .{ .buffer = scratch.buf, .offset = gu_sums_gate.offset + slots * expert_width * 4 };
+    const dn_sums: x3.View = .{ .buffer = scratch.buf, .offset = scratch.off + dn_sums_off };
+    const a_gu: x3_fast.FastArgs = .{
+        .k = @intCast(hidden),
+        .n = @intCast(expert_width),
+        .rows = @intCast(gu_slots),
+        .halves = 0,
+        .codebook = 0,
+        .su_signs = 0,
+        .sv_signs = 0,
+        .has_bias = 0,
+        .output_f32 = 0,
+        .input_ids = 1,
+        .output_ids = 0,
+        .routed = 1,
+        .expert_id = 0,
+        .repeat = 1,
+        .indexed = 1,
+        .experts = t.count * 2,
+        .splits = 1,
+        .x_stride = hidden,
+        .y_stride = expert_width,
+        .tile_k_stride = 0,
+        .tile_n_stride = 0,
+    };
+    const a_dn: x3_fast.FastArgs = .{
+        .k = @intCast(expert_width),
+        .n = @intCast(hidden),
+        .rows = @intCast(slots),
+        .halves = 0,
+        .codebook = 0,
+        .su_signs = 0,
+        .sv_signs = 0,
+        .has_bias = 0,
+        .output_f32 = 0,
+        .input_ids = 0,
+        .output_ids = 0,
+        .routed = 1,
+        .expert_id = 0,
+        .repeat = 1,
+        .indexed = 1,
+        .experts = t.count,
+        .splits = 1,
+        .x_stride = expert_width,
+        .y_stride = hidden,
+        .tile_k_stride = 0,
+        .tile_n_stride = 0,
+    };
+    x3_fast.encode.encodeGateUpRoutes(fp, e, view(picks), fused_ids, fused_sources, .{
+        .rows = rows,
+        .picks = topk,
+        .experts = t.count,
+    });
+    if (use_rows_walk) {
+        try x3_fast.encode.encodeRowsPlan(fp, e, view(picks), dn_plan, .{
+            .slots = @intCast(slots),
+            .experts = t.count,
+            .gu_n = expert_width,
+            .dn_n = hidden,
+        });
+    } else if (use_multi) {
+        planMulti(fp, e, gate_desc, fused_ids, gu_plan, a_gu);
+        planMulti(fp, e, down_desc, view(picks), dn_plan, a_dn);
+    }
+    rotateInRouted(fp, e, view(in), base, base, a_gu, .{
+        .count = gu_slots,
+        .x_stride = hidden,
+        .y_stride = expert_width,
+        .input_ids = fused_sources,
+        .input_rows = rows,
+        .output_rows = gu_slots,
+        .routes = .{ .ids = fused_ids, .repeat = 1 },
+    }, fused_ids, gate_desc);
+    return .{
+        .base = base,
+        .gate_desc = gate_desc,
+        .down_desc = down_desc,
+        .fused_ids = fused_ids,
+        .gu_plan = gu_plan,
+        .dn_plan = dn_plan,
+        .gu_sums_gate = gu_sums_gate,
+        .gu_sums_up = gu_sums_up,
+        .dn_sums = dn_sums,
+        .a_gu = a_gu,
+        .a_dn = a_dn,
+        .slots = slots,
+        .use_multi = use_multi,
+        .use_rows_walk = use_rows_walk,
+    };
+}
+
+/// Runs routed gate+up (overlapping caller's native shared w2), SwiGLU+prerotate, down and combine (+ optional hc_post).
+pub fn hybridRoutedFinish(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, hp: HybridPlan, t: xe.Tables, picks: Ref, wts: Ref, sout: Ref, out: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, hc: ?x3_fast.encode.HcPost) void {
+    if (hp.use_rows_walk) routedPassRows(fp, e, hp.base, hp.gate_desc, hp.gu_plan, hp.gu_sums_gate, hp.a_gu) else if (hp.use_multi) routedPassMulti(fp, e, hp.base, hp.gate_desc, hp.gu_plan, hp.gu_sums_gate, hp.a_gu, t.gu_multi_mask) else routedPass(fp, e, hp.base, hp.gate_desc, hp.fused_ids, hp.gu_sums_gate, hp.a_gu, t.h5_mcg);
+    x3_fast.encode.encodeRotSwiGLUPreRotate(fp, e, hp.gu_sums_gate, hp.gu_sums_up, view(wts), view(picks), hp.fused_ids, hp.gate_desc, hp.down_desc, hp.base, .{
+        .rows = @intCast(hp.slots),
+        .k = expert_width,
+        .weighted = 1,
+        .experts = t.count,
+        .gateup_experts = t.count * 2,
+        .up_row_off = @intCast(hp.slots),
+        .act_quant = 1,
+        .limit = limit,
+    });
+    if (hp.use_rows_walk) routedPassRows(fp, e, hp.base, hp.down_desc, hp.dn_plan, hp.dn_sums, hp.a_dn) else if (hp.use_multi) routedPassMulti(fp, e, hp.base, hp.down_desc, hp.dn_plan, hp.dn_sums, hp.a_dn, t.dn_multi_mask) else routedPass(fp, e, hp.base, hp.down_desc, view(picks), hp.dn_sums, hp.a_dn, t.h5_mcg);
+    x3_fast.encode.encodeRotCombineTail(fp, e, hp.dn_sums, view(sout), view(picks), hp.down_desc, view(out), hc, .{
         .rows = rows,
         .n = hidden,
         .picks = topk,

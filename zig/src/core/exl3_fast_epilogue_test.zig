@@ -263,6 +263,8 @@ test "benchmark real DeepSeek-V4.1 MoE shapes: 16-col W=8 vs moe128 and fused ep
     defer queue.deinit();
     var p = try fast.Pipelines.load(device);
     defer p.deinit();
+    var a9 = try fast.Pipelines.loadWith(device, .{ .apple9_fast = true });
+    defer a9.deinit();
     const dev_name = std.mem.span(device.name());
     std.debug.print("\n=== DeepSeek-V4.1 EXL3 Fast MoE Benchmark ({s}, gen={d}, auto prefer_moe128={}) ===\n", .{ dev_name, device.generation(), p.prefer_moe128 });
 
@@ -366,8 +368,14 @@ test "benchmark real DeepSeek-V4.1 MoE shapes: 16-col W=8 vs moe128 and fused ep
             }
         };
 
-        const t_w8 = try benchGpu(queue, MoeRunner{ .pp = &p, .w1s = &w1, .w3s = &w3, .w2s = &w2, .egu = exp_gu, .edn = exp_dn, .rgu = r_gu, .rdn = r_dn, .xv = .{ .buffer = x }, .rw = route_wts, .ri = route_ids, .fi = fused_ids, .fd = fused_desc, .dd = down_desc, .sh = shared_down, .br = branch, .sc = scratch, .r_cnt = rows, .sl = slots, .gu_off = gu_sums_off, .dn_off = dn_sums_off, .moe128 = false }, 3, 10);
-        const t_128 = try benchGpu(queue, MoeRunner{ .pp = &p, .w1s = &w1, .w3s = &w3, .w2s = &w2, .egu = exp_gu, .edn = exp_dn, .rgu = r_gu, .rdn = r_dn, .xv = .{ .buffer = x }, .rw = route_wts, .ri = route_ids, .fi = fused_ids, .fd = fused_desc, .dd = down_desc, .sh = shared_down, .br = branch, .sc = scratch, .r_cnt = rows, .sl = slots, .gu_off = gu_sums_off, .dn_off = dn_sums_off, .moe128 = true }, 3, 10);
+        var runner = MoeRunner{ .pp = &p, .w1s = &w1, .w3s = &w3, .w2s = &w2, .egu = exp_gu, .edn = exp_dn, .rgu = r_gu, .rdn = r_dn, .xv = .{ .buffer = x }, .rw = route_wts, .ri = route_ids, .fi = fused_ids, .fd = fused_desc, .dd = down_desc, .sh = shared_down, .br = branch, .sc = scratch, .r_cnt = rows, .sl = slots, .gu_off = gu_sums_off, .dn_off = dn_sums_off, .moe128 = false };
+        const t_w8 = try benchGpu(queue, runner, 3, 10);
+        runner.pp = &a9;
+        const t_a9 = try benchGpu(queue, runner, 3, 10);
+        std.debug.print("Apple9 fused r={d:>2}: {d:.3}ms ({d:.1} GB/s)\n", .{ rows, t_a9 * 1e3, wt_mb / (t_a9 * 1e3) });
+        runner.pp = &p;
+        runner.moe128 = true;
+        const t_128 = try benchGpu(queue, runner, 3, 10);
         std.debug.print("MoE fused r={d:>2} (uniq={d:>2}, {d:>5.1}MB): 16col-W8={d:.3}ms ({d:>5.1} GB/s) | moe128={d:.3}ms ({d:>5.1} GB/s) | ratio(W8/128)={d:.2}x\n", .{
             rows, unique_ex, wt_mb, t_w8 * 1e3, wt_mb / (t_w8 * 1e3), t_128 * 1e3, wt_mb / (t_128 * 1e3), t_w8 / t_128,
         });

@@ -1,4 +1,4 @@
-//! The release's safetensors shards mapped read-only, each wrapped whole as one Metal buffer with no copy.
+//! The release's safetensors shards mapped read-only, each kept as one Metal buffer.
 const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
@@ -9,10 +9,11 @@ const Info = host.pack.Info;
 /// A tensor's place in a shard's buffer: its file offset (the buffer starts at the shard's first byte).
 pub const Placed = struct { buf: mtl.Buffer, off: usize };
 
-const Shard = struct { file: mtl.MappedFile, buf: mtl.Buffer };
+const Shard = struct { file: ?mtl.MappedFile, size: usize, buf: mtl.Buffer };
 
 pub const Stats = struct {
     shards: u32 = 0,
+    owned_bytes: u64 = 0,
     /// the bytes of the shard buffers (whole pages of every shard a tensor was placed in)
     wired: u64 = 0,
     tensors: u64 = 0,
@@ -38,6 +39,57 @@ pub const Map = struct {
     shards: []?Shard,
     max_buffer: u64,
     stats: Stats = .{},
+    /// Only shards containing routed codes need private storage for the opt-in layout.
+    private: []const bool = &.{},
+    upload: ?mtl.ResidencySet = null,
+    limit: ?u64 = null,
+
+    pub fn ownExperts(m: *Map, pack: *const Pack, limit: ?u64) !void {
+        const own = try m.arena.allocator().alloc(bool, m.shards.len);
+        @memset(own, false);
+        var it = pack.names.iterator();
+        while (it.next()) |e| {
+            const name = e.key_ptr.*;
+            if (std.mem.indexOf(u8, name, ".ffn.experts.") != null and std.mem.endsWith(u8, name, ".weight"))
+                own[e.value_ptr.file] = true;
+        }
+        m.upload = try m.device.residencySet(m.shards.len);
+        m.limit = limit;
+        m.private = own;
+    }
+
+    pub fn finishUpload(m: *Map) void {
+        if (m.upload) |set| set.deinit();
+        m.upload = null;
+    }
+
+    /// Include all previous private shards on each blit so macOS can reclaim the clean source pages first.
+    fn uploadShard(m: *Map, f: mtl.MappedFile, opts: usize) !mtl.Buffer {
+        const set = m.upload orelse return error.UploadFinished;
+        const len = f.bytes.len;
+        if (!mtl.ResidencySet.withinUnder("dsv41 FP4 upload", m.stats.wired, 2 * len, m.limit)) return error.FP4LoadLimit;
+        const dst = try m.device.buffer(len, opts);
+        errdefer dst.deinit();
+        const src = try m.device.bufferNoCopy(f.bytes.ptr, len, opts);
+        defer src.deinit();
+        const queue = try m.device.queue();
+        defer queue.deinit();
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        set.add(dst);
+        set.commit();
+        const cmd = queue.commandBuffer();
+        cmd.useResidencySet(set);
+        const blit = cmd.blit();
+        var off: usize = 0;
+        while (off < len) : (off += 1 << 30) blit.copy(src, off, dst, off, @min(len - off, 1 << 30));
+        blit.end();
+        cmd.commit();
+        cmd.wait();
+        if (cmd.failure() != null) return error.FP4UploadFailed;
+        m.stats.owned_bytes += len;
+        return dst;
+    }
 
     pub fn open(a: std.mem.Allocator, device: mtl.Device, pack: *const Pack) !Map {
         if (pack.dir.len == 0) return error.HeaderOnlyPack;
@@ -70,9 +122,10 @@ pub const Map = struct {
 
     /// Unwraps and unmaps every shard; no Ref into one may be used after.
     pub fn deinit(m: *Map) void {
+        m.finishUpload();
         for (m.shards) |s| if (s) |x| {
             x.buf.deinit();
-            x.file.deinit();
+            if (x.file) |file| file.deinit();
         };
         m.a.free(m.shards);
         m.a.free(m.table_heavy);
@@ -87,8 +140,10 @@ pub const Map = struct {
         if (f.bytes.len > m.max_buffer) return error.ShardExceedsBufferLimit;
         // the buffer stays untracked: weights are written once, before any command reads them
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
-        const buf = try m.device.bufferNoCopy(f.bytes.ptr, f.bytes.len, opts);
-        m.shards[file] = .{ .file = f, .buf = buf };
+        const own = m.private.len != 0 and m.private[file];
+        const buf = if (own) try m.uploadShard(f, opts) else try m.device.bufferNoCopy(f.bytes.ptr, f.bytes.len, opts);
+        if (own) f.deinit();
+        m.shards[file] = .{ .file = if (own) null else f, .size = f.size, .buf = buf };
         m.stats.shards += 1;
         m.stats.wired += f.bytes.len;
         return &m.shards[file].?;
@@ -103,9 +158,11 @@ pub const Map = struct {
             return null;
         }
         const s = try m.shard(info.file);
-        if (info.start + info.nbytes > s.file.size) return error.BadSafetensors;
-        m.stats.tensors += 1;
-        m.stats.bytes += info.nbytes;
+        if (info.start + info.nbytes > s.size) return error.BadSafetensors;
+        if (s.file != null) {
+            m.stats.tensors += 1;
+            m.stats.bytes += info.nbytes;
+        }
         return .{ .buf = s.buf, .off = @intCast(info.start) };
     }
 

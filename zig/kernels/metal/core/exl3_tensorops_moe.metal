@@ -1,8 +1,12 @@
-// Disk-native grouped EXL3 MoE on Metal 4 tensor units: a GPU plan, tiled rotations, six buckets, fused act.
+// Disk-native grouped EXL3 MoE on Metal 4 tensor units (or Metal 3.2 simdgroup_matrix under TF_EXL3_SGMM_MOE).
 #include <metal_stdlib>
-#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#if defined(TF_EXL3_SGMM_MOE) || (defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400))
+#ifdef TF_EXL3_SGMM_MOE
+#include <metal_simdgroup_matrix>
+#else
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 #define TF_EXL3_TO_MOE_MUL1 0x83DCD12Du
@@ -89,6 +93,168 @@ inline half tf_exl3_to_moe_mul1(ushort state) {
   return fma(hs, as_type<half>(ushort(0x1EEEu)), as_type<half>(ushort(0xC931u)));
 }
 
+// Bit-exact register-only mcg decode (0/65536 diffs vs FP64 oracle; zero 4-byte sum).
+inline half tf_exl3_to_moe_mcg(ushort state) {
+  const uint mul = (TF_EXL3_TO_MOE_MUL1 != 0x83DCD12Du) ? 0xCBAC1FEEu : 0xCBAC1FEDu;
+  const half2 h = as_type<half2>(((uint(state) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+  return h.x + h.y;
+}
+
+// Paired bit-exact mcg decode: dual-issue packed half2 add (0/65536 diffs vs FP64 oracle).
+inline half2 tf_exl3_to_moe_mcg_pair(ushort sa, ushort sb) {
+  const uint mul = (TF_EXL3_TO_MOE_MUL1 != 0x83DCD12Du) ? 0xCBAC1FEEu : 0xCBAC1FEDu;
+  const half2 ha = as_type<half2>(((uint(sa) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+  const half2 hb = as_type<half2>(((uint(sb) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+  return half2(ha.x, hb.x) + half2(ha.y, hb.y);
+}
+
+#ifdef TF_EXL3_SGMM_MOE
+// Paired half2 mul1 decode for register-direct Apple9 SGMM grouped MoE (uses TF_EXL3_TO_MOE_MUL1 for contract controls).
+inline half2 tf_exl3_to_moe_mul1_pair(ushort sa, ushort sb) {
+  const uint xa = uint(sa) * TF_EXL3_TO_MOE_MUL1;
+  const uint xb = uint(sb) * TF_EXL3_TO_MOE_MUL1;
+  const uint bsa = (xa & 0x00FF00FFu) + ((xa >> 8u) & 0x00FF00FFu);
+  const uint bsb = (xb & 0x00FF00FFu) + ((xb >> 8u) & 0x00FF00FFu);
+  const ushort2 ha = as_type<ushort2>(bsa);
+  const ushort2 hb = as_type<ushort2>(bsb);
+  const half2 h2 = as_type<half2>(ushort2(ha.x + ha.y, hb.x + hb.y) | ushort2(0x6400u));
+  return fma(h2, half2(as_type<half>(ushort(0x1EEEu))), half2(as_type<half>(ushort(0xC931u))));
+}
+
+inline uint tf_to_moe_a9_lane(uint lane) {
+  return (lane & 17u) | ((lane & 6u) << 1u) | ((lane & 8u) >> 2u);
+}
+
+struct TfToMoeA9Walk { uint w0, w1, w2, bit, shift, mask; };
+
+template <uint H>
+inline TfToMoeA9Walk tf_to_moe_a9_walk(uint li) {
+  constexpr uint TW = 4u * H, ring = 128u * H;
+  const uint end = ((li * 8u + 1u) * H - (H & 1u)) >> 1u;
+  uint start = end + ring - 16u;
+  if (start >= ring) start -= ring;
+  TfToMoeA9Walk w;
+  w.w0 = start >> 5u; w.bit = start & 31u; w.shift = (32u - w.bit) & 31u;
+  w.mask = 0u - uint(w.bit != 0u);
+  w.w1 = w.w0 + 1u; if (w.w1 >= TW) w.w1 -= TW;
+  w.w2 = w.w0 + 2u; if (w.w2 >= TW) w.w2 -= TW;
+  return w;
+}
+
+template <uint H, uint J>
+inline ushort tf_to_moe_a9_state(uint c0, uint c1) {
+  constexpr uint bit = (H == 5u) ? ((J * 5u + (J & 1u)) >> 1u) : ((H >> 1u) * J);
+  if (bit <= 16u) return ushort((c0 >> (16u - bit)) & 0xFFFFu);
+  if (bit <= 31u) return ushort(((c0 << (bit - 16u)) | (c1 >> (48u - bit))) & 0xFFFFu);
+  return ushort((c1 >> (48u - bit)) & 0xFFFFu);
+}
+
+// 4 simdgroups x 32 cols = 128 cols: zero wt TG staging, zero K-loop barriers, direct W[N,K]*X^T[K,M] MMA.
+template <uint H, uint TOTAL_M, uint RED_M, bool Mcg = false>
+inline void tf_exl3_to_moe_a9_reg_gemm(const device TfExl3Expert& d, const TfExl3ToMoeTile tile,
+                                       const device uint* order, const device half* x_rot, device bfloat* y,
+                                       constant TfExl3ToMoeGemmArgs& a, threadgroup float* red,
+                                       uint sg, uint lane, uint bn) {
+  constexpr uint RM = TOTAL_M / 8u;
+  constexpr uint RM_PASS = RED_M / 8u;
+  constexpr uint PASSES = TOTAL_M / RED_M;
+  constexpr bool Two = (H <= 8u);
+  const uint li = tf_to_moe_a9_lane(lane);
+  const TfToMoeA9Walk walk = tf_to_moe_a9_walk<H>(li);
+  const uint x_base = tile.x_rot_tile_idx * 16u;
+  const uint col_base = bn * 128u + sg * 32u;
+  const device uchar* base_n = d.trellis + ulong(col_base >> 4u) * d.tile_n_stride;
+
+  simdgroup_float8x8 acc[RM][4];
+#pragma clang loop unroll(full)
+  for (uint r = 0u; r < RM; ++r)
+#pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) acc[r][t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint blocks = a.k >> 4u;
+  for (uint b = 0u; b < blocks; ++b) {
+    simdgroup_half8x8 xx[RM][2];
+#pragma clang loop unroll(full)
+    for (uint r = 0u; r < RM; ++r) {
+      simdgroup_load(xx[r][0], x_rot + ulong(x_base + r * 8u) * a.k + b * 16u + 0u, a.k, ulong2(0), true);
+      simdgroup_load(xx[r][1], x_rot + ulong(x_base + r * 8u) * a.k + b * 16u + 8u, a.k, ulong2(0), true);
+    }
+#pragma clang loop unroll(full)
+    for (uint t = 0u; t < 2u; ++t) {
+      const device uint* q = reinterpret_cast<const device uint*>(base_n + ulong(t) * d.tile_n_stride + ulong(b) * d.tile_k_stride);
+      const uint p0 = q[walk.w0], p1 = q[walk.w1], p2 = Two ? 0u : q[walk.w2];
+      uint c0, c1;
+      if (H == 8u) {
+        c0 = (p0 << 20u) | (p1 >> 12u);
+        c1 = p1 << 20u;
+      } else {
+        c0 = (p0 << walk.bit) | ((p1 >> walk.shift) & walk.mask);
+        c1 = Two ? (p1 << walk.bit) : ((p1 << walk.bit) | ((p2 >> walk.shift) & walk.mask));
+      }
+      simdgroup_half8x8 w[2][2];
+      if (Mcg) {
+        w[0][0].thread_elements()[0] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 0>(c0, c1));
+        w[0][0].thread_elements()[1] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 1>(c0, c1));
+        w[0][1].thread_elements()[0] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 2>(c0, c1));
+        w[0][1].thread_elements()[1] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 3>(c0, c1));
+        w[1][0].thread_elements()[0] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 4>(c0, c1));
+        w[1][0].thread_elements()[1] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 5>(c0, c1));
+        w[1][1].thread_elements()[0] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 6>(c0, c1));
+        w[1][1].thread_elements()[1] = tf_exl3_to_moe_mcg(tf_to_moe_a9_state<H, 7>(c0, c1));
+      } else {
+        const half2 w01 = tf_exl3_to_moe_mul1_pair(tf_to_moe_a9_state<H, 0>(c0, c1), tf_to_moe_a9_state<H, 1>(c0, c1));
+        const half2 w23 = tf_exl3_to_moe_mul1_pair(tf_to_moe_a9_state<H, 2>(c0, c1), tf_to_moe_a9_state<H, 3>(c0, c1));
+        const half2 w45 = tf_exl3_to_moe_mul1_pair(tf_to_moe_a9_state<H, 4>(c0, c1), tf_to_moe_a9_state<H, 5>(c0, c1));
+        const half2 w67 = tf_exl3_to_moe_mul1_pair(tf_to_moe_a9_state<H, 6>(c0, c1), tf_to_moe_a9_state<H, 7>(c0, c1));
+        w[0][0].thread_elements()[0] = w01.x; w[0][0].thread_elements()[1] = w01.y;
+        w[0][1].thread_elements()[0] = w23.x; w[0][1].thread_elements()[1] = w23.y;
+        w[1][0].thread_elements()[0] = w45.x; w[1][0].thread_elements()[1] = w45.y;
+        w[1][1].thread_elements()[0] = w67.x; w[1][1].thread_elements()[1] = w67.y;
+      }
+#pragma clang loop unroll(full)
+      for (uint r = 0u; r < RM; ++r) {
+        simdgroup_multiply_accumulate(acc[r][2u * t + 0u], w[0][0], xx[r][0], acc[r][2u * t + 0u]);
+        simdgroup_multiply_accumulate(acc[r][2u * t + 0u], w[0][1], xx[r][1], acc[r][2u * t + 0u]);
+        simdgroup_multiply_accumulate(acc[r][2u * t + 1u], w[1][0], xx[r][0], acc[r][2u * t + 1u]);
+        simdgroup_multiply_accumulate(acc[r][2u * t + 1u], w[1][1], xx[r][1], acc[r][2u * t + 1u]);
+      }
+    }
+  }
+
+  constexpr uint rows_per_sg = RED_M / 4u;
+  for (uint pass = 0u; pass < PASSES; ++pass) {
+    if (pass > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint r = 0u; r < RM_PASS; ++r) {
+#pragma clang loop unroll(full)
+      for (uint t = 0u; t < 4u; ++t) {
+        simdgroup_store(acc[pass * RM_PASS + r][t], red + (r * 8u) * 128u + sg * 32u + t * 8u, 128u, ulong2(0), true);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ri = 0u; ri < rows_per_sg; ++ri) {
+      const uint r = sg + ri * 4u;
+      const uint row = pass * RED_M + r;
+      if (row >= tile.tile_rows) continue;
+      const uint slot = order[tile.slot_start + row];
+      float out_v[4];
+      out_v[0] = red[r * 128u + lane];
+      out_v[1] = red[r * 128u + lane + 32u];
+      out_v[2] = red[r * 128u + lane + 64u];
+      out_v[3] = red[r * 128u + lane + 96u];
+      tf_exl3_to_moe_hadamard(out_v, lane);
+      for (uint q = 0u; q < 4u; ++q) {
+        const uint n = bn * 128u + lane + 32u * q;
+        float out = (out_v[q] * 0.08838834764831845f) * tf_exl3_to_moe_scale(d.sv, n, d.sv_signs);
+        if (d.has_bias != 0u) out += float(d.bias[n]);
+        y[ulong(slot) * a.y_stride + n] = bfloat(out);
+      }
+    }
+  }
+}
+
+#endif
+
 inline half tf_exl3_to_moe_value(ushort state, uint codebook) {
   if (codebook == 2u) return tf_exl3_to_moe_mul1(state);
   uint x = uint(state) * (codebook == 1u ? 0xCBAC1FEDu : 89226354u);
@@ -165,7 +331,7 @@ inline uint tf_exl3_to_moe_bucket(uint halves) {
     const uint b = tf_exl3_to_moe_bucket(descriptors[e].halves);
     if (b >= 6u) continue;
     const uint start = offsets[e];
-    const bool mhalf = b == 1u || b == 2u || b == 5u;
+    const bool mhalf = b == 0u || b == 1u || b == 2u || b == 5u;
     if (greedy && mhalf) {
       const uint full = count / 64u;
       const uint rem = count % 64u;
@@ -320,7 +486,7 @@ inline void tf_exl3_to_moe_put4(threadgroup half* p, half a, half b, half c, hal
   *reinterpret_cast<threadgroup half4*>(p) = half4(a, b, c, d);
 }
 
-template <uint H, bool Fast>
+template <uint H, bool Fast, bool Mcg = false>
 inline void tf_exl3_to_moe_unpack(const device uchar* tile, uint lane, uint aligned4, uint codebook,
                                   threadgroup half* r0, threadgroup half* r8) {
   uint ws[(H == 5u ? 3u : (H / 2u)) + 1u];
@@ -333,7 +499,7 @@ inline void tf_exl3_to_moe_unpack(const device uchar* tile, uint lane, uint alig
     else if (aligned4 != 0u) tf_exl3_to_moe_words<H / 2u, true>(tile, lane, ws);
     else tf_exl3_to_moe_words<H / 2u, false>(tile, lane, ws);
   }
-#define TF_EXL3_TO_MOE_W(M) (Fast ? tf_exl3_to_moe_mul1(tf_exl3_to_moe_state<H, M>(ws)) : tf_exl3_to_moe_value(tf_exl3_to_moe_state<H, M>(ws), codebook))
+#define TF_EXL3_TO_MOE_W(M) (Fast ? (Mcg ? tf_exl3_to_moe_mcg(tf_exl3_to_moe_state<H, M>(ws)) : tf_exl3_to_moe_mul1(tf_exl3_to_moe_state<H, M>(ws))) : tf_exl3_to_moe_value(tf_exl3_to_moe_state<H, M>(ws), codebook))
 #define TF_EXL3_TO_MOE_PUT(P, M0, M1, M2, M3) tf_exl3_to_moe_put4(P, TF_EXL3_TO_MOE_W(M0), TF_EXL3_TO_MOE_W(M1), TF_EXL3_TO_MOE_W(M2), TF_EXL3_TO_MOE_W(M3))
   TF_EXL3_TO_MOE_PUT(r0 + 0u, 0u, 1u, 8u, 9u);
   TF_EXL3_TO_MOE_PUT(r0 + 8u, 2u, 3u, 10u, 11u);
@@ -354,6 +520,7 @@ union TfExl3ToMoeSmem {
   float red[2 * BM * 64];
 };
 
+#ifndef TF_EXL3_SGMM_MOE
 // A concrete 16xBM slice per tile height: the lint resolves slice only with literal extents.
 template <int BM>
 struct TfExl3ToMoeSlice;
@@ -396,13 +563,13 @@ inline void tf_exl3_to_moe_kloop(const device TfExl3Expert& d, constant TfExl3To
     k_off += 64;
   }
 }
+#endif
 
 template <uint H, int BM, typename Y>
 inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, const device TfExl3ToMoeTile* tiles,
                                      const device uint* order, device half* x_rot, device Y* y,
                                      constant TfExl3ToMoeGemmArgs& a, threadgroup half* wt,
                                      threadgroup float* red, uint sg, uint lane, uint2 tg) {
-  using namespace mpp::tensor_ops;
   constexpr uint half_elems = uint(BM) * 64u, rows_per_sg = uint(BM) / 4u;
   const TfExl3ToMoeTile tile = tiles[tg.y];
   const device TfExl3Expert& d = descriptors[tile.expert_id];
@@ -411,6 +578,78 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
   threadgroup half* wt_sg = wt + sg * 1024u;
   threadgroup half* r0 = wt_sg + ((lane >> 3) * 16u + (lane & 7u)) * 16u;
   threadgroup half* r8 = r0 + 128u;
+  const uint aligned4 = ((ulong(d.trellis) | d.tile_k_stride | d.tile_n_stride) & 3ul) == 0ul ? 1u : 0u;
+#ifdef TF_EXL3_SGMM_MOE
+  if (BM == 32 && aligned4 != 0u && (d.codebook == 2u || d.codebook == 1u)) {
+    if (d.codebook == 1u) tf_exl3_to_moe_a9_reg_gemm<H, uint(BM), uint(BM), true>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
+    else tf_exl3_to_moe_a9_reg_gemm<H, uint(BM), uint(BM), false>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
+    return;
+  }
+  constexpr uint RM = uint(BM) / 8u;
+  simdgroup_float8x8 acc_sg[RM][8];
+#pragma clang loop unroll(full)
+  for (uint rm = 0u; rm < RM; ++rm)
+#pragma clang loop unroll(full)
+    for (uint c = 0u; c < 8u; ++c) acc_sg[rm][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint tile_n = bn * 8u + n_half * 4u + (lane >> 3);
+  const device uchar* tb = d.trellis + ulong(k_half * 4u) * d.tile_k_stride + ulong(tile_n) * d.tile_n_stride;
+  uint k_off = k_half * 64u;
+  const bool fast = aligned4 != 0u && (d.codebook == 2u || d.codebook == 1u);
+  const bool is_mcg = d.codebook == 1u;
+  for (uint bk = 0u; bk < a.k / 128u; ++bk) {
+    for (uint kt = 0u; kt < 4u; ++kt) {
+      if (fast && is_mcg) tf_exl3_to_moe_unpack<H, true, true>(tb, lane, aligned4, d.codebook, r0, r8);
+      else if (fast) tf_exl3_to_moe_unpack<H, true, false>(tb, lane, aligned4, d.codebook, r0, r8);
+      else tf_exl3_to_moe_unpack<H, false>(tb, lane, aligned4, d.codebook, r0, r8);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+      for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
+        simdgroup_half8x8 ma[RM];
+#pragma clang loop unroll(full)
+        for (uint rm = 0u; rm < RM; ++rm)
+          simdgroup_load(ma[rm], x_rot + ulong(x_base + rm * 8u) * a.k + k_off + k8, a.k);
+#pragma clang loop unroll(full)
+        for (uint c = 0u; c < 8u; ++c) {
+          simdgroup_half8x8 mb;
+          simdgroup_load(mb, wt_sg + c * 128u + k8, 16u, ulong2(0), true);
+#pragma clang loop unroll(full)
+          for (uint rm = 0u; rm < RM; ++rm)
+            simdgroup_multiply_accumulate(acc_sg[rm][c], ma[rm], mb, acc_sg[rm][c]);
+        }
+      }
+      tb += d.tile_k_stride;
+      k_off += 16u;
+    }
+    tb += 4ul * d.tile_k_stride;
+    k_off += 64u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (k_half == 0u) {
+#pragma clang loop unroll(full)
+    for (uint rm = 0u; rm < RM; ++rm)
+#pragma clang loop unroll(full)
+      for (uint c = 0u; c < 8u; ++c)
+        simdgroup_store(acc_sg[rm][c], red + n_half * half_elems + (rm * 8u) * 64u + c * 8u, 64u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float acc[rows_per_sg][4];
+  for (uint ri = 0u; ri < rows_per_sg; ++ri) {
+    const uint r = sg + ri * 4u;
+    acc[ri][0] = red[r * 64u + lane];
+    acc[ri][1] = red[r * 64u + lane + 32u];
+    acc[ri][2] = red[half_elems + r * 64u + lane];
+    acc[ri][3] = red[half_elems + r * 64u + lane + 32u];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (k_half == 1u) {
+#pragma clang loop unroll(full)
+    for (uint rm = 0u; rm < RM; ++rm)
+#pragma clang loop unroll(full)
+      for (uint c = 0u; c < 8u; ++c)
+        simdgroup_store(acc_sg[rm][c], red + n_half * half_elems + (rm * 8u) * 64u + c * 8u, 64u);
+  }
+#else
+  using namespace mpp::tensor_ops;
   constexpr auto desc = matmul2d_descriptor(BM, 64, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
   tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(x_rot, dextents<int32_t, 2>(int(a.k), int(a.x_rot_rows)));
@@ -418,7 +657,6 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
   auto sA0 = tA.slice<16, BM>(0, int(x_base));
   auto cT = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(tB), float>();
   for (ushort e = 0; e < 2u * uint(BM); ++e) cT[e] = 0.0f;
-  const uint aligned4 = ((ulong(d.trellis) | d.tile_k_stride | d.tile_n_stride) & 3ul) == 0ul ? 1u : 0u;
   if (aligned4 != 0u && d.codebook == 2u)
     tf_exl3_to_moe_kloop<H, BM, true>(d, a, aligned4, r0, r8, bn, n_half, k_half, x_base, lane, tA, tB, op, cT);
   else
@@ -442,6 +680,7 @@ inline void tf_exl3_to_moe_gemm_impl(const device TfExl3Expert* descriptors, con
     tensor<threadgroup float, extents<int32_t, 64, BM>, tensor_inline> tOut((threadgroup float*)(red + n_half * half_elems), extents<int32_t, 64, BM>());
     cT.store(tOut);
   }
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint ri = 0u; ri < rows_per_sg; ++ri) {
     const uint r = sg + ri * 4u;
@@ -555,7 +794,7 @@ inline float tf_exl3_to_moe_e4m3_val(uint c) {
     for (uint a = 0u; a < d.picks; ++a) {
       slots[a] = a;
       exs[a] = route_ids[id_base + a];
-      if (exs[a] >= d.experts) bad = 1u;
+      if (exs[a] >= d.experts && exs[a] != 0xFFFFFFFFu) bad = 1u;
     }
     bad_flag = bad;
     if (!bad) {
@@ -577,6 +816,8 @@ inline float tf_exl3_to_moe_e4m3_val(uint c) {
     if (ex < d.experts) {
       const ulong s_base = (ulong(row) * d.picks + sg) * d.n + base + lane;
       for (uint j = 0u; j < 4u; ++j) tmp[sg][lane + 32u * j] = float(eout[s_base + 32u * j]);
+    } else if (ex == 0xFFFFFFFFu) {
+      for (uint j = 0u; j < 4u; ++j) tmp[sg][lane + 32u * j] = 0.0f;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

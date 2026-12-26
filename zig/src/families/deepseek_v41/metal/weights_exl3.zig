@@ -42,6 +42,20 @@ pub fn Dense(comptime T: type) type {
 /// A layer's EXL3 half: its dense linears, and gate, up and down descriptors of the routed experts in its table.
 pub const Layer = struct { m: Dense(Matrix), experts: xe.Tables };
 
+/// An EXL3 routed-experts sidecar for hybrid native-FP8 dense + EXL3 routed layers.
+pub const Routed = struct {
+    arena: mtl.Buffer,
+    table: mtl.Buffer,
+    experts: xe.Tables,
+    /// Non-null when trellises stream through a bounded SSD FSR pool (owned by model_weights.Model).
+    fsr: ?*@import("fsr_exl3.zig").Pool = null,
+
+    pub fn deinit(r: *Routed) void {
+        r.arena.deinit();
+        r.table.deinit();
+    }
+};
+
 /// Dense bf16 optional projections of a layer whose pack keeps no trellis group for them.
 pub const DenseHalfPlaces = struct { comp_wkv: ?Place = null, comp_wgate: ?Place = null, ix_wk: ?Place = null, engram_wkv: ?Place = null };
 
@@ -211,6 +225,20 @@ pub fn allH5Mcg(p: Places, table: []const Descriptor) bool {
     return p.experts.len != 0;
 }
 
+pub const mask_bucket_other: u8 = 1 << 4;
+pub const mask_has_mcg: u8 = 1 << 5;
+
+fn multiMaskBit(desc: Descriptor) u8 {
+    const fast_ok = (desc.codebook == 2 or desc.codebook == 1) and (desc.trellis & 1) == 0 and (desc.tile_k_stride & 1) == 0 and (desc.tile_n_stride & 1) == 0;
+    const r1_32_width_ok = desc.reserved == 0 or (desc.reserved & 31) == 0;
+    var bit: u8 = 0;
+    if (fast_ok and r1_32_width_ok and (desc.halves == 6 or desc.halves == 5 or desc.halves == 8 or desc.halves == 4)) bit |= 1 << 0 else bit |= mask_bucket_other;
+    if (fast_ok and desc.halves == 6) bit |= 1 << 1 else if (fast_ok and desc.halves == 5) bit |= 1 << 2 else if (fast_ok and desc.halves == 8) bit |= 1 << 3 else bit |= mask_bucket_other;
+    if (!fast_ok) bit |= mask_bucket_other;
+    if (desc.codebook == 1) bit |= mask_has_mcg;
+    return bit;
+}
+
 /// After the fill: the markers checked, the dense views, and the experts' descriptors written into `table`.
 pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
     try checkMarkers(p, arena.contents()[0..arena.length()]);
@@ -234,11 +262,25 @@ pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
     }
     const count = p.experts.len;
     const all = table.slice(Descriptor, 3 * count);
+    var gu_mask: u8 = 0;
+    var dn_mask: u8 = 0;
     for (p.experts, 0..) |e, i| for (e, 0..) |g, v| {
-        all[v * count + i] = try x3.descriptor(matrix(g, arena));
+        const desc = try x3.descriptor(matrix(g, arena));
+        all[v * count + i] = desc;
+        const bit = multiMaskBit(desc);
+        if (v < 2) gu_mask |= bit else dn_mask |= bit;
     };
     const one = count * @sizeOf(Descriptor);
-    return .{ .m = d, .experts = .{ .gate = .{ .buf = table }, .up = .{ .buf = table, .off = one }, .down = .{ .buf = table, .off = 2 * one }, .count = @intCast(count), .no_mul1 = noMul1(p), .h5_mcg = allH5Mcg(p, all) } };
+    return .{ .m = d, .experts = .{
+        .gate = .{ .buf = table },
+        .up = .{ .buf = table, .off = one },
+        .down = .{ .buf = table, .off = 2 * one },
+        .count = @intCast(count),
+        .no_mul1 = noMul1(p),
+        .h5_mcg = allH5Mcg(p, all),
+        .gu_multi_mask = if (gu_mask == 0) 0x1F else gu_mask,
+        .dn_multi_mask = if (dn_mask == 0) 0x1F else dn_mask,
+    } };
 }
 
 /// Layer `layer`'s trellises into `w`'s arena and table; its FP8 fields stay empty, so no FP8 kernel reads them.
@@ -271,6 +313,173 @@ pub fn load(w: *weights.Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, dev
         .q = undefined,
         .k = undefined,
     } else null;
+}
+
+/// Copies only `{block}.ffn.experts.{0..E-1}.{w1,w3,w2}` from `exl3_pack` into a 256B-aligned arena and builds `xe.Tables`.
+pub fn loadRoutedOnly(a: std.mem.Allocator, io: std.Io, device: mtl.Device, exl3_pack: *const host.pack.Pack, block: []const u8, c: *const Config, layer: u32) !Routed {
+    var l: Loader = .{ .a = a, .pack = exl3_pack, .map = null };
+    defer l.items.deinit(a);
+    const W = c.expert_width;
+    const count = c.expertsOf(layer).count;
+    const ex = try a.alloc([3]Placed, count);
+    defer a.free(ex);
+    var nb: [160]u8 = undefined;
+    for (ex, 0..) |*e, i| {
+        var pb: [96]u8 = undefined;
+        const pre = try std.fmt.bufPrint(&pb, "{s}.ffn.experts.{d}", .{ block, i });
+        e.* = .{ try named(&l, &nb, pre, "w1", c.hidden, W), try named(&l, &nb, pre, "w3", c.hidden, W), try named(&l, &nb, pre, "w2", W, c.hidden) };
+    }
+    const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared_untracked);
+    errdefer arena.deinit();
+    try l.fill(io, arena.contents()[0..l.size]);
+    for (ex) |e| for (e) |g| try checkMarker(g, arena.contents()[0..l.size]);
+    const table = try device.buffer(@max(tableBytes(count), 256), mtl.ResourceOptions.shared_untracked);
+    errdefer table.deinit();
+    const all = table.slice(Descriptor, 3 * count);
+    var gu_mask: u8 = 0;
+    var dn_mask: u8 = 0;
+    var no_mul1 = true;
+    var all_h5_mcg = count != 0;
+    for (ex, 0..) |e, i| for (e, 0..) |g, v| {
+        const desc = try x3.descriptor(matrix(g, arena));
+        all[v * count + i] = desc;
+        if (g.book == .mul1) no_mul1 = false;
+        if (g.book != .mcg or g.halves != 5 or desc.reserved != 0) all_h5_mcg = false;
+        const bit = multiMaskBit(desc);
+        if (v < 2) gu_mask |= bit else dn_mask |= bit;
+    };
+    const one = count * @sizeOf(Descriptor);
+    return .{
+        .arena = arena,
+        .table = table,
+        .experts = .{
+            .gate = .{ .buf = table },
+            .up = .{ .buf = table, .off = one },
+            .down = .{ .buf = table, .off = 2 * one },
+            .count = @intCast(count),
+            .no_mul1 = no_mul1,
+            .h5_mcg = all_h5_mcg,
+            .gu_multi_mask = if (gu_mask == 0) 0x1F else gu_mask,
+            .dn_multi_mask = if (dn_mask == 0) 0x1F else dn_mask,
+        },
+    };
+}
+
+/// Loads ONLY suh/svh scales (and checks markers) for `{block}.ffn.experts.{0..E-1}.{w1,w3,w2}`; trellises stream via `pool`.
+pub fn loadRoutedFsr(
+    a: std.mem.Allocator,
+    io: std.Io,
+    device: mtl.Device,
+    exl3_pack: *const host.pack.Pack,
+    block: []const u8,
+    c: *const Config,
+    layer: u32,
+    pool: *@import("fsr_exl3.zig").Pool,
+) !Routed {
+    const FsrPlaced = struct {
+        su: Place,
+        sv: Place,
+        marker: ?Place,
+        book: Book,
+        k: u32,
+        n: u32,
+        halves: u16,
+        signs: bool,
+    };
+    var l: Loader = .{ .a = a, .pack = exl3_pack, .map = null };
+    defer l.items.deinit(a);
+    const W = c.expert_width;
+    const count = c.expertsOf(layer).count;
+    const ex = try a.alloc([3]FsrPlaced, count);
+    defer a.free(ex);
+    var pb: [96]u8 = undefined;
+    var nb: [160]u8 = undefined;
+    var mk_buf: [256]u8 = undefined;
+    const specs = [3]struct { suf: []const u8, k: u32, n: u32 }{
+        .{ .suf = "w1", .k = c.hidden, .n = W },
+        .{ .suf = "w3", .k = c.hidden, .n = W },
+        .{ .suf = "w2", .k = W, .n = c.hidden },
+    };
+    for (ex, 0..) |*e, i| {
+        const pre = try std.fmt.bufPrint(&pb, "{s}.ffn.experts.{d}", .{ block, i });
+        for (specs, 0..) |sp, v| {
+            const prefix = try std.fmt.bufPrint(&nb, "{s}.{s}", .{ pre, sp.suf });
+            const p = try host.projection.trellisGroup(exl3_pack, prefix);
+            if (p != .exl3) return error.UnsupportedProjection;
+            const g = p.exl3;
+            if (g.geometry.k() != sp.k or g.geometry.n() != sp.n) return error.BadProjectionShape;
+            const marker = try exl3_pack.marker(prefix, &mk_buf);
+            const book: Book = if (marker) |name| (if (std.mem.endsWith(u8, name, ".mul1")) .mul1 else .mcg) else .inst3;
+            const halves: u16 = @intCast(g.geometry.k2());
+            const m: Matrix = .{ .trellis = undefined, .suh = undefined, .svh = undefined, .k = sp.k, .n = sp.n, .width = .{ .halves = halves }, .codebook = book };
+            try m.validate();
+            e[v] = .{
+                .su = try l.add(g.scales.input, .raw, align_x3),
+                .sv = try l.add(g.scales.output, .raw, align_x3),
+                .marker = if (g.marker) |info| try l.add(info, .raw, 4) else null,
+                .book = book,
+                .k = sp.k,
+                .n = sp.n,
+                .halves = halves,
+                .signs = g.scales.format == .packed_signs,
+            };
+        }
+    }
+    const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared_untracked);
+    errdefer arena.deinit();
+    try l.fill(io, arena.contents()[0..l.size]);
+    const arena_bytes = arena.contents()[0..l.size];
+    for (ex) |e| for (e) |g| {
+        if (g.marker) |mk| {
+            const at: [*]const u8 = arena_bytes[mk.off..].ptr;
+            if (std.mem.readInt(u32, at[0..4], .little) != magic(g.book)) return error.BadMarker;
+        }
+    };
+    const table = try device.buffer(@max(tableBytes(count), 256), mtl.ResourceOptions.shared_untracked);
+    errdefer table.deinit();
+    const all = table.slice(Descriptor, 3 * count);
+    const slabs = pool.backing();
+    var gu_mask: u8 = 0;
+    var dn_mask: u8 = 0;
+    var no_mul1 = true;
+    var all_h5_mcg = count != 0;
+    for (ex, 0..) |e, i| for (e, 0..) |g, v| {
+        const sf: x3.ScaleFormat = if (g.signs) .packed_signs else .f16;
+        const m: Matrix = .{
+            .trellis = .{ .buffer = slabs[v], .offset = 0 },
+            .suh = viewOf(g.su, arena),
+            .svh = viewOf(g.sv, arena),
+            .k = g.k,
+            .n = g.n,
+            .width = .{ .halves = g.halves },
+            .codebook = g.book,
+            .suh_format = sf,
+            .svh_format = sf,
+        };
+        const desc = try x3.descriptor(m);
+        all[v * count + i] = desc;
+        if (g.book == .mul1) no_mul1 = false;
+        if (g.book != .mcg or g.halves != 5 or desc.reserved != 0) all_h5_mcg = false;
+        const bit = multiMaskBit(desc);
+        if (v < 2) gu_mask |= bit else dn_mask |= bit;
+    };
+    try pool.registerLayer(layer, table);
+    const one = count * @sizeOf(Descriptor);
+    return .{
+        .arena = arena,
+        .table = table,
+        .experts = .{
+            .gate = .{ .buf = table },
+            .up = .{ .buf = table, .off = one },
+            .down = .{ .buf = table, .off = 2 * one },
+            .count = @intCast(count),
+            .no_mul1 = no_mul1,
+            .h5_mcg = all_h5_mcg,
+            .gu_multi_mask = if (gu_mask == 0) 0x1F else gu_mask,
+            .dn_multi_mask = if (dn_mask == 0) 0x1F else dn_mask,
+        },
+        .fsr = pool,
+    };
 }
 
 test {

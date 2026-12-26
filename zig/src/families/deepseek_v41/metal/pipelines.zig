@@ -5,6 +5,7 @@ const sources = @import("kernel_sources");
 const Config = @import("dsv41").config.Config;
 pub const fp8 = @import("fp8_rows.zig");
 pub const fp8_mma = @import("fp8_mma.zig");
+pub const dense_mx = @import("dense_mxfp4.zig");
 pub const fp8_tile = @import("fp8_tile.zig");
 pub const attn = @import("csa2_attn.zig");
 pub const index = @import("index.zig");
@@ -21,6 +22,7 @@ pub const fp8_nax_dec = @import("fp8_nax_dec.zig");
 pub const decode_turbo = @import("decode_turbo.zig");
 pub const decode_fused = @import("decode_fused.zig");
 pub const prefill_fused = @import("prefill_fused.zig");
+pub const fast_prefill = @import("fast_prefill.zig");
 pub const fused = @import("fused.zig");
 pub const hc = @import("hc.zig");
 pub const glue_k = @import("glue_k.zig");
@@ -71,6 +73,8 @@ pub const Pipelines = struct {
     attn: attn.Pipelines,
     index: index.Pipelines,
     experts: experts.Pipelines,
+    experts_stripe: ?experts.Pipelines = null,
+    xmma_stripe: ?xmma.Pipelines = null,
     glue: glue.Pipelines,
     /// prompt bf16 matvecs on simdgroup MMA (bit-equal to glue.mv)
     mv_mma: mv_mma.Pipelines,
@@ -96,6 +100,8 @@ pub const Pipelines = struct {
     decode_turbo: ?decode_turbo.Pipelines = null,
     decode_fused: ?decode_fused.Pipelines = null,
     prefill_fused: ?prefill_fused.Pipelines = null,
+    mx: ?dense_mx.Pipelines = null,
+    prompt_fast: ?fast_prefill.Projections = null,
     fused: fused.Pipelines,
     hc: hc.Pipelines,
     glue_k: glue_k.Pipelines,
@@ -123,6 +129,10 @@ pub const Pipelines = struct {
         /// TF_DSV41_EXL3_EXACT: decode's dense mcg EXL3 sums on the tensor units, in the default's bits (off).
         exl3_exact: bool = false,
         nax_turbo: ?bool = null,
+        /// TF_EXL3_APPLE9_FAST: pure Metal 3.2 SGMM prefill (dense + grouped MoE) + FMA decode on M1-M4.
+        apple9_fast: bool = false,
+        /// Force loading EXL3 pipelines on a release_fp8 checkpoint (TF_DSV41_HYBRID_EXL3_DIR).
+        load_x3: bool = false,
     };
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device, c: *const Config) !Pipelines {
@@ -150,6 +160,17 @@ pub const Pipelines = struct {
         errdefer p.index.deinit();
         p.experts = try experts.Pipelines.load(a, device);
         errdefer p.experts.deinit();
+        p.experts_stripe = null;
+        p.xmma_stripe = null;
+        if (try @import("fp4_stripe.zig").enabled(c)) {
+            const text = try xmma.source(a, "#define DS_STRIPE4 1\n", &.{}, false);
+            defer a.free(text);
+            p.experts_stripe = try experts.Pipelines.loadSource(device, text);
+            errdefer p.experts_stripe.?.deinit();
+            p.xmma_stripe = try xmma.Pipelines.loadSource(device, text, false);
+        }
+        errdefer if (p.experts_stripe) |*es| es.deinit();
+        errdefer if (p.xmma_stripe) |*xs| xs.deinit();
         p.glue = try glue.Pipelines.load(device, sources.dsv41.glue_tmp);
         errdefer p.glue.deinit();
         p.mv_mma = try mv_mma.Pipelines.load(device);
@@ -190,6 +211,17 @@ pub const Pipelines = struct {
         errdefer if (p.decode_fused) |*q| q.deinit();
         p.prefill_fused = if (nax_turbo) prefill_fused.Pipelines.load(device) catch null else null;
         errdefer if (p.prefill_fused) |*q| q.deinit();
+        const env = @import("sys").environment;
+        const native = c.format == .release_fp8 and !opts.load_x3;
+        p.mx = if (c.format == .release_fp8 and try @import("dsv41").named_mxfp4.denseMode() != .off) try dense_mx.Pipelines.load(device) else null;
+        errdefer if (p.mx) |mx| mx.deinit();
+        const fast = native and try env.read(bool, "TF_DSV41_FAST_MMA", false);
+        const fp16 = native and try env.read(bool, "TF_DSV41_FP16_PREFILL", false);
+        const split = native and try env.read(u32, "TF_DSV41_CPU_AMX", 0) != 0;
+        p.prompt_fast = if (fast or fp16) try fast_prefill.Projections.load(device, fast) else null;
+        errdefer if (p.prompt_fast) |pf| pf.deinit();
+        try p.xmma.enablePrompt(a, device, false, fast, split);
+        if (p.xmma_stripe) |*xs| try xs.enablePrompt(a, device, true, fast, split);
         p.fused = try fused.Pipelines.load(device);
         errdefer p.fused.deinit();
         p.hc = try hc.Pipelines.load(device);
@@ -200,12 +232,14 @@ pub const Pipelines = struct {
         errdefer p.fold.deinit();
         p.gate_fast = try gate_fast.Pipelines.load(device);
         errdefer p.gate_fast.deinit();
-        p.lbf11 = if (nax_turbo and (@import("sys").environment.read(bool, "TF_DSV41_LBF11", true) catch true))
-            mtl.lbf11.GemvPipelines.load(device, sources.lbf11_gemv) catch null
+        const use_lbf11 = env.read(bool, "TF_DSV41_LBF11", nax_turbo) catch nax_turbo;
+        const lbf11_fast = env.read(bool, "TF_DSV41_LBF11_FAST", false) catch false;
+        p.lbf11 = if (use_lbf11)
+            mtl.lbf11.GemvPipelines.load(device, if (lbf11_fast) sources.lbf11_gemv else "#define TF_DSV41_LANE_ORDER 1\n" ++ sources.lbf11_gemv) catch null
         else
             null;
         errdefer if (p.lbf11) |*lb| lb.deinit();
-        p.x3 = if (c.format == .exl3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .prefill_ozaki = opts.prefill_ozaki, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode, .exact = opts.exl3_exact }) else null;
+        p.x3 = if (c.format == .exl3 or opts.load_x3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .prefill_ozaki = opts.prefill_ozaki, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode, .exact = opts.exl3_exact, .apple9_fast = opts.apple9_fast }) else null;
         return p;
     }
 
@@ -216,6 +250,8 @@ pub const Pipelines = struct {
         p.attn.deinit();
         p.index.deinit();
         p.experts.deinit();
+        if (p.experts_stripe) |*es| es.deinit();
+        if (p.xmma_stripe) |*xs| xs.deinit();
         p.glue.deinit();
         p.mv_mma.deinit();
         p.compress.deinit();
@@ -236,6 +272,8 @@ pub const Pipelines = struct {
         if (p.decode_turbo) |*q| q.deinit();
         if (p.decode_fused) |*q| q.deinit();
         if (p.prefill_fused) |*q| q.deinit();
+        if (p.mx) |mx| mx.deinit();
+        if (p.prompt_fast) |pf| pf.deinit();
         p.fused.deinit();
         p.hc.deinit();
         if (p.x3) |*x| x.deinit();
@@ -250,6 +288,16 @@ pub const Pipelines = struct {
     pub fn enableTfq6(p: *Pipelines, device: mtl.Device) !void {
         if (p.tfq6 != null) return;
         p.tfq6 = try tfq6.Pipelines.load(device);
+    }
+
+    pub fn routed(p: *const Pipelines, striped: bool) !*const experts.Pipelines {
+        if (!striped) return &p.experts;
+        return if (p.experts_stripe) |*es| es else error.MissingStripedPipelines;
+    }
+
+    pub fn promptRouted(p: *const Pipelines, striped: bool) !*const xmma.Pipelines {
+        if (!striped) return &p.xmma;
+        return if (p.xmma_stripe) |*xs| xs else error.MissingStripedPipelines;
     }
 };
 

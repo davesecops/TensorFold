@@ -45,14 +45,25 @@ template <typename OutT, int RB>
       #pragma clang loop unroll(full)
       for (int r = 0; r < RB; ++r) {
         const uint rr = min(uint(r), a.rows - 1u);
+#ifdef TF_DSV41_LANE_ORDER
+        const device bfloat* x = X + ulong(rr) * a.x_stride + wv * 256u + lane;
+        for (uint j = 0; j < 4; ++j) acc[r] = fma(float(x[32u*j]), w0[j], acc[r]);
+        for (uint j = 0; j < 4; ++j) acc[r] = fma(float(x[128u+32u*j]), w1[j], acc[r]);
+#else
         const uint4 xv = X4[ulong(rr) * xs4 + b];
         acc[r] += dot(tf_lbf11_bf16x4(xv.xy), w0) + dot(tf_lbf11_bf16x4(xv.zw), w1);
+#endif
       }
     }
   }
   #pragma clang loop unroll(full)
   for (int r = 0; r < RB; ++r) {
+#ifdef TF_DSV41_LANE_ORDER
+    float v = acc[r];
+    for (ushort m = 1; m < 32; m *= 2) v += simd_shuffle_xor(v, m);
+#else
     const float v = simd_sum(acc[r]);
+#endif
     if (lane == 0u && uint(r) < a.rows) {
       const ulong idx = ulong(r) * a.y_stride + a.col_off + n;
       tf_lbf11_store_out(Y, idx, v, a);

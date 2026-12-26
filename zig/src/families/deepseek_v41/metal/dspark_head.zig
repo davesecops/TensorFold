@@ -1,4 +1,4 @@
-//! The DSpark drafter's own FP8 copy of the shared vocabulary head: E4M3 codes and E8M0 scales a 32x32 block.
+//! DSpark's private vocabulary head. FP8 is the default. MXFP4 is a draft-only opt-in.
 const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
@@ -7,12 +7,15 @@ const weights = @import("weights.zig");
 const Config = host.config.Config;
 const Pack = host.pack.Pack;
 
-/// The drafter's head in one buffer: codes [vocab][hidden], then scales [vocab / 32][hidden / 32].
+/// Codes then scales in one buffer. FP8 scales 32 by 32 blocks, MXFP4 scales 32 values per column.
 pub const Head = struct {
     buf: mtl.Buffer,
-    fp8: weights.Fp8,
+    fp8: ?weights.Fp8 = null,
+    fp4: ?mtl.Pipeline = null,
+    scale_offset: usize = 0,
 
     pub fn deinit(h: *Head) void {
+        if (h.fp4) |pipe| pipe.deinit();
         h.buf.deinit();
     }
 };
@@ -27,6 +30,8 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     const src = try a.alloc(u16, n * k);
     defer a.free(src);
     try pack.read(io, info, .{ .offset = 0, .len = info.nbytes }, std.mem.sliceAsBytes(src));
+    if (try @import("sys").environment.read(bool, "TF_DSV41_DSPARK_HEAD_FP4", false))
+        return try loadFp4(device, src, n, k);
     const soff = std.mem.alignForward(usize, n * k, 256);
     const sbytes = n / 32 * (k / 32);
     const buf = try device.buffer(soff + sbytes, mtl.ResourceOptions.shared);
@@ -139,4 +144,70 @@ test "a block's scale puts its largest magnitude at or under 448, and the codes 
         try std.testing.expect(@abs(want) <= 448 * std.math.ldexp(@as(f32, 1), e));
         try std.testing.expect(@abs(got - want) <= @max(@abs(want) / 16, std.math.ldexp(@as(f32, 1), e - 10)));
     };
+}
+
+/// Nearest-even E2M1. Preserve the sign of zero, including rounded zeros.
+fn fp4Code(v: f32) u8 {
+    const x = @abs(v);
+    const mag: u8 = if (x <= 0.25) 0 else if (x < 0.75) 1 else if (x <= 1.25) 2 else if (x < 1.75) 3 else if (x <= 2.5) 4 else if (x < 3.5) 5 else if (x <= 5) 6 else 7;
+    return mag | @as(u8, @intFromBool(std.math.signbit(v))) << 3;
+}
+
+fn packFp4(src: []const u16, k: usize, codes: []u8, scales: []u8, first: usize, last: usize) void {
+    for (first..last) |tile| for (0..k / 32) |g| {
+        var q: [8][32]u8 = undefined;
+        const block = tile * (k / 32) + g;
+        for (0..8) |col| {
+            const w = src[(tile * 8 + col) * k + g * 32 ..][0..32];
+            var max_bits: u16 = 0;
+            for (w) |b| max_bits = @max(max_bits, b & 0x7fff);
+            // Smallest normal power of two covering the block at magnitude 6.
+            const bias = @max(1, @as(i32, max_bits >> 7) - 2 + @as(i32, @intFromBool(max_bits & 127 > 64)));
+            scales[block * 8 + col] = @intCast(bias);
+            const inv = bf16(@intCast((254 - bias) * 128));
+            for (w, &q[col]) |b, *out| out.* = fp4Code(bf16(b) * inv);
+        }
+        for (0..32) |lane| {
+            const m = (lane / 4 & 4) + lane / 2 % 4;
+            const n = (lane / 4 & 2) * 2 + lane % 2 * 2;
+            for (0..4) |j| {
+                const i = m + 8 * j;
+                codes[block * 128 + 4 * lane + j] = q[n][i] | (q[n + 1][i] << 4);
+            }
+        }
+    };
+}
+
+fn loadFp4(device: mtl.Device, src: []const u16, n: usize, k: usize) !Head {
+    if (src.len > std.math.maxInt(u32)) return error.BadNativeTensor;
+    for (src) |b| if (b & 0x7f80 == 0x7f80) return error.BadNativeTensor;
+    const lib = try mtl.Library.fromSource(device, @import("kernel_sources").dsv41.dspark_head, mtl.CompileOptions.mlx());
+    defer lib.deinit();
+    const pipe = try mtl.Pipeline.init(device, lib, "tf_dsv41_draft_fp4", false);
+    errdefer pipe.deinit();
+    const off = n * k / 2;
+    const buf = try device.buffer(off + n * k / 32, mtl.ResourceOptions.shared);
+    const codes = buf.contents()[0..off];
+    const scales = buf.contents()[off..][0 .. n * k / 32];
+    const tiles = n / 8;
+    const workers = @min(max_workers, std.Thread.getCpuCount() catch 1, tiles);
+    var threads: [max_workers]?std.Thread = @splat(null);
+    for (1..workers) |i| threads[i] = std.Thread.spawn(.{}, packFp4, .{ src, k, codes, scales, tiles * i / workers, tiles * (i + 1) / workers }) catch null;
+    packFp4(src, k, codes, scales, 0, tiles / workers);
+    for (1..workers) |i| if (threads[i]) |t| t.join() else packFp4(src, k, codes, scales, tiles * i / workers, tiles * (i + 1) / workers);
+    std.log.info("dsv41 MXFP4 draft head {d} bytes", .{buf.length()});
+    return .{ .buf = buf, .fp4 = pipe, .scale_offset = off };
+}
+
+test "draft FP4 uses signed zero, ties to even, and one scale per column per group" {
+    const eq = std.testing.expectEqual;
+    const x = [_]f32{ -0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, -6 };
+    for (x, [_]u8{ 8, 0, 2, 2, 4, 4, 6, 6, 15 }) |v, c| try eq(c, fp4Code(v));
+    var w: [8 * 32]u16 = undefined;
+    for (&w, 0..) |*b, i| b.* = @intCast((127 + i / 32) * 128 + if (i % 32 == 31) @as(usize, 64) else 0);
+    var codes: [128]u8 = undefined;
+    var scales: [8]u8 = undefined;
+    packFp4(&w, 32, &codes, &scales, 0, 1);
+    for (scales, 0..) |b, i| try eq(@as(u8, @intCast(125 + i)), b);
+    for (codes, 0..) |v, i| try eq(@as(u8, if ((i / 4 & 16) != 0 and (i / 8 % 4) == 3 and i % 4 == 3) 0x77 else 0x66), v);
 }

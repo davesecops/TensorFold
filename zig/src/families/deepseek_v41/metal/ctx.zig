@@ -29,6 +29,8 @@ pub const Ctx = struct {
     segs: []const Seg = &.{},
     /// first row of this context inside the launch's buffers (nonzero only in a segment's context of `parts`)
     r0: u32 = 0,
+    /// allow opt-in lossy dense MXFP4 decode views (false for prompt-path short suffixes so prompt work stays native FP8)
+    allow_dense_mx: bool = true,
 
     /// Whether TF_DSV41_EXL3_EXACT's lane takes the wave `items` whole at this launch's rows (never with it off).
     pub fn x3Takes(x: *const Ctx, items: []const Wave) bool {
@@ -110,9 +112,28 @@ pub const Ctx = struct {
         // an EXL3 layer's FP8 fields are empty: a launch that reaches one is refused, never run on them
         if (w.n == 0 or w.k == 0) return error.UnwiredExl3Projection;
         const call: fp8.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .split = fp8.splitOf(w.k), .out = if (f32_out) .f32 else .bf16 };
+        // Only target decode Ctx reaches this branch. Prompt Px and short prompt
+        // suffixes (`allow_dense_mx == false`) stay on original FP8/BF16/FP16 weights.
+        if (x.allow_dense_mx) if (w.mx) |view| if (!f32_out and x.rows <= 16) {
+            const whole_or_groups = b.n == 1 or (b.n > 1 and b.xs == x.rows * w.k * 2 and
+                b.ws == w.n * w.k and b.ss == w.n / 32 * (w.k / 32) and b.ys == x.rows * w.n * 2);
+            if (whole_or_groups) {
+                const mx = x.p.mx orelse return error.MissingDenseMxPipelines;
+                return mx.encode(e, in, view, out, x.rows, w.k, w.n, b.n);
+            }
+        };
         if (x.p.fp8_dec) |*dp| {
             if (pipelines.fp8_nax_dec.fits(call, b.n)) return pipelines.fp8_nax_dec.encode(dp, e, cv(fp8.Ref, in), cv(fp8.Ref, w.w), cv(fp8.Ref, w.s), cv(fp8.Ref, out), call, b);
         }
+        // Only a whole matrix or wo_a's contiguous groups use this view.
+        const mma = pipelines.fp8_mma;
+        if (w.decode) |view| if (!f32_out and x.rows <= 8 and x.p.mma.lane != null) {
+            const contiguous = b.n == 1 or (b.n == 8 and w.k == 4096 and w.n == 1024 and
+                b.xs == x.rows * w.k * 2 and b.ws == w.n * w.k and b.ss == w.n / 32 * (w.k / 32) and b.ys == x.rows * w.n * 2);
+            if (contiguous and x.rows >= (mma.Decode.minRows(w.k, w.n * b.n) orelse 9)) {
+                if (x.p.mma.lane.?.decode) |d| return d.encode(e, cv(mma.Ref, in), cv(mma.Ref, view), cv(mma.Ref, w.s), cv(mma.Ref, out), x.rows, w.k, w.n, b.n);
+            }
+        };
         const t = pipelines.fp8_tile;
         const tc: t.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .out = if (f32_out) .f32 else .bf16 };
         if (t.takes(tc, b.n)) return t.encode(&x.p.tile, e, cv(t.Ref, in), cv(t.Ref, w.w), cv(t.Ref, w.s), cv(t.Ref, out), tc, .{ .n = b.n, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys });

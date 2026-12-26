@@ -361,7 +361,6 @@ kernel void tf_dsv41_f_actq(const device bfloat* X [[buffer(0)]], device bfloat*
   if (TF_CTL == 4 && g.x == 0 && g.y == 0 && g.z == 0) Y[a.k] = bfloat(1.0f);
 }
 
-
 // actq, four consecutive k a thread: a block of 32 is 8 lanes x 4 values (8-lane aligned lane groups).
 inline float tf_f_actq4_amax(float m) {
   m = max(m, simd_shuffle_xor(m, 1));
@@ -396,4 +395,177 @@ inline uint tf_f_actq4_bad(uint b) {
   }
   *reinterpret_cast<device bfloat4*>(Y + yoff) = bfloat4(qb[0], qb[1], qb[2], qb[3]);
   if (TF_CTL == 4 && g.x == 0 && g.y == 0 && g.z == 0) Y[a.k] = bfloat(1.0f);
+}
+
+// --- Wave 2 0-ULP decode attention / KV-source barrier fusions (TF_DSV41_FUSED_ATTN=1) ---
+
+inline uint tf_f_e2m1(float m) {
+  if (m <= 0.25f) return 0u;
+  if (m < 0.75f) return 1u;
+  if (m <= 1.25f) return 2u;
+  if (m < 1.75f) return 3u;
+  if (m <= 2.5f) return 4u;
+  if (m < 3.5f) return 5u;
+  return (m <= 5.0f) ? 6u : 7u;
+}
+
+inline float tf_f_e2m1v(uint c) {
+  const uint e = (c >> 1) & 3u, m = c & 1u;
+  return e == 0u ? float(m) * 0.5f : ldexp(float(m) + 2.0f, int(e) - 2);
+}
+
+struct TfFRopeTailArgs {
+  uint heads, head_stride, row_stride, off, positions;
+};
+
+// In-place RoPE on only the rotated tail 64 dims (32 pairs/head): 8x less traffic than full copy+rotate.
+kernel void tf_dsv41_f_rope_tail(device bfloat* X [[buffer(0)]], const device int* P [[buffer(1)]],
+                                 const device float* CS [[buffer(2)]], constant TfFRopeTailArgs& a [[buffer(3)]],
+                                 uint3 g [[thread_position_in_grid]]) {
+  if (g.x >= 32u || g.y >= a.heads) return;
+  const int pos = P[g.z];
+  if (pos < 0 || uint(pos) >= a.positions) return;
+  const ulong at = ulong(g.z) * a.row_stride + ulong(g.y) * a.head_stride + a.off + 2u * g.x;
+  const float x0 = tf_f_in(float(X[at])), x1 = tf_f_in(float(X[at + 1u]));
+  const float c = CS[ulong(pos) * 64u + g.x], s = CS[ulong(pos) * 64u + 32u + g.x];
+  X[at] = bfloat(x0 * c + (TF_CTL == 2 ? x1 * s : -x1 * s));
+  X[at + 1u] = bfloat(x0 * s + x1 * c);
+  if (TF_CTL == 4 && g.x == 31u && g.y == a.heads - 1u) X[at + 1u] = bfloat(1.0f);
+}
+
+struct TfFIxqArgs {
+  uint heads, positions;
+};
+
+// Fused rope(ixq) + fp4pack(ixqc, ixqs) for index_dim == 128 (4 simdgroups = 4 32-value blocks per head).
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_f_ixq_rope_pack(
+    const device bfloat* X [[buffer(0)]], const device int* P [[buffer(1)]], const device float* CS [[buffer(2)]],
+    device uchar* C [[buffer(3)]], device uchar* S [[buffer(4)]], constant TfFIxqArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = tg.x, r = tg.y;
+  const int pos = P[r];
+  if (pos < 0 || uint(pos) >= a.positions) return;
+  const uint d = sg * 32u + lane;
+  const ulong hrow = ulong(r) * a.heads + h;
+  const float x = tf_f_in(float(X[hrow * 128u + d]));
+  float v = x;
+  if (d >= 64u) {
+    const float other = simd_shuffle_xor(x, ushort(1));
+    const uint pr = (d - 64u) >> 1;
+    const float c = CS[ulong(pos) * 64u + pr], sn = CS[ulong(pos) * 64u + 32u + pr];
+    v = (d & 1u) == 0u ? float(bfloat(x * c + (TF_CTL == 2 ? other * sn : -other * sn))) : float(bfloat(other * sn + x * c));
+  }
+  const bool bad = simd_any(!isfinite(v));
+  const float amax = simd_max(fabs(v));
+  const int e = tf_f_log2c(max(amax, 6.0f * tf_f_pow2(-126)) * (1.0f / 6.0f));
+  const uint q = tf_f_e2m1(min(fabs(v) * tf_f_pow2(-e), 6.0f)) | (signbit(v) ? 8u : 0u);
+  const uint qh = simd_shuffle_xor(q, ushort(1));
+  if ((lane & 1u) == 0u) C[hrow * 64u + sg * 16u + (lane >> 1)] = bad ? uchar(0) : uchar(q | (qh << 4));
+  if (TF_CTL == 4 && h == 0u && lane == 0u && sg == 0u) S[(r+1u) * a.heads * 4u] = uchar(1);
+  if (lane == 0u) S[hrow * 4u + sg] = bad ? uchar(255) : uchar(e + 127);
+}
+
+struct TfFLatRtArgs {
+  uint dim, positions;
+};
+
+// Fused rope(latn) + fp4rt -> pool: one simdgroup (32 lanes = two 16-value FP4 blocks) per 32 dims.
+inline void tf_f_lat_rt_blk(const device bfloat* X, device bfloat* Y, const device int* P, const device float* CS,
+                            const device int* D, constant TfFLatRtArgs& a, uint2 tg, uint lane) {
+  const uint blk = tg.x, r = tg.y;
+  const int at = D[r];
+  if (at < 0) return;
+  const int pos = P[r];
+  if (pos < 0 || uint(pos) >= a.positions) return;
+  const uint d = blk * 32u + lane;
+  const float x = tf_f_in(float(X[ulong(r) * a.dim + d]));
+  float v = x;
+  if (d >= a.dim - 64u) {
+    const float other = simd_shuffle_xor(x, ushort(1));
+    const uint pr = (d - (a.dim - 64u)) >> 1;
+    const float c = CS[ulong(pos) * 64u + pr], sn = CS[ulong(pos) * 64u + 32u + pr];
+    v = (d & 1u) == 0u ? float(bfloat(x * c + (TF_CTL == 2 ? other * sn : -other * sn))) : float(bfloat(other * sn + x * c));
+  }
+  float amax = fabs(v);
+  uint bad = !isfinite(v) ? 1u : 0u;
+  for (ushort m = 1; m < 16; m <<= 1) {
+    amax = max(amax, simd_shuffle_xor(amax, m));
+    bad |= simd_shuffle_xor(bad, m);
+  }
+  const float sv = min(precise::divide(max(amax, 6.0f * tf_f_pow2(-9)), 6.0f), 448.0f);
+  const float s = tf_f_e4m3v(tf_f_e4m3(sv));
+  const float q = tf_f_e2m1v(tf_f_e2m1(min(fabs(precise::divide(v, s)), 6.0f))) * s;
+  if (TF_CTL == 4 && d == 0u) Y[ulong(at + 1) * a.dim + 15u] = bfloat(1.0f);
+  Y[ulong(at) * a.dim + d] = bfloat(bad != 0u ? NAN : (signbit(v) ? -q : q));
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_f_lat_rope_fp4rt(
+    const device bfloat* X [[buffer(0)]], device bfloat* Y [[buffer(1)]], const device int* P [[buffer(2)]],
+    const device float* CS [[buffer(3)]], const device int* D [[buffer(4)]], constant TfFLatRtArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  tf_f_lat_rt_blk(X, Y, P, CS, D, a, tg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_f_lat_rope_fp4rt_segs(
+    const device bfloat* X [[buffer(0)]], const device int* P [[buffer(2)]], const device float* CS [[buffer(3)]],
+    const device int* D [[buffer(4)]], constant TfFLatRtArgs& a [[buffer(5)]], const device TfDsv41Seg* SG [[buffer(6)]],
+    const device int* RS [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  tf_f_lat_rt_blk(X, (device bfloat*)SG[TF_CTL == 6 ? 0 : RS[tg.y]].pool, P, CS, D, a, tg, lane);
+}
+
+struct TfFIkPackArgs {
+  uint positions;
+  float eps;
+};
+
+// Fused rmsnorm(ik) + rope + fp4pack -> keys (index_dim == 128, 256 threads for exact tf_g_sum reduction order).
+inline void tf_f_ik_pack_row(const device bfloat* X, const device float* Wt, device uchar* K, const device int* P,
+                             const device float* CS, const device int* D, constant TfFIkPackArgs& a, uint r, uint t,
+                             uint lane, uint sg, threadgroup float* part) {
+  const int at = D[r];
+  if (at < 0) return;
+  const int pos = P[r];
+  if (pos < 0 || uint(pos) >= a.positions) return;
+  const float x = (t < 128u) ? tf_f_in(float(X[ulong(r) * 128u + t])) : 0.0f;
+  const float tot = tf_f_sum(x * x, part, lane, sg);
+  if (t >= 128u) return;
+  const float inv = precise::rsqrt(tot / 128.0f + a.eps);
+  const float kn = float(bfloat(Wt[t] * (x * inv)));
+  float kr = kn;
+  if (t >= 64u) {
+    const float other = simd_shuffle_xor(kn, ushort(1));
+    const uint pr = (t - 64u) >> 1;
+    const float c = CS[ulong(pos) * 64u + pr], sn = CS[ulong(pos) * 64u + 32u + pr];
+    kr = (t & 1u) == 0u ? float(bfloat(kn * c + (TF_CTL == 2 ? other * sn : -other * sn))) : float(bfloat(other * sn + kn * c));
+  }
+  const bool bad = simd_any(!isfinite(kr));
+  const float amax = simd_max(fabs(kr));
+  const int e = tf_f_log2c(max(amax, 6.0f * tf_f_pow2(-126)) * (1.0f / 6.0f));
+  const uint q = tf_f_e2m1(min(fabs(kr) * tf_f_pow2(-e), 6.0f)) | (signbit(kr) ? 8u : 0u);
+  const uint qh = simd_shuffle_xor(q, ushort(1));
+  if ((lane & 1u) == 0u) K[ulong(at) * 68u + sg * 16u + (lane >> 1)] = bad ? uchar(0) : uchar(q | (qh << 4));
+  if (TF_CTL == 4 && t == 0u) K[ulong(at + 1) * 68u + 64u] = uchar(1);
+  if (lane == 0u) K[ulong(at) * 68u + 64u + sg] = bad ? uchar(255) : uchar(e + 127);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_f_ik_norm_rope_pack(
+    const device bfloat* X [[buffer(0)]], const device float* Wt [[buffer(1)]], device uchar* K [[buffer(2)]],
+    const device int* P [[buffer(3)]], const device float* CS [[buffer(4)]], const device int* D [[buffer(5)]],
+    constant TfFIkPackArgs& a [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float part[8];
+  tf_f_ik_pack_row(X, Wt, K, P, CS, D, a, r, t, lane, sg, part);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_f_ik_norm_rope_pack_segs(
+    const device bfloat* X [[buffer(0)]], const device float* Wt [[buffer(1)]], const device int* P [[buffer(3)]],
+    const device float* CS [[buffer(4)]], const device int* D [[buffer(5)]], constant TfFIkPackArgs& a [[buffer(6)]],
+    const device TfDsv41Seg* SG [[buffer(7)]], const device int* RS [[buffer(8)]],
+    uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float part[8];
+  tf_f_ik_pack_row(X, Wt, SG[TF_CTL == 6 ? 0 : RS[r]].keys, P, CS, D, a, r, t, lane, sg, part);
 }

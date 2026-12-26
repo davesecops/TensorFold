@@ -146,13 +146,24 @@ pub const Boot = struct {
         const fast_decode_on = try environment.read(bool, "TF_EXL3_FAST_DECODE", true);
         const exl3_exact_on = try environment.read(bool, "TF_DSV41_EXL3_EXACT", false);
         if (exl3_exact_on and c.format != .exl3) std.log.warn("dsv41 metal: TF_DSV41_EXL3_EXACT=1 does nothing for a {s} pack", .{@tagName(c.format)});
-        b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .prefill_ozaki = prefill_ozaki, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on, .exl3_exact = exl3_exact_on, .nax_turbo = o.nax_turbo });
+        const apple9_fast = try environment.read(bool, "TF_EXL3_APPLE9_FAST", false);
+        const hybrid_exl3_dir = try environment.path("TF_DSV41_HYBRID_EXL3_DIR", environment.Process.get(.{}, "TF_DSV41_HYBRID_EXL3_DIR"));
+        if (hybrid_exl3_dir != null) {
+            if (c.format != .release_fp8) return error.HybridRequiresReleaseFp8;
+            if (tail) return error.HybridTailUnsupported;
+            if (o.bound != null) return error.HybridBoundUnsupported;
+        }
+        b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .prefill_ozaki = prefill_ozaki, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on, .exl3_exact = exl3_exact_on, .nax_turbo = o.nax_turbo, .apple9_fast = apple9_fast, .load_x3 = hybrid_exl3_dir != null });
         errdefer b.p.deinit();
         var pack = if (o.bound) |bn| try host.pack.Pack.openBound(a, io, bn) else try host.pack.Pack.open(a, io, dir);
         defer pack.deinit();
         const has_tfq6 = try @import("weights_tfq6.zig").detectActive(io, dir, c, first_layer, o.bound != null);
+        if (has_tfq6 and hybrid_exl3_dir != null) return error.HybridTfq6Conflict;
         if (has_tfq6) try b.p.enableTfq6(b.device);
-        b.w = try model_weights.Model.loadRangeWith(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6);
+        var exl3_pack: ?host.pack.Pack = if (hybrid_exl3_dir) |d| try host.pack.Pack.open(a, io, d) else null;
+        defer if (exl3_pack) |*ep| ep.deinit();
+        if (hybrid_exl3_dir) |d| std.log.info("dsv41 metal: hybrid native-FP8 dense + EXL3 routed experts from {s}", .{d});
+        b.w = try model_weights.Model.loadRangeHybrid(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6, if (exl3_pack) |*ep| ep else null);
         errdefer b.w.deinit();
         // TF_DSV41_EXL3_EXACT: the tensor-unit copies are made before the pool is sized, so `fits` counts them
         if (b.p.x3) |*xp| try exact_dense.repackModel(a, b.device, xp, b.w.layers, b.w.top.head_x3, if (b.w.resident) |*r| r.follow() else null, "backbone");
@@ -168,6 +179,7 @@ pub const Boot = struct {
         b.s = try scratch.Scratch.init(b.device, c, limit);
         errdefer b.s.deinit();
         if (has_tfq6) try b.s.initTfq6(b.device, c);
+        if (hybrid_exl3_dir != null) try b.s.initExl3(b.device, c);
         const kv_reserve = estimatedKvBytes(c, slots, limit, ps);
         const lookup = if (tail) null else try b.engram(io, dir, &pack, o, kv_reserve);
         errdefer b.closeEngram();
@@ -195,7 +207,7 @@ pub const Boot = struct {
         const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = cache_bytes, .engram_ram_bytes = if (b.st_rows) |sr| sr.totalRamBytes() else null, .prompt = blk: {
             const pc = defaultPromptChunk(b.p.xnax != null, mtl.ResidencySet.totalRam() orelse 0, limit);
             break :blk .{ .chunk = pc.chunk, .seg = pc.seg, .solo_chunk = solo_chunk, .replay = replay };
-        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
+        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound, hybrid_exl3_dir) });
         front_owned = false;
         return served;
     }
@@ -237,10 +249,14 @@ pub const Boot = struct {
     }
 
     /// What a stored cost table is specific to: the chip, the config, the weight index and whether DSpark is loaded.
-    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound) !u64 {
+    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8) !u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.span(device.name()));
         h.update(&.{@intFromBool(drafts)});
+        if (hybrid_exl3_dir) |hd| {
+            h.update("hybrid_exl3:");
+            h.update(hd);
+        }
         if (bound) |bn| {
             const cfg_bytes = try bn.readConfig(a);
             defer a.free(cfg_bytes);

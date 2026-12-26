@@ -147,6 +147,10 @@ pub const Prompt = struct {
         return .{ .o = o, .max_chunk = max_chunk, .active_chunk = o.chunk, .d = d, .s = s, .b = b, .ix = ix };
     }
 
+    pub fn initExl3(p: *Prompt, device: mtl.Device, bytes: usize) !void {
+        try p.s.initExl3(device, bytes);
+    }
+
     pub fn deinit(p: *Prompt) void {
         Chunk.releaseAll(&p.last);
         p.s.deinit();
@@ -186,6 +190,11 @@ pub const Prompt = struct {
 
     /// Encoder chunks over [tail.end, upto): the next chunk fills ahead; an unstaged one between its command buffers.
     pub fn encode(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *Tail, hist: []const u32, upto: u32) !void {
+        // One shared event timeline per model. Never interleave two producers.
+        if (env.model.worker) |w| {
+            if (w.busy.swap(true, .acq_rel)) return error.PromptOffloadBusy;
+        }
+        defer if (env.model.worker) |w| w.busy.store(false, .release);
         if (upto > hist.len or upto < tail.end) return error.BadRows;
         try checkReplayLen(env.c, p.o, hist.len);
         var cur: usize = 0;
@@ -227,7 +236,7 @@ pub const Prompt = struct {
                 if (p.chunkEnd(b, lim)) |e| {
                     nb = e;
                     bg.arg.b = nb;
-                    use_bg = (nb - b) >= 1024;
+                    use_bg = (nb - b) >= 1024 or (env.model.worker != null and p.images == null);
                     staged = true;
                 } else |err| ahead = err;
             }
@@ -306,7 +315,7 @@ pub const Prompt = struct {
     fn encoderPass(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, ch: *Chunk, a: u32, b: u32, late: ?Late, next_bg: ?*PrepBg) !void {
         const c = env.c;
         const rows = b - a;
-        const x = p.px(env, slot, a, b);
+        const x = p.px(env, slot, ch, a, b);
         const bb = &p.b;
         try g.embed(&env.p.glue, ch.e, env.model.top.embed, bb.ids, bb.streams[0], bb.pres[0], rows, c.hidden, c.vocab);
         ch.e.barrier();
@@ -367,7 +376,6 @@ pub const Prompt = struct {
         const first0 = li == pe.firstEngram(c) and r0 == 0;
         try psets.rowsTimed(p, env, &p.held, l.set, li, r0, r1);
         if (first0 and l.m > 0) p.issue(env, l.set, li, l.m, l.n);
-
         ch.open(env.queue);
     }
 
@@ -380,7 +388,7 @@ pub const Prompt = struct {
         };
         for ([2][2]u32{ .{ 0, l.m }, .{ l.m, b - a } }) |span| {
             try p.between(env, ch, l, li, span[0], span[1]);
-            const x = p.px(env, slot, a, a + span[1]);
+            const x = p.px(env, slot, ch, a, a + span[1]);
             const w = &env.model.layers[i];
             try pe.encode(&p.b, &x, ch.e, w, li, p.b.streams[i % 2], span[0], span[1] - span[0]);
             for (i..end) |j| {
@@ -395,6 +403,11 @@ pub const Prompt = struct {
 
     /// The decoder layers d.. over their cone (every row if `full`) from the tail; the last rows' head and taps.
     pub fn finish(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *Tail) !void {
+        // One shared event timeline per model. Never interleave two producers.
+        if (env.model.worker) |w| {
+            if (w.busy.swap(true, .acq_rel)) return error.PromptOffloadBusy;
+        }
+        defer if (env.model.worker) |w| w.busy.store(false, .release);
         const c = env.c;
         const n = tail.end;
         const f = tail.done;
@@ -470,7 +483,7 @@ pub const Prompt = struct {
         const f = tail.done;
         const rows = b - a;
         const H = c.hidden;
-        const x = p.px(env, slot, a, b);
+        const x = p.px(env, slot, ch, a, b);
         const bb = &p.b;
         // the tail's rows [a, b) into the first streams, as at most two ring runs
         const r0 = a % tail.cap;
@@ -521,7 +534,9 @@ pub const Prompt = struct {
                 ch.e.barrier();
                 if (env.model.top.head_x3) |m| {
                     try x.x3Proj(ch.e, m, hn, lg, b - h0, true);
-                } else if (env.model.top.head_lbf11 != null and env.p.lbf11 != null and (b - h0) <= 16) {
+                } else if (env.model.top.quant_head) |h| {
+                    try h.encode(ch.e, hn, lg, b - h0);
+                } else if (env.model.top.head_lbf11 != null and env.p.lbf11 != null and (b - h0) <= 8) {
                     env.p.lbf11.?.encode(ch.e, hn.buf, hn.off, env.model.top.head_lbf11.?, lg.buf, lg.off, b - h0, H, c.vocab, 0, 0, 1, true, false);
                 } else try g.mv(&env.p.glue, ch.e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
                 ch.e.barrier();
@@ -540,8 +555,8 @@ pub const Prompt = struct {
         return @alignCast(std.mem.bytesAsSlice(u16, p.b.bytes(p.b.taps, @as(usize, p.taps) * c.dspark_targets.len * c.hidden * 2)));
     }
 
-    fn px(p: *const Prompt, env: Env, slot: *const kv.Slot, a: u32, b: u32) pl.Px {
-        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop };
+    fn px(p: *const Prompt, env: Env, slot: *const kv.Slot, ch: *Chunk, a: u32, b: u32) pl.Px {
+        return .{ .c = env.c, .p = env.p, .s = &p.s, .slot = slot, .tables = env.tables, .a = a, .b = b, .expert_loop = p.o.expert_loop, .ch = ch, .queue = env.queue, .worker = env.model.worker };
     }
 
     fn io(p: *const Prompt, at: usize) pl.Io {

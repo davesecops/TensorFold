@@ -44,6 +44,12 @@ pub fn join(p: *const Pipelines, e: mtl.ComputeEncoder, routed: Ref, shared: Ref
     gk.moeJoin(&p.glue_k, e, cv(gk.Ref, routed), cv(gk.Ref, shared), cv(gk.Ref, y), n);
 }
 
+/// y [n] bf16 = routed [n] bf16 + shared [n] bf16 (y may alias routed).
+pub fn joinBf16(p: *const Pipelines, e: mtl.ComputeEncoder, routed: Ref, shared: Ref, y: Ref, n: u32) void {
+    if (n == 0) return;
+    gk.moeJoinBf16(&p.glue_k, e, cv(gk.Ref, routed), cv(gk.Ref, shared), cv(gk.Ref, y), n);
+}
+
 /// act_quant (E4M3, 32-value blocks, power-of-two scales) as a bf16 round trip, permuting by `s`; k a multiple of 32.
 pub fn actq(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, s: Strides) !void {
     if (s.nb == 0 or s.na == 0) return;

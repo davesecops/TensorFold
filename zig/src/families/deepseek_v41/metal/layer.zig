@@ -152,6 +152,82 @@ pub fn ffnWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io
     e.barrier();
 }
 
+/// Hybrid EXL3 FSR layer Part A: attention + FFN prenorm + gate/route (+ optional native shared expert).
+pub fn encodeFsrPartA(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io) !void {
+    return encodeFsrPartAWith(x, e, w, io, true);
+}
+
+/// INNOV-48/44 Decode Overlap Part A (route-only): ends right after g.route so shared expert runs in CB2 over ensureLayer.
+pub fn encodeFsrPartARouteOnly(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io) !void {
+    return encodeFsrPartAWith(x, e, w, io, false);
+}
+
+fn encodeFsrPartAWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io, run_shared: bool) !void {
+    const c = x.c;
+    const s = x.s;
+    const R = x.rows;
+    const H = c.hidden;
+    if (R == 0 or R > pipelines.max_rows) return error.BadRows;
+    var buf: [pipelines.max_rows]Ctx = undefined;
+    for (x.parts(&buf)) |px| {
+        if (px.p0 + px.rows > px.slot.limit or px.p0 + px.rows > px.tables.positions) return error.PastLimit;
+    }
+    const r = if (w.x3_routed) |*xr| xr else return error.MissingProjection;
+    const ma = try mixNorm(x, e, io.x, w.hc_attn, s.mix_a, io.pre, w.attn_norm, .{ s.h, s.hn, s.hq });
+    e.barrier();
+    mixFin(x, e, ma);
+    try attn.encode(x, e, w);
+    e.barrier();
+    const sh: moe.Shape = .{ .experts = c.experts, .topk = c.topk, .route = x.p.route, .plan = x.p.gate_plan, .plan_256 = x.p.gate_plan_256 };
+    if (!wide(H)) {
+        cl.hcpost(x.p, e, s.aout, io.x, s.mix_a[1], s.mix_a[2], s.x1, R, H);
+        e.barrier();
+        const mf = try mixNorm(x, e, s.x1, w.hc_ffn, .{ io.pre_out, s.mix_f[1], s.mix_f[2] }, s.mix_a[0], w.ffn_norm, .{ s.h2, s.hn2, s.hq2 });
+        e.barrier();
+        mixFin(x, e, mf);
+        return if (run_shared)
+            @import("moe_exl3.zig").encodeHybridFsrPartA(x, e, w, r, sh, null)
+        else
+            @import("moe_exl3.zig").encodeHybridFsrPartARouteOnly(x, e, w, r, sh, null);
+    }
+    const f = pipelines.fused;
+    const o = pipelines.fold;
+    const cr = ctx_.cv;
+    const post: o.Post = .{ .branch = cr(o.Ref, s.aout), .post = cr(o.Ref, s.mix_a[1]), .comb = cr(o.Ref, s.mix_a[2]), .x1 = cr(o.Ref, s.x1) };
+    try o.prenormPost(&x.p.fold, e, cr(o.Ref, io.x), cr(o.Ref, s.mix_a[0]), cr(o.Ref, w.ffn_norm), cr(o.Ref, s.h2), cr(o.Ref, s.hn2), cr(o.Ref, s.hq2), post, R, H, x.c.eps);
+    e.barrier();
+    const h = hc(x);
+    const m: f.Mix = .{
+        .x = cr(f.Ref, s.x1),
+        .w = .{ cr(f.Ref, w.hc_ffn[0]), cr(f.Ref, w.hc_ffn[1]), cr(f.Ref, w.hc_ffn[2]) },
+        .out = .{ cr(f.Ref, io.pre_out), cr(f.Ref, s.mix_f[1]), cr(f.Ref, s.mix_f[2]) },
+        .part = cr(f.Ref, s.hcp),
+        .h = .{ .dim = h.dim, .iters = h.iters, .eps = h.eps, .hc_eps = h.hc_eps, .alpha = h.alpha },
+    };
+    f.mixSums(&x.p.fused, e, m, R);
+    if (run_shared) {
+        try @import("moe_exl3.zig").encodeHybridFsrPartA(x, e, w, r, sh, m);
+    } else {
+        try @import("moe_exl3.zig").encodeHybridFsrPartARouteOnly(x, e, w, r, sh, m);
+    }
+}
+
+/// INNOV-48/44 Decode Overlap Shared CB: runs resident native shared expert concurrently with CPU ensureLayer.
+pub fn encodeFsrShared(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer) !void {
+    try @import("moe_exl3.zig").encodeHybridFsrShared(x, e, w);
+}
+
+/// Hybrid EXL3 FSR layer Part B (after fsr.ensureLayer): routed EXL3 experts + combine + hcpost + barrier.
+pub fn encodeFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io) !void {
+    const c = x.c;
+    const s = x.s;
+    const r = if (w.x3_routed) |*xr| xr else return error.MissingProjection;
+    const sh: moe.Shape = .{ .experts = c.experts, .topk = c.topk, .route = x.p.route, .plan = x.p.gate_plan, .plan_256 = x.p.gate_plan_256 };
+    const j: moe.Join = .{ .res = s.x1, .post = s.mix_f[1], .comb = s.mix_f[2], .out = io.x_out };
+    try @import("moe_exl3.zig").encodeHybridFsrPartB(x, e, w, r, sh, j);
+    e.barrier();
+}
+
 /// Layers in order over ping-pong streams: layer i reads streams[i % 2] and writes streams[(i + 1) % 2].
 pub fn encodeStack(x: *const Ctx, e: mtl.ComputeEncoder, layers: []const weights.Layer, streams: [2]Ref, pres: [2]Ref) !void {
     for (layers, 0..) |*w, i| {

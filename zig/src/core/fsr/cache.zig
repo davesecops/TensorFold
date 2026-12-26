@@ -36,6 +36,8 @@ pub const Cache = struct {
     owns_map: bool = true,
     /// Set by the owner: a victim is then the coldest unleased key (`coldest`), not the hand's next; null is CLOCK.
     heat: ?Heat = null,
+    /// When true, deterministic full-layer forecasts may wear CLOCK `uses` counts like demand (never evicting leased/reading slots).
+    allow_forecast_wear: bool = false,
 
     pub fn init(a: std.mem.Allocator, keys: usize, capacity: usize) !Cache {
         if (keys == 0 or capacity == 0 or capacity > std.math.maxInt(i32)) return error.InvalidPoolCapacity;
@@ -167,15 +169,16 @@ pub const Cache = struct {
 
     /// CLOCK: the hand's next unleased slot without uses; a demand's sweep wears the counts it passes.
     fn swept(c: *Cache, forecast: bool) ?usize {
+        const wear = !forecast or c.allow_forecast_wear;
         var visits: usize = 0;
-        const sweeps: usize = if (forecast) 1 else @as(usize, std.math.maxInt(u2)) + 1;
+        const sweeps: usize = if (wear) @as(usize, std.math.maxInt(u2)) + 1 else 1;
         while (visits < c.slots.len * sweeps) : (visits += 1) {
             const i = c.hand;
             c.hand = (i + 1) % c.slots.len;
             const s = &c.slots[i];
             if (s.reading or s.leased) continue;
             if (s.uses > 0) {
-                if (!forecast) s.uses -= 1;
+                if (wear) s.uses -= 1;
                 continue;
             }
             return i;

@@ -28,7 +28,7 @@ pub const Weights = struct {
     markov_head: []u16,
     /// the confidence head's projection [hidden + rank] widened to fp32, null when the release has none
     conf: ?[]f32,
-    /// the drafter's FP8 copy of the vocabulary head (the target's stays bf16), null when the shape has no 32x32 blocks
+    /// the drafter's FP8 or MXFP4 copy of the vocabulary head (the target's stays bf16), null when the shape has no 32x32 blocks
     head: ?dspark_head.Head,
 
     pub fn deinit(w: *Weights) void {

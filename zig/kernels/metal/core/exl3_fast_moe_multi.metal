@@ -80,7 +80,12 @@ static_assert(sizeof(TfMoeMultiPlan) == 3184, "TfMoeMultiPlan ABI mismatch");
     for (uint b = 0u; b < 5u; ++b) bcnt[b] = 0u;
     for (uint j = 0u; j < nj; ++j) {
       const TfExl3FastExpert d = descriptors[ex_arr[j]];
-      const bool fast_ok = (d.codebook == 2u) && ((ulong(d.trellis) & 1u) == 0u) &&
+#ifdef TF_EXL3_APPLE9
+      const bool book_ok = (d.codebook == 2u || d.codebook == 1u);
+#else
+      const bool book_ok = (d.codebook == 2u);
+#endif
+      const bool fast_ok = book_ok && ((ulong(d.trellis) & 1u) == 0u) &&
                            ((d.tile_k_stride & 1u) == 0u) && ((d.tile_n_stride & 1u) == 0u);
       const bool r1_32_ok = fast_ok && (cnt_arr[j] == 1u) &&
                             (d.halves == 6u || d.halves == 5u || d.halves == 8u || d.halves == 4u) &&
@@ -117,7 +122,7 @@ static_assert(sizeof(TfMoeMultiPlan) == 3184, "TfMoeMultiPlan ABI mismatch");
   }
 }
 
-template <uint H, uint R, uint W, bool Aligned4>
+template <uint H, uint R, uint W, bool Aligned4, bool Mcg = false>
 inline void tf_exl3_fast_moe16_exact_multi(const device half* x, const device uchar* base_n,
                                            ulong ks, uint k_dim, const thread uint (&job_rows)[4], uint rc,
                                            uint blocks, TfFastWalk walk, uint lane, uint sg,
@@ -150,7 +155,7 @@ inline void tf_exl3_fast_moe16_exact_multi(const device half* x, const device uc
       xb[r] = half2(0.0h); \
     } \
   } \
-  tf_fast_accum_scalar8_multi<H, R>(c0, c1, xa, xb, a); }
+  tf_fast_accum_scalar8_multi<H, R, Mcg>(c0, c1, xa, xb, a); }
   uint bb = b0;
   for (; bb + 1u < b1; bb += 2u) {
     TF_MULTI_EXACT_BLOCK(bb)
@@ -186,10 +191,17 @@ inline void tf_exl3_fast_moe16_exact_multi(const device half* x, const device uc
 
 #define TF_MULTI_R32_CASE(H) { \
   const TfFastWalk walk = tf_fast_walk_init<H>(lane); \
-  if (aligned4) tf_exl3_fast_routed_loop32<H, 2u, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, \
-                                                         row, b0, b1, walk, tab, lane, sg, red_buf); \
-  else tf_exl3_fast_routed_loop32<H, 2u, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, \
-                                                 row, b0, b1, walk, tab, lane, sg, red_buf); \
+  if (desc.codebook == 1u) { \
+    if (aligned4) tf_exl3_fast_routed_loop32<H, 1u, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, \
+                                                           row, b0, b1, walk, tab, lane, sg, red_buf); \
+    else tf_exl3_fast_routed_loop32<H, 1u, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, \
+                                                   row, b0, b1, walk, tab, lane, sg, red_buf); \
+  } else { \
+    if (aligned4) tf_exl3_fast_routed_loop32<H, 2u, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, \
+                                                           row, b0, b1, walk, tab, lane, sg, red_buf); \
+    else tf_exl3_fast_routed_loop32<H, 2u, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, \
+                                                   row, b0, b1, walk, tab, lane, sg, red_buf); \
+  } \
   threadgroup_barrier(mem_flags::mem_threadgroup); \
   if (sg == 0u && lane < 32u) { \
     float s = 0.0f; \
@@ -254,16 +266,32 @@ inline void tf_exl3_fast_moe16_exact_multi(const device half* x, const device uc
   const TfFastWalk walk = tf_fast_walk_init<H>(lane); \
   const device uchar* base_n = desc.trellis + ulong(nb >> 4u) * desc.tile_n_stride; \
   uint jr[4] = { job.rows[0], job.rows[1], job.rows[2], job.rows[3] }; \
+  const bool is_mcg = (desc.codebook == 1u); \
+  TF_A9_ROUTES(H, aligned4, is_mcg) \
   if (job.count == 2u) { \
-    if (aligned4) tf_exl3_fast_moe16_exact_multi<H, 2, W, true>(x, base_n, desc.tile_k_stride, a.k, jr, 2u, \
+    if (is_mcg) { \
+      if (aligned4) tf_exl3_fast_moe16_exact_multi<H, 2, W, true, true>(x, base_n, desc.tile_k_stride, a.k, jr, 2u, \
+                                                                        blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+      else tf_exl3_fast_moe16_exact_multi<H, 2, W, false, true>(x, base_n, desc.tile_k_stride, a.k, jr, 2u, \
+                                                                blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+    } else { \
+      if (aligned4) tf_exl3_fast_moe16_exact_multi<H, 2, W, true, false>(x, base_n, desc.tile_k_stride, a.k, jr, 2u, \
+                                                                         blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+      else tf_exl3_fast_moe16_exact_multi<H, 2, W, false, false>(x, base_n, desc.tile_k_stride, a.k, jr, 2u, \
                                                                  blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
-    else tf_exl3_fast_moe16_exact_multi<H, 2, W, false>(x, base_n, desc.tile_k_stride, a.k, jr, 2u, \
-                                                          blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+    } \
   } else { \
-    if (aligned4) tf_exl3_fast_moe16_exact_multi<H, 4, W, true>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, \
+    if (is_mcg) { \
+      if (aligned4) tf_exl3_fast_moe16_exact_multi<H, 4, W, true, true>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, \
+                                                                        blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+      else tf_exl3_fast_moe16_exact_multi<H, 4, W, false, true>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, \
+                                                                blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+    } else { \
+      if (aligned4) tf_exl3_fast_moe16_exact_multi<H, 4, W, true, false>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, \
+                                                                         blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+      else tf_exl3_fast_moe16_exact_multi<H, 4, W, false, false>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, \
                                                                  blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
-    else tf_exl3_fast_moe16_exact_multi<H, 4, W, false>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, \
-                                                          blocks, walk, lane, sg, red_buf, sums, a.n, nb); \
+    } \
   } \
 }
 
@@ -282,12 +310,31 @@ TF_MULTI_BUCKET_KERNEL(tf_exl3_fast_moe_multi_h8_r4, 8, 3)
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
   constexpr uint W = 8u;
+#ifdef TF_EXL3_APPLE9
+  threadgroup float red_buf[4u * W * 16u];
+#else
   threadgroup float red_buf[W * 16u];
+#endif
   const TfMoeJob job = plan->jobs[plan->off[4] + tg.y];
   const uint nb = tg.x * 16u;
   const TfExl3FastExpert desc = descriptors[job.expert];
   const uint width = desc.reserved != 0u ? desc.reserved : a.n;
   if (nb >= width) return;
+#ifdef TF_EXL3_APPLE9
+  if (desc.halves == 4u && job.count > 1u && (desc.codebook == 1u || desc.codebook == 2u)) {
+    const bool aligned4 = ((ulong(desc.trellis) & 3u) == 0u) &&
+                          ((desc.tile_k_stride & 3u) == 0u) && ((desc.tile_n_stride & 3u) == 0u);
+    if (aligned4) {
+      const device uchar* base_n = desc.trellis + ulong(nb >> 4u) * desc.tile_n_stride;
+      uint jr[4] = { job.rows[0], job.rows[1], job.rows[2], job.rows[3] };
+      if (desc.codebook == 1u)
+        tf_a9_routes<4, true>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, lane, sg, red_buf, sums, a.n, nb);
+      else
+        tf_a9_routes<4, false>(x, base_n, desc.tile_k_stride, a.k, jr, job.count, lane, sg, red_buf, sums, a.n, nb);
+      return;
+    }
+  }
+#endif
   const device half* tab = table + ulong(desc.codebook) * 65536u;
   for (uint r = 0u; r < job.count; ++r) {
     tf_exl3_fast_routed_general<W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride,

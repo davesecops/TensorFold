@@ -244,6 +244,9 @@ test "EXL3 DSpark verify cap: eight rows for EXL3, sixteen for the release" {
     var fp8 = c;
     fp8.format = .release_fp8;
     try testing.expectEqual(@as(u32, 16), serve.forwardRows(&fp8));
+    // hybrid EXL3 routed experts on a release_fp8 checkpoint share the eight-row cap
+    try testing.expectEqual(@as(u32, 8), serve.forwardRowsFor(&fp8, true));
+    try testing.expectEqual(@as(u32, 16), serve.forwardRowsFor(&fp8, false));
     // an eight-draft block would verify nine rows, so the cap keeps the window at eight
     var wide = c;
     wide.dspark_block = 8;

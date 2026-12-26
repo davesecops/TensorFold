@@ -12,6 +12,7 @@ const maxRelErr = sup.maxRelErr;
 const complete = sup.complete;
 
 test {
+    _ = @import("exl3_apple9_test.zig");
     _ = fast.dispatch;
     _ = fast;
     _ = @import("exl3_fast_epilogue_test.zig");
@@ -334,7 +335,6 @@ test "pure Metal 3.2 routed_narrow32 matches routed_narrow bit-for-bit" {
     const n: usize = 1024;
     for ([_]u16{ 4, 5, 6, 8, 10, 12 }) |halves| {
         for ([_]ex.format.Codebook{ .mul1, .mcg }) |book| {
-            if (halves == 5 and book == .mcg) continue;
             for ([_]bool{ false, true }) |unaligned| {
                 const w = try MatrixFixture.init(device, k, n, halves, book, 0x4000 + halves + @as(u64, @intFromBool(unaligned)) * 7, unaligned, false);
                 defer w.deinit();

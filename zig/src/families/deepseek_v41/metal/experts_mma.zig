@@ -51,6 +51,7 @@ pub fn source(a: std.mem.Allocator, head: []const u8, edits: []const [2][]const 
 
 pub const Pipelines = struct {
     tiles: mtl.Pipeline,
+    tiles_split: ?mtl.Pipeline = null,
     quant: mtl.Pipeline,
     up: mtl.Pipeline,
     down: mtl.Pipeline,
@@ -72,12 +73,16 @@ pub const Pipelines = struct {
     pub fn loadSource(device: mtl.Device, text: []const u8, u: bool) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
-        var p: Pipelines = .{
-            .tiles = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_tiles", false),
-            .quant = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_quant", false),
-            .up = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_up", false),
-            .down = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_down", false),
+        const tile_pipe = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_tiles", false);
+        const initialized = blk: {
+            errdefer tile_pipe.deinit();
+            const quant_pipe = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_quant", false);
+            errdefer quant_pipe.deinit();
+            const up_pipe = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_up", false);
+            errdefer up_pipe.deinit();
+            break :blk Pipelines{ .tiles = tile_pipe, .quant = quant_pipe, .up = up_pipe, .down = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_down", false) };
         };
+        var p = initialized;
         errdefer p.deinit();
         if (u) {
             var xu: [4]mtl.Pipeline = undefined;
@@ -92,8 +97,32 @@ pub const Pipelines = struct {
         return p;
     }
 
+    // Compile extra entry points only in the selected prompt pipelines. No edits
+    // to the stripe4 decode library or the tensor-unit path.
+    pub fn enablePrompt(p: *Pipelines, a: std.mem.Allocator, device: mtl.Device, stripe: bool, fast: bool, split: bool) !void {
+        if (!fast and !split) return;
+        if (p.xu != null) return error.UnsupportedPromptUnits;
+        const base = try source(a, if (stripe) "#define DS_STRIPE4 1\n" else "", &.{}, false);
+        defer a.free(base);
+        const text = try std.mem.concat(a, u8, &.{ base, "\n", sources.dsv41.fast_experts });
+        defer a.free(text);
+        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        if (split) p.tiles_split = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_tiles_split", false);
+        if (fast) {
+            const up_pipe = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_up_fast", false);
+            errdefer up_pipe.deinit();
+            const down_pipe = try mtl.Pipeline.init(device, lib, "tf_dsv41_xm_down_fast", false);
+            p.up.deinit();
+            p.down.deinit();
+            p.up = up_pipe;
+            p.down = down_pipe;
+        }
+    }
+
     pub fn deinit(p: *Pipelines) void {
         p.tiles.deinit();
+        if (p.tiles_split) |q| q.deinit();
         p.quant.deinit();
         p.up.deinit();
         p.down.deinit();
@@ -110,6 +139,15 @@ fn bind(e: mtl.ComputeEncoder, refs: []const Ref) void {
 pub fn tiles(p: *const Pipelines, e: mtl.ComputeEncoder, r: Route, table: Ref) void {
     e.setPipeline(p.tiles);
     bind(e, &.{ r.slots, r.nslots, table });
+    e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
+}
+
+/// Like `tiles`, reserving sweet-spot medium routed experts up to `cpu_pct`% for CPU AMX co-execution (TF-13A).
+pub fn tilesSplit(p: *const Pipelines, e: mtl.ComputeEncoder, r: Route, table: Ref, cpu_pct: u32) void {
+    if (cpu_pct == 0 or p.tiles_split == null) return tiles(p, e, r, table);
+    e.setPipeline(p.tiles_split.?);
+    bind(e, &.{ r.slots, r.nslots, table });
+    e.setValue(cpu_pct, 3);
     e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32, 1, 1));
 }
 

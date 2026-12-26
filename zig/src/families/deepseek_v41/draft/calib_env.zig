@@ -224,6 +224,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
     s.joint = try @import("sys").environment.value(u2, "TF_DSV41_DEPTH_JOINT", get("TF_DSV41_DEPTH_JOINT"), s.joint);
     s.fair = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_FAIR", get("TF_DSV41_DEPTH_FAIR"), joint.fair);
     s.host_ms = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_HOST_MS", get("TF_DSV41_DEPTH_HOST_MS"), joint.host_ms);
+    s.ctx_ms_per_k = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_CTX_MS_PER_K", get("TF_DSV41_DEPTH_CTX_MS_PER_K"), 0.0);
     if (try @import("sys").environment.value(?u64, "TF_DSV41_GRAPH_ROWS_MAX", get("TF_DSV41_GRAPH_ROWS_MAX"), null)) |v|
         s.max_rows = @max(1, @min(v, costs_mod.max_rows));
     s.plain_streams = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_PLAIN_STREAMS", get("TF_DSV41_DRAFT_PLAIN_STREAMS"), s.plain_streams);

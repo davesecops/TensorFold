@@ -8,7 +8,9 @@ const scratch = @import("scratch.zig");
 const round_prof = @import("round_prof.zig");
 const ctx_ = @import("ctx.zig");
 const pipelines = @import("pipelines.zig");
-const Target = @import("target.zig").Target;
+const target_ = @import("target.zig");
+const Target = target_.Target;
+const prompt = @import("prompt.zig");
 const picks = @import("picks.zig");
 pub const pick_rows = picks.rows;
 const iface = host.iface;
@@ -20,6 +22,10 @@ pub const Run = struct { kv: *const kv.Slot, ids: []const u32, start: u32, lookb
 
 /// One launch of the decode forward over the runs' rows, in order (at most R rows).
 pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
+    return runOpts(t, runs, group, rec, true);
+}
+
+fn runOpts(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round, allow_dense_mx: bool) !void {
     const e = t.env;
     const c = e.c;
     var pieces: [R]forward.Piece = undefined;
@@ -38,7 +44,7 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
     if (look_up) |l| forward.prefetchRows(pieces[0..runs.len], l);
     try e.s.writeSpans(c, spans[0..runs.len]);
     if (rec) |r| r.lap(.prepare);
-    const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len] };
+    const x: ctx_.Ctx = .{ .c = c, .p = e.p, .s = e.s, .slot = segs[0].slot, .tables = e.tables, .p0 = segs[0].p0, .rows = r0, .segs = segs[0..runs.len], .allow_dense_mx = allow_dense_mx };
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     var hook: Hook = .{ .t = t, .group = group, .pieces = pieces[0..runs.len], .look_up = look_up };
@@ -82,6 +88,46 @@ pub fn prefetchNext(t: *const Target, l: forward.Lookup, g: iface.Segment, out: 
     const at: usize = @intCast(g.start + acc + 1);
     const look = t.env.c.engram_max_ngram - 1;
     forward.prefetchRows(&.{.{ .ids = out[acc..][0..1], .lookback = hist[at -| look..at] }}, l);
+}
+
+/// Short completed-tail prompt suffix (1..48 rows, text-only, e.g. warm follow-up or trailing `<think>` after `keepAt`):
+/// runs in <= 16-row decode forward chunks instead of the 4096-row prompt pipeline (~190+ ms).
+pub fn finishPromptShort(t: *Target, s: *target_.Slot, n: u32) !?[]const f32 {
+    const max_short: u32 = 48;
+    const pr = &(t.pr orelse return null);
+    if (pr.o.full or s.image_rows != null) return null;
+    if (s.tail.end != s.tail.done or n <= s.tail.done) return null;
+    const start: u32 = s.tail.done;
+    const rem: u32 = n - start;
+    if (rem > max_short) return null;
+    pr.forget(&s.tail);
+    const c = t.env.c;
+    const look = c.engram_max_ngram - 1;
+    const t0 = prompt.now();
+    var pos: u32 = start;
+    var last_step: u32 = 0;
+    while (pos < n) {
+        const step: u32 = @min(@as(u32, R), n - pos);
+        const lb = s.hist.items[@as(usize, pos) -| look .. pos];
+        runOpts(t, &.{.{ .kv = &s.kv, .ids = s.hist.items[pos .. pos + step], .start = pos, .lookback = lb }}, &.{}, null, false) catch |e| return t.fail(e);
+        if (s.kv.taps) |tb| {
+            const w = c.dspark_targets.len * c.hidden;
+            const tr = tb.slice(u16, @as(usize, step) * w);
+            for (0..step) |i| t.ringPut(s, pos + @as(u32, @intCast(i)), tr[i * w ..][0..w]);
+        }
+        pos += step;
+        last_step = step;
+    }
+    s.tail.end = n;
+    s.tail.done = n;
+    if (@import("sys").environment.Process.get(.{}, "TF_DSV41_PROMPT_PROF") != null) {
+        std.log.scoped(.dsv41).info("prompt {d} rows (short decode +{d}): {d} ms", .{ n, rem, (prompt.now() - t0) / std.time.ns_per_ms });
+    }
+    const V: usize = c.vocab;
+    const row = t.b.logitsOf(c, last_step)[@as(usize, last_step - 1) * V ..][0..V];
+    pr.head = 1;
+    @memcpy(pr.b.bytes(pr.b.logits, V * 4), std.mem.sliceAsBytes(row));
+    return row;
 }
 
 /// The serial reference without lanes: the prompt, then one row a step, each drawn at its own position.

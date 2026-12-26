@@ -20,7 +20,7 @@ const cv = ctx_.cv;
 const R = pipelines.max_rows;
 
 /// The weights a forward reads: the model's top tensors and the backbone layers starting at `first_layer`.
-pub const Model = struct { top: *const weights.Top, layers: []const weights.Layer, first_layer: u32 = 0 };
+pub const Model = struct { top: *const weights.Top, layers: []const weights.Layer, first_layer: u32 = 0, worker: ?*@import("hetero.zig").Worker = null };
 
 /// Where Engram rows come from: the family's hashes over the token history, then a row source (null: index rows).
 pub const Lookup = struct { a: std.mem.Allocator, host: *const host.engram_host.Host, source: ?host.engram_host.Source, stats: ?*const host.engram_rows.Stats = null };
@@ -208,6 +208,8 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, l: *const weight
         try x.x3ProjWave(e, v, b.emb, b.ekv, false);
     } else if (bf16) |v| {
         try g.mv(&x.p.glue, e, b.emb, v.w, b.ekv, x.rows, v.k, v.n, false);
+    } else if (x.allow_dense_mx and w.wkv.mx != null and x.rows <= 16) {
+        try x.proj(e, b.emb, w.wkv, b.ekv, false);
     } else {
         // the projection on the MMA tile at the rows it takes (the same bits), else on the row kernel
         const t = pipelines.fp8_tile;
@@ -247,6 +249,8 @@ fn encodeHeadProj(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
     // each head below picks its kernel by shape, never row count: a row's logits match at any rows (#11182)
     if (m.top.head_x3) |h| {
         try x.x3Proj(e, h, b.hfn, b.logits, true);
+    } else if (m.top.quant_head) |h| {
+        try h.encode(e, b.hfn, b.logits, x.rows);
     } else if (m.top.head_lbf11 != null and x.p.lbf11 != null and x.p.decode_turbo != null and m.top.head_lbf11.?.k % 256 == 0 and m.top.head_lbf11.?.n > 4096) {
         pipelines.decode_turbo.lbf11Head(&x.p.decode_turbo.?, e, b.hfn, m.top.head_lbf11.?, b.logits, x.rows);
     } else if (m.top.head_lbf11 != null and x.p.lbf11 != null and x.rows <= R) {
@@ -312,6 +316,7 @@ pub fn runTimed(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks,
 pub fn runTail(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks, rec: ?*round_prof.Round, run_head: bool) !void {
     if (m.first_layer + m.layers.len != x.c.layers) return error.LayerOrder;
     if (x.rows == 0 or x.rows > R or x.rows != x.total()) return error.BadRows;
+    if (hasFsrExl3(m)) return runTailExl3Fsr(x, q, m, b, h, rec, run_head);
     var cbs: [max_buffers]mtl.CommandBuffer = undefined;
     var n: usize = 0;
     defer for (cbs[0..n]) |cb| cb.release();
@@ -391,7 +396,7 @@ fn encodeRange(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, l
     for (lo..hi) |i| {
         const w = &m.layers[i];
         const a = i % 2;
-        const can_layer = can_fuse and w.x3 == null and w.tfq6 == null;
+        const can_layer = can_fuse and w.x3 == null and w.x3_routed == null and w.tfq6 == null;
         const fuse_next = can_layer and i + 1 < hi and std.mem.indexOfScalar(u32, c.engram_layers.items(), m.layers[i + 1].layer) == null;
         const fuse_head = can_layer and run_head and hi == m.layers.len and i + 1 == hi;
         const next: ?@import("moe.zig").NextPre = if (fuse_next)
@@ -405,6 +410,208 @@ fn encodeRange(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, l
         if (fuse_head) head_norm_done = true;
     }
     if (run_head and hi == m.layers.len) try (if (head_norm_done) encodeHeadProj(x, e, m, b) else encodeHead(x, e, m, b));
+}
+
+fn hasFsrExl3(m: Model) bool {
+    return m.layers.len > 0 and m.layers[0].x3_routed != null and m.layers[0].x3_routed.?.fsr != null;
+}
+
+fn encodeLayerFsrPartA(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, i: usize, route_only: bool) !void {
+    const c = x.c;
+    const w = &m.layers[i];
+    if (w.layer != m.first_layer + i) return error.LayerOrder;
+    const a = i % 2;
+    if (std.mem.indexOfScalar(u32, c.engram_layers.items(), w.layer)) |li| {
+        try engram(x, e, b, w, li, b.streams[a]);
+    }
+    if (std.mem.indexOfScalar(u32, c.dspark_targets.items(), w.layer)) |t| {
+        const T: u32 = @intCast(c.dspark_targets.len);
+        var buf: [R]Ctx = undefined;
+        for (x.parts(&buf)) |*px| {
+            const taps = px.slot.taps orelse return error.TapsMissing;
+            const streams = ctx_.plus(b.streams[a], @as(usize, px.r0) * 4 * c.hidden * 2);
+            g.hcmean(&x.p.glue, e, streams, .{ .buf = taps, .off = t * c.hidden * 2 }, px.rows, c.hidden, T * c.hidden);
+        }
+    }
+    const io: layer.Io = .{ .x = b.streams[a], .pre = b.pres[a], .x_out = b.streams[1 - a], .pre_out = b.pres[1 - a] };
+    if (route_only) {
+        try layer.encodeFsrPartARouteOnly(x, e, w, io);
+    } else {
+        try layer.encodeFsrPartA(x, e, w, io);
+    }
+}
+
+fn encodeLayerFsrShared(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, i: usize) !void {
+    try layer.encodeFsrShared(x, e, &m.layers[i]);
+}
+
+fn encodeLayerFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, i: usize) !void {
+    const w = &m.layers[i];
+    const a = i % 2;
+    try layer.encodeFsrPartB(x, e, w, .{ .x = b.streams[a], .pre = b.pres[a], .x_out = b.streams[1 - a], .pre_out = b.pres[1 - a] });
+}
+
+/// Hybrid EXL3 FSR decode runner: zero-sync full encoding across pinned layers (INNOV-47),
+/// and 1 sync per dynamic layer combining [prev dynamic Part B + pinned layers + next dynamic Part A].
+fn runTailExl3Fsr(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks, rec: ?*round_prof.Round, run_head: bool) !void {
+    const t0 = round_clock_prof.begin();
+    var name: [24]u8 = undefined;
+    q.roundBegin(std.fmt.bufPrint(&name, "decode {d} rows", .{x.rows}) catch "decode");
+    var cbs: [128]mtl.CommandBuffer = undefined;
+    var n_cbs: usize = 0;
+    defer for (cbs[0..n_cbs]) |cb| cb.release();
+
+    const n_picks: usize = @as(usize, x.rows) * x.c.topk;
+    const picks_ptr: [*]const u32 = @ptrCast(@alignCast(x.s.picks.buf.contents() + x.s.picks.off));
+    const pool = m.layers[0].x3_routed.?.fsr orelse return error.MissingProjection;
+    const overlap_dec = pool.decode_overlap;
+
+    var prev_dyn: ?usize = null;
+    var i: usize = 0;
+    while (i < m.layers.len) {
+        // Count consecutive pinned layers from i; split layer 0 alone when >=2 pinned layers start the pass so GPU launches immediately.
+        var pin_end = i;
+        while (pin_end < m.layers.len and pool.isPinned(m.layers[pin_end].layer)) : (pin_end += 1) {}
+        const max_pin_chunk: usize = if (i == 0 and pin_end >= 2) 1 else 12;
+        const stop_pin = @min(pin_end, i + max_pin_chunk);
+        const include_dyn = (stop_pin == pin_end and stop_pin < m.layers.len);
+        const end_layer = if (include_dyn) stop_pin + 1 else stop_pin;
+        const include_head = (!include_dyn and end_layer == m.layers.len);
+
+        if (h.rows) |f| {
+            for (x.c.engram_layers.items(), 0..) |id, li| {
+                if (id >= m.first_layer + i and id < m.first_layer + end_layer) {
+                    f(h.ctx, li) catch |err| {
+                        if (n_cbs > 0) cbs[n_cbs - 1].wait();
+                        return err;
+                    };
+                }
+            }
+        }
+        const cb = q.commandBuffer();
+        const e = cb.compute(.concurrent);
+        segs.declare(x, e);
+        const ok = blk: {
+            if (i == 0 and m.first_layer == 0) {
+                encodeEmbed(x, e, m, b) catch |err| break :blk err;
+                e.barrier();
+            }
+            if (prev_dyn) |pd| {
+                encodeLayerFsrPartB(x, e, m, b, pd) catch |err| break :blk err;
+            }
+            for (i..stop_pin) |pi| {
+                encodeLayer(x, e, m, b, pi) catch |err| break :blk err;
+            }
+            if (include_dyn) {
+                encodeLayerFsrPartA(x, e, m, b, stop_pin, overlap_dec) catch |err| break :blk err;
+            } else if (include_head and run_head) {
+                encodeHead(x, e, m, b) catch |err| break :blk err;
+            }
+            break :blk {};
+        };
+        e.end();
+        ok catch |err| {
+            if (n_cbs > 0) cbs[n_cbs - 1].wait();
+            return err;
+        };
+        var sig_seq: u64 = 0;
+        if (include_dyn and overlap_dec) {
+            pool.ev_seq += 1;
+            sig_seq = pool.ev_seq;
+            cb.signal(pool.ev, sig_seq);
+        }
+        cb.commit();
+        if (n_cbs >= cbs.len) return error.TooManyBuffers;
+        cbs[n_cbs] = cb.retain();
+        n_cbs += 1;
+        prev_dyn = null;
+
+        if (include_dyn) {
+            if (overlap_dec) {
+                // INNOV-48/44: Immediately submit CB2 (resident shared expert -> s.sout) onto the FIFO queue
+                // so GPU runs shared_experts concurrently while CPU wakes via MTLSharedEvent & runs ensureLayer!
+                const cb_sh = q.commandBuffer();
+                const e_sh = cb_sh.compute(.concurrent);
+                const sh_ok = encodeLayerFsrShared(x, e_sh, m, stop_pin);
+                e_sh.end();
+                sh_ok catch |err| {
+                    cbs[n_cbs - 1].wait();
+                    return err;
+                };
+                cb_sh.commit();
+                if (n_cbs >= cbs.len) return error.TooManyBuffers;
+                cbs[n_cbs] = cb_sh.retain();
+                n_cbs += 1;
+
+                pool.forecastNext(m.layers[stop_pin].layer);
+                // Fast userspace MTLSharedEvent spin-poll avoids kernel waitUntilCompleted syscall jitter (~150-300 us/layer).
+                var spins: u32 = 0;
+                while (pool.ev.value() < sig_seq) : (spins += 1) {
+                    if (spins < 8192) {
+                        std.atomic.spinLoopHint();
+                    } else {
+                        if (pool.ev.wait(sig_seq, 5)) break;
+                        const st = cb.status();
+                        if (st == .@"error" or st == .completed) break;
+                    }
+                }
+                if (pool.ev.value() < sig_seq) {
+                    cb.wait();
+                    if (cb.failure()) |msg| {
+                        std.debug.print("dsv41 metal fsr window failed (layer {d}): {s}\n", .{ m.layers[stop_pin].layer, msg });
+                        return error.CommandBufferFailed;
+                    }
+                }
+                try pool.ensureLayer(m.layers[stop_pin].layer, picks_ptr[0..n_picks]);
+                prev_dyn = stop_pin;
+            } else {
+                pool.forecastNext(m.layers[stop_pin].layer);
+                cb.wait();
+                if (cb.failure()) |msg| {
+                    std.debug.print("dsv41 metal fsr window failed (layer {d}): {s}\n", .{ m.layers[stop_pin].layer, msg });
+                    return error.CommandBufferFailed;
+                }
+                try pool.ensureLayer(m.layers[stop_pin].layer, picks_ptr[0..n_picks]);
+                prev_dyn = stop_pin;
+            }
+        }
+        i = end_layer;
+    }
+
+    // Final command buffer if the last layer was dynamic (its Part B + optional LM head).
+    if (prev_dyn) |pd| {
+        const cb = q.commandBuffer();
+        const e = cb.compute(.concurrent);
+        segs.declare(x, e);
+        const ok = blk: {
+            encodeLayerFsrPartB(x, e, m, b, pd) catch |err| break :blk err;
+            if (run_head) encodeHead(x, e, m, b) catch |err| break :blk err;
+            break :blk {};
+        };
+        e.end();
+        ok catch |err| {
+            if (n_cbs > 0) cbs[n_cbs - 1].wait();
+            return err;
+        };
+        cb.commit();
+        if (n_cbs >= cbs.len) return error.TooManyBuffers;
+        cbs[n_cbs] = cb.retain();
+        n_cbs += 1;
+    }
+
+    if (rec) |r| r.lap(.encode);
+    if (h.then) |f| f(h.ctx);
+    if (n_cbs > 0) cbs[n_cbs - 1].wait();
+    q.roundEnd();
+    if (t0) |t| if (n_cbs > 0) round_clock_prof.end(t, x.rows, cbs[0], cbs[n_cbs - 1]);
+    if (rec) |r| {
+        r.lap(.wait);
+        r.skip();
+    }
+    for (cbs[0..n_cbs]) |cb| if (cb.failure()) |msg| {
+        std.debug.print("dsv41 metal fsr window failed: {s}\n", .{msg});
+        return error.CommandBufferFailed;
+    };
 }
 
 test "a round's command buffers: one layer, then four even parts of the rest" {

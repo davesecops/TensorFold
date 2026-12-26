@@ -69,8 +69,8 @@ inline float4 xm_x16(device const ushort* x, uint o) {
 }
 
 // A group's sums (times the row scale if fp8) into the chains by k3_scaled_fma, or its own fma when all lanes allow.
-template <bool FP8>
-inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8, 8> (&acc)[XM_RF][4],
+template <bool FP8, int RF>
+inline void xm_scale(thread float (&cur)[(8 * RF)], thread simdgroup_matrix<float, 8, 8> (&acc)[RF][4],
                      device const uchar* sb, uint sj, uint g, device const float* xs, const thread uint (&so)[XM_RF][2]) {
   uchar sc[4];
   bool normal = true;
@@ -79,9 +79,9 @@ inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8
     sc[j] = sb[j * sj + g];
     normal = normal && (sc[j] - 1u < 240u);
   }
-  float xsv[XM_RF][2];
+  float xsv[RF][2];
   _Pragma("unroll")
-  for (int t = 0; t < XM_RF; ++t)
+  for (int t = 0; t < RF; ++t)
     _Pragma("unroll")
     for (int e = 0; e < 2; ++e) xsv[t][e] = FP8 ? xs[so[t][e] + g] : 1.0f;
   if (simd_all(normal)) {
@@ -89,7 +89,7 @@ inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8
     for (int j = 0; j < 4; ++j) {
       const float f = k3_e8m0(sc[j]);
       _Pragma("unroll")
-      for (int t = 0; t < XM_RF; ++t)
+      for (int t = 0; t < RF; ++t)
         _Pragma("unroll")
         for (int e = 0; e < 2; ++e) {
           float p = acc[t][j].thread_elements()[e];
@@ -102,7 +102,7 @@ inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8
     _Pragma("unroll")
     for (int j = 0; j < 4; ++j)
       _Pragma("unroll")
-      for (int t = 0; t < XM_RF; ++t)
+      for (int t = 0; t < RF; ++t)
         _Pragma("unroll")
         for (int e = 0; e < 2; ++e) {
           float p = acc[t][j].thread_elements()[e];
@@ -114,55 +114,55 @@ inline void xm_scale(thread float (&cur)[XM_E], thread simdgroup_matrix<float, 8
 }
 
 // Kimi's output chains on MMA (groups c, c+8, ...; 32 products in k order from zero a group), then the decode tree.
-template <bool FP8>
+template <bool FP8, int RF>
 inline void xm_sums(thread float (&res)[XM_E], device const uchar* wb, device const uchar* sb, uint wj, uint sj,
                     device const uchar* x, const thread uint (&xo)[XM_RF][2], device const float* xs,
                     const thread uint (&so)[XM_RF][2], uint G) {
-  float stack[3][XM_E];
+  float stack[3][(8 * RF)];
   const uint Ge = TF_CTL == 5 ? G - 1 : G;
   _Pragma("unroll")
   for (int c = 0; c < 8; ++c) {
-    float cur[XM_E];
+    float cur[(8 * RF)];
     _Pragma("unroll")
-    for (int i = 0; i < XM_E; ++i) cur[i] = 0.0f;
+    for (int i = 0; i < (8 * RF); ++i) cur[i] = 0.0f;
     for (uint g = c; g < Ge; g += 8) {
-      float4 xv[XM_RF][2];
+      float4 xv[RF][2];
       _Pragma("unroll")
-      for (int t = 0; t < XM_RF; ++t)
+      for (int t = 0; t < RF; ++t)
         _Pragma("unroll")
         for (int e = 0; e < 2; ++e)
           xv[t][e] = FP8 ? xm_x8(*(device const uint*)(x + xo[t][e] + 32 * g)) : xm_x16((device const ushort*)x, xo[t][e] + 32 * g);
-      simdgroup_matrix<float, 8, 8> acc[XM_RF][4];
+      simdgroup_matrix<float, 8, 8> acc[RF][4];
       _Pragma("unroll")
-      for (int t = 0; t < XM_RF; ++t)
+      for (int t = 0; t < RF; ++t)
         _Pragma("unroll")
         for (int j = 0; j < 4; ++j) acc[t][j] = simdgroup_matrix<float, 8, 8>(0.0f);
       _Pragma("unroll")
       for (int s = 0; s < 4; ++s) {
-        simdgroup_matrix<float, 8, 8> xb[XM_RF];
+        simdgroup_matrix<float, 8, 8> xb[RF];
         _Pragma("unroll")
-        for (int t = 0; t < XM_RF; ++t)
+        for (int t = 0; t < RF; ++t)
           _Pragma("unroll")
           for (int e = 0; e < 2; ++e) xb[t].thread_elements()[e] = xv[t][e][s];
         _Pragma("unroll")
         for (int j = 0; j < 4; ++j) {
           simdgroup_matrix<float, 8, 8> wa;
-          const float2 f = k3_fp4_pair(wb[j * wj + g * 16 + 4 * s]);
+          const float2 f = k3_fp4_pair(wb[j * wj + g * ds_group_bytes + 4 * s]);
           wa.thread_elements()[0] = f.x, wa.thread_elements()[1] = f.y;
           _Pragma("unroll")
-          for (int t = 0; t < XM_RF; ++t) simdgroup_multiply_accumulate(acc[t][j], wa, xb[t], acc[t][j]);
+          for (int t = 0; t < RF; ++t) simdgroup_multiply_accumulate(acc[t][j], wa, xb[t], acc[t][j]);
         }
       }
-      xm_scale<FP8>(cur, acc, sb, sj, g, xs, so);
+      xm_scale<FP8, RF>(cur, acc, sb, sj, g, xs, so);
     }
     int lv = 0;
     while (lv < 3 && ((c >> lv) & 1)) {
       _Pragma("unroll")
-      for (int i = 0; i < XM_E; ++i) cur[i] = stack[lv][i] + cur[i];
+      for (int i = 0; i < (8 * RF); ++i) cur[i] = stack[lv][i] + cur[i];
       ++lv;
     }
     _Pragma("unroll")
-    for (int i = 0; i < XM_E; ++i) {
+    for (int i = 0; i < (8 * RF); ++i) {
       if (lv < 3) stack[lv][i] = cur[i];
       else res[i] = cur[i];
     }
@@ -201,7 +201,15 @@ inline XmCell xm_cell(uint lane) {
   float res[XM_E];
   device const uchar* wp = sg == 0 ? w.w1p : w.w3p;
   device const uchar* ws = sg == 0 ? w.w1s : w.w3s;
-  xm_sums<true>(res, wp + n * (K / 2) + cell.fn / 2, ws + n * G, 8 * (K / 2), 8 * G, xc, xo, xs, so, G);
+#ifdef DS_STRIPE4
+  if (nr <= 8) {
+    xm_sums<true, 1>(res, wp + ds_row(n, K / 2) + cell.fn / 2, ws + n * G, 8 * (K / 2), 8 * G, xc, xo, xs, so, G);
+    for (int i = 8; i < XM_E; ++i) res[i] = 0.0f;
+  } else
+#endif
+  {
+    xm_sums<true, XM_RF>(res, wp + ds_row(n, K / 2) + cell.fn / 2, ws + n * G, 8 * (K / 2), 8 * G, xc, xo, xs, so, G);
+  }
   if (sg == 0)
     for (int t = 0; t < XM_RF; ++t)
       for (int j = 0; j < 4; ++j)
@@ -243,8 +251,15 @@ inline XmCell xm_cell(uint lane) {
   for (int t = 0; t < XM_RF; ++t)
     for (int e = 0; e < 2; ++e) xo[t][e] = (first + min(uint(8 * t + cell.fn + e), nr - 1)) * K + cell.fm;
   float res[XM_E];
-  xm_sums<false>(res, w.w2p + n * (K / 2) + cell.fn / 2, w.w2s + n * G, 8 * (K / 2), 8 * G, (device const uchar*)act, xo,
-                 nullptr, xo, G);
+#ifdef DS_STRIPE4
+  if (nr <= 8) {
+    xm_sums<false, 1>(res, w.w2p + ds_row(n, K / 2) + cell.fn / 2, w.w2s + n * G, 8 * (K / 2), 8 * G, (device const uchar*)act, xo, nullptr, xo, G);
+    for (int i = 8; i < XM_E; ++i) res[i] = 0.0f;
+  } else
+#endif
+  {
+    xm_sums<false, XM_RF>(res, w.w2p + ds_row(n, K / 2) + cell.fn / 2, w.w2s + n * G, 8 * (K / 2), 8 * G, (device const uchar*)act, xo, nullptr, xo, G);
+  }
   for (int t = 0; t < XM_RF; ++t)
     for (int j = 0; j < 4; ++j)
       for (int e = 0; e < 2; ++e) {

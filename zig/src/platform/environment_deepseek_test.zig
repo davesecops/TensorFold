@@ -141,6 +141,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
         .{ "TF_DSV41_DEPTH_JOINT", "0" },
         .{ "TF_DSV41_DEPTH_FAIR", "1" },
         .{ "TF_DSV41_DEPTH_HOST_MS", "1" },
+        .{ "TF_DSV41_DEPTH_CTX_MS_PER_K", "0.1" },
         .{ "TF_DSV41_DRAFT_PLAIN_STREAMS", "1" },
         .{ "TF_DSV41_LOOKUP_MIN", "1" },
         .{ "TF_DSV41_MAX_ROWS", "2" },

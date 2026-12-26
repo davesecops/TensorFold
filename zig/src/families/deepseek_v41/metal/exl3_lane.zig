@@ -50,6 +50,8 @@ pub const LoadOptions = struct {
     fast_decode: bool = true,
     /// TF_DSV41_EXL3_EXACT: decode's dense mcg sums on the tensor units in the default walk's bits (default off).
     exact: bool = false,
+    /// TF_EXL3_APPLE9_FAST: opt-in pure Metal 3.2 SGMM prefill (dense + grouped MoE) and plain-FMA fast decode on M1-M4.
+    apple9_fast: bool = false,
 };
 
 pub const Pipes = struct {
@@ -64,6 +66,7 @@ pub const Pipes = struct {
     fast_decode: ?x3_fd.Pipelines = null,
     /// the opt-in bit-exact tensor-unit lane with its copies and column norms; null leaves every launch as it was
     exact: ?exact_dense.Lane = null,
+    apple9_fast: bool = false,
 
     pub fn load(device: mtl.Device) !Pipes {
         return loadWith(device, .{});
@@ -90,7 +93,7 @@ pub const Pipes = struct {
         var ex_p = try xe.Pipelines.loadWith(device, .{ .lean = reglean.chosen(opts.reglean, device) });
         errdefer ex_p.deinit();
         var fp: ?x3_fast.Pipelines = if (opts.fast_moe)
-            try x3_fast.Pipelines.loadWith(device, .{ .moe128 = opts.moe128 })
+            try x3_fast.Pipelines.loadWith(device, .{ .moe128 = opts.moe128, .apple9_fast = opts.apple9_fast and !device.tensorUnits() })
         else
             null;
         errdefer if (fp) |*q| q.deinit();
@@ -101,6 +104,8 @@ pub const Pipes = struct {
         errdefer if (to) |*tp| tp.deinit();
         var tom: ?x3_to_moe.Pipelines = if (opts.prefill_tensorops != .off and device.tensorUnits())
             try x3_to_moe.Pipelines.loadWith(device, opts.prefill_tensorops)
+        else if (opts.apple9_fast and !device.tensorUnits())
+            try x3_to_moe.Pipelines.loadSgmm(device)
         else
             null;
         errdefer if (tom) |*tp| tp.deinit();
@@ -112,7 +117,11 @@ pub const Pipes = struct {
         if (fail_after_fast) return error.InjectedLoadFailure;
         var fd: ?x3_fd.Pipelines = null;
         if (opts.fast_decode) {
-            fd = x3_fd.Pipelines.load(device) catch |err| switch (err) {
+            const load_res = if (opts.apple9_fast and !device.tensorUnits())
+                x3_fd.Pipelines.loadFastFma(device)
+            else
+                x3_fd.Pipelines.load(device);
+            fd = load_res catch |err| switch (err) {
                 error.UnsupportedExl3Simd => blk: {
                     std.log.warn("dsv41 metal: fast decode kernels unavailable; using the exact EXL3 lane", .{});
                     break :blk null;
@@ -122,7 +131,9 @@ pub const Pipes = struct {
         }
         errdefer if (fd) |*q| q.deinit();
         const xl: ?exact_dense.Lane = if (opts.exact) try exact_dense.Lane.load(device, &rows) else null;
-        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .ozaki = oz, .ozaki_moe = ozm, .fast_decode = fd, .exact = xl };
+        if (opts.apple9_fast and !device.tensorUnits())
+            std.log.info("dsv41 metal: EXL3 Apple9 fast path active (register MMA + FMA fallback + grouped SGMM MoE)", .{});
+        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .ozaki = oz, .ozaki_moe = ozm, .fast_decode = fd, .exact = xl, .apple9_fast = opts.apple9_fast and !device.tensorUnits() };
     }
 
     pub fn deinit(p: *Pipes) void {
@@ -191,6 +202,11 @@ pub const max_groups = 8;
 /// Scratch of one launch at the widest linear; the vocab head and exact experts stay at 16 rows.
 pub fn scratchBytes(c: *const Config) !usize {
     if (c.format != .exl3) return 0;
+    return scratchBytesForced(c);
+}
+
+/// EXL3 scratch budget independent of `c.format` (used by hybrid release_fp8 + EXL3 routed experts).
+pub fn scratchBytesForced(c: *const Config) !usize {
     var most: usize = 0;
     var buf: [11][2]usize = undefined;
     for (shapes(c, &buf), 0..) |s, i| {
@@ -227,6 +243,105 @@ pub fn chunkRows(k: usize, n: usize, rows: u32, scratch_bytes: usize) !u32 {
     return error.ScratchTooSmall;
 }
 
+/// Largest chunk height fitting `x3_fast.partialsOffset(k, n, step)` in `scratch_bytes` for SGMM prefill.
+fn fastDenseStep(k: usize, n: usize, rows: u32, scratch_bytes: usize) ?u32 {
+    // The widest matrix sets the scratch budget. Narrow matrices can fit much taller prompt chunks.
+    const cap: u32 = if (n > 32768) @min(rows, head_max_rows) else @min(rows, 4096);
+    for ([_]u32{ cap, 3072, 2048, 1536, 1024, 768, 512, 384, 256, 192, 128, 64, 32, 16 }) |cand| {
+        const step = @min(cand, cap);
+        if (step == 0) continue;
+        const need = x3_fast.partialsOffset(k, n, step) catch continue;
+        if (need <= scratch_bytes) return step;
+    }
+    return null;
+}
+
+/// Pure Metal 3.2 SGMM / Apple9 register-direct dense EXL3 prefill/verify chunked inside `scratch`.
+/// Splits non-64-multiple prompt lengths (e.g. 837 -> 832 + 5) only when the 64-row body qualifies for `tf_exl3_a9_rows64`.
+fn projFastDense(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !bool {
+    if (m.k % 128 != 0 or m.n % 64 != 0) return false;
+    const cap_bytes = scratch.buf.length() -| scratch.off;
+    const ob: usize = if (f32_out) 4 else 2;
+    var r: u32 = 0;
+    if (fp.apple9 != null and rows >= 64) {
+        const main_rows = (rows / 64) * 64;
+        var step = fastDenseStep(m.k, m.n, main_rows, cap_bytes) orelse return false;
+        if (step >= 64) step = (step / 64) * 64;
+        if (x3_fast.encode.apple9Eligible(fp, m, @min(step, main_rows))) {
+            while (r < main_rows) : (r += step) {
+                const n = @min(step, main_rows - r);
+                const rs: x3.Rows = .{ .count = n, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 };
+                try x3_fast.encode.encodeDense(fp, e, m, view(at(in, r * m.k * 2)), view(at(out, r * m.n * ob)), view(scratch), rs, .{});
+            }
+            if (r == rows) return true;
+        }
+    }
+    const rem = rows - r;
+    const step = fastDenseStep(m.k, m.n, rem, cap_bytes) orelse return false;
+    while (r < rows) : (r += step) {
+        const n = @min(step, rows - r);
+        const rs: x3.Rows = .{ .count = n, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 };
+        try x3_fast.encode.encodeDense(fp, e, m, view(at(in, r * m.k * 2)), view(at(out, r * m.n * ob)), view(scratch), rs, .{});
+    }
+    return true;
+}
+
+/// Concurrent prompt dense wave: partitions `scratch` across as many items as fit, rotating all,
+/// running `tf_exl3_a9_rows64` (when eligible) or `sgmm_prefill_64` sums together, then rotating out all.
+pub fn projFastWave(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !void {
+    if (rows == 0 or items.len == 0) return;
+    const fp = if (p.apple9_fast) (if (p.fast) |*q| q else null) else null;
+    if (fp == null or rows < 33) {
+        for (items) |it| try proj(p, e, it.m, it.in, it.out, rows, it.f32_out, scratch);
+        if (trail_barrier) e.barrier();
+        return;
+    }
+    const f = fp.?;
+    const cap_bytes = scratch.buf.length() -| scratch.off;
+
+    var start: usize = 0;
+    while (start < items.len) {
+        var rot: [8]x3.View = undefined;
+        var sums: [8]x3.View = undefined;
+        var use_a9: [8]bool = undefined;
+        var bytes: usize = 0;
+        var count: usize = 0;
+        while (start + count < items.len and count < 8) {
+            const it = items[start + count];
+            if (it.m.k % 128 != 0 or it.m.n % 128 != 0) break;
+            const r_bytes = x3_fast.sumsOffset(it.m.k, rows) catch break;
+            const s_bytes = x3_fast.align16(@as(usize, rows) * it.m.n * 4);
+            if (bytes + r_bytes + s_bytes > cap_bytes) break;
+            rot[count] = view(at(scratch, bytes));
+            bytes += r_bytes;
+            sums[count] = view(at(scratch, bytes));
+            bytes += s_bytes;
+            use_a9[count] = x3_fast.encode.apple9Eligible(f, it.m, rows);
+            count += 1;
+        }
+        if (count <= 1) {
+            const it = items[start];
+            try proj(p, e, it.m, it.in, it.out, rows, it.f32_out, scratch);
+            start += 1;
+            continue;
+        }
+        const slice = items[start .. start + count];
+        for (slice, 0..) |it, i| try x3_fast.encode.apple9Rotate(f, e, it.m, view(it.in), rot[i], rows);
+        e.barrier();
+        for (slice, 0..) |it, i| {
+            if (use_a9[i]) {
+                try x3_fast.encode.apple9Sums(f, e, it.m, rot[i], sums[i], rows);
+            } else {
+                try x3_fast.encode.sgmm64Sums(f, e, it.m, rot[i], sums[i], rows);
+            }
+        }
+        e.barrier();
+        for (slice, 0..) |it, i| try x3_fast.encode.apple9RotateOut(f, e, it.m, sums[i], view(it.out), rows, it.f32_out);
+        if (trail_barrier or start + count < items.len) e.barrier();
+        start += count;
+    }
+}
+
 /// x [rows][k] bf16 through `m` into y [rows][n] (bf16 or fp32); `scratch` holds one launch.
 pub fn proj(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !void {
     if (rows == 0) return;
@@ -234,6 +349,12 @@ pub fn proj(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref
         if (try x3_to.encodeDense(to, e, m, view(in), view(out), .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 })) return;
     }
     if (p.ozaki) |*oz| if (try x3_oz_lane.proj(oz, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
+    // One narrow row benefits from the fused input rotation. Wider products amortize a separate rotation.
+    if (p.apple9_fast) if (p.fast) |*fp| {
+        if (rows >= 9 or (p.fast_decode != null and (rows > 1 or m.n >= x3_fd.narrow_max_n) and x3_fast.encode.apple9Eligible(fp, m, rows))) {
+            if (try projFastDense(fp, e, m, in, out, rows, f32_out, scratch)) return;
+        }
+    };
     if (p.fast_decode) |fd| {
         if (x3_fd.eligible(m, rows) and m.n % 128 == 0) {
             try x3_fd.encodeHybrid(&fd, &p.proj, e, m, view(in), view(out), view(scratch), rows, f32_out, true);
@@ -258,6 +379,8 @@ fn projExact(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Re
 
 /// `proj` for a wave the caller closes: the fused launch writes `out` with no scratch and no trailing barrier.
 pub fn projWave(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref, rows: u32, f32_out: bool, scratch: Ref) !void {
+    // A subsequent single projection can reuse this scratch before the caller closes the wave.
+    if (p.apple9_fast) return proj(p, e, m, in, out, rows, f32_out, scratch);
     if (rows == 0) return;
     if (p.tensorops) |*to| {
         const rs: x3.Rows = .{
@@ -291,6 +414,9 @@ pub const Wave = struct { m: Matrix, in: Ref, out: Ref, f32_out: bool = false };
 pub fn projWaveBatch(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !void {
     if (rows == 0 or items.len == 0) return;
     if (p.ozaki) |*oz| if (try x3_oz_lane.projWaveBatch(oz, &p.proj, e, items, rows, scratch, trail_barrier)) return;
+    if (p.apple9_fast and p.fast_decode != null and rows > 1) if (p.fast) |*fp| {
+        if (try x3_dec.apple9Wave(fp, &p.proj, e, items, rows, scratch, trail_barrier)) return;
+    };
     if (p.fast_decode) |fd| {
         var fast = items.len <= 8;
         for (items) |it| if (!x3_fd.eligible(it.m, rows) or it.m.n % 128 != 0 or (p.ozaki != null and x3_oz.small.eligible(it.m, rows))) {
@@ -312,7 +438,8 @@ pub fn projWaveBatch(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave
 pub const wave_max_rows = 16;
 /// A wave no fast kernel takes, its stages side by side on the exact lane in `proj`'s bytes; false: not taken.
 pub fn walkWave(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !bool {
-    if (p.tensorops != null or rows > wave_max_rows or items.len > x3_wave.max_items) return false;
+    // tensorops cannot take fewer than 16 rows so the independent walks can share barriers (PR #12049)
+    if ((p.tensorops != null and rows >= 16) or rows > wave_max_rows or items.len > x3_wave.max_items) return false;
     var v: [x3_wave.max_items]x3_wave.Item = undefined;
     for (items, 0..) |it, i| {
         if (p.fast_decode != null and x3_fd.eligible(it.m, rows) and it.m.n % 128 == 0) return false;
@@ -342,6 +469,16 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
             try x3_fd.encodeGateUp(&fd, &p.gate_up, e, w1, w3, view(in), view(y), view(yq), rows, limit, view(scratch));
             return;
         }
+    }
+    if (p.apple9_fast and rows >= 9 and w1.n % 128 == 0 and w1.n == w3.n) {
+        if (p.fast != null) if (p.tensorops_moe) |*moe| {
+            try projFastWave(p, e, &.{
+                .{ .m = w1, .in = in, .out = y },
+                .{ .m = w3, .in = in, .out = yq },
+            }, rows, scratch, true);
+            x3_to_moe.encodeSwigluActq(moe, e, view(y), view(yq), view(y), view(yq), rows, @intCast(w1.n), limit);
+            return;
+        };
     }
     var r: u32 = 0;
     while (r < rows) : (r += max_rows) {
@@ -546,10 +683,29 @@ pub fn fastDecodeSharedViews(w1: Matrix, w2: Matrix, scratch: Ref, rows: u32, hi
     return x3_dec.sharedViews(w1, w2, rows, hidden, expert_width, topk, scratch);
 }
 
+/// Whether shared w1 and w3 can use concurrent Apple9 Wave 1 rotate + Wave 2 sums.
+pub fn fastDecodeSharedApple9(p: *const Pipes, w1: Matrix, w3: Matrix, rows: u32) bool {
+    const fp = if (p.fast) |*q| q else return false;
+    return x3_dec.apple9SharedEligible(fp, w1, w3, rows);
+}
+
+/// Concurrent Wave 1 input rotations for shared w1 and w3 (caller closes the wave).
+pub fn fastDecodeSharedRotate(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in: Ref, sv: x3_dec.SharedViews, rows: u32) !void {
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    return x3_dec.apple9SharedRotate(fp, e, w1, w3, view(in), sv, rows);
+}
+
+/// Concurrent Wave 2 sums for shared w1 and w3 (caller closes the wave).
+pub fn fastDecodeSharedSums(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, sv: x3_dec.SharedViews, rows: u32) !void {
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    return x3_dec.apple9SharedSums(fp, e, w1, w3, sv, rows);
+}
+
 /// One shared projection's fast-decode sums; the caller places the barrier for the wave.
 pub fn fastDecodeSums(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32) !void {
     if (p.ozaki) |*oz| if (x3_oz.small.eligible(m, rows)) return x3_oz.small.encodeSums(&oz.small_pipes, e, m, view(in), sums, rows);
     const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    if (p.apple9_fast and rows > 1) if (p.fast) |*fp| return x3_dec.sharedSums(fp, fd, e, m, view(in), sums, rows);
     try x3_fd.encodeSums(fd, e, m, view(in), sums, rows);
 }
 pub fn fastDecodeSumsStart(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32, slot: usize, allow_ozaki: bool) !u32 {

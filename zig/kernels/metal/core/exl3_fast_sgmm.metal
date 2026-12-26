@@ -1,6 +1,6 @@
 // Pure Metal 3.2 hardware <metal_simdgroup_matrix> 16x32, 32x64, and 64x64 double-buffered EXL3 GEMM.
 
-template <uint H, bool Mul1>
+template <uint H, uint Book>
 inline void tf_sgmm_decode_tile_h(const device uchar* ptr, bool aligned4, const device half* tab, uint lane,
                                   threadgroup half* wx, uint ld, uint col_off) {
   constexpr bool Two = (H <= 8u);
@@ -11,14 +11,14 @@ inline void tf_sgmm_decode_tile_h(const device uchar* ptr, bool aligned4, const 
   uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
   const uint r0 = 2u * (lane & 3u);
   const uint c = col_off + (lane >> 2u);
-  wx[(r0 + 0u) * ld + c]      = tf_fast_decode<Mul1>(tf_fast_state_h<H, 0>(c0, c1), tab);
-  wx[(r0 + 1u) * ld + c]      = tf_fast_decode<Mul1>(tf_fast_state_h<H, 1>(c0, c1), tab);
-  wx[(r0 + 8u) * ld + c]      = tf_fast_decode<Mul1>(tf_fast_state_h<H, 2>(c0, c1), tab);
-  wx[(r0 + 9u) * ld + c]      = tf_fast_decode<Mul1>(tf_fast_state_h<H, 3>(c0, c1), tab);
-  wx[(r0 + 0u) * ld + c + 8u] = tf_fast_decode<Mul1>(tf_fast_state_h<H, 4>(c0, c1), tab);
-  wx[(r0 + 1u) * ld + c + 8u] = tf_fast_decode<Mul1>(tf_fast_state_h<H, 5>(c0, c1), tab);
-  wx[(r0 + 8u) * ld + c + 8u] = tf_fast_decode<Mul1>(tf_fast_state_h<H, 6>(c0, c1), tab);
-  wx[(r0 + 9u) * ld + c + 8u] = tf_fast_decode<Mul1>(tf_fast_state_h<H, 7>(c0, c1), tab);
+  wx[(r0 + 0u) * ld + c]      = tf_fast_decode_book<Book>(tf_fast_state_h<H, 0>(c0, c1), tab);
+  wx[(r0 + 1u) * ld + c]      = tf_fast_decode_book<Book>(tf_fast_state_h<H, 1>(c0, c1), tab);
+  wx[(r0 + 8u) * ld + c]      = tf_fast_decode_book<Book>(tf_fast_state_h<H, 2>(c0, c1), tab);
+  wx[(r0 + 9u) * ld + c]      = tf_fast_decode_book<Book>(tf_fast_state_h<H, 3>(c0, c1), tab);
+  wx[(r0 + 0u) * ld + c + 8u] = tf_fast_decode_book<Book>(tf_fast_state_h<H, 4>(c0, c1), tab);
+  wx[(r0 + 1u) * ld + c + 8u] = tf_fast_decode_book<Book>(tf_fast_state_h<H, 5>(c0, c1), tab);
+  wx[(r0 + 8u) * ld + c + 8u] = tf_fast_decode_book<Book>(tf_fast_state_h<H, 6>(c0, c1), tab);
+  wx[(r0 + 9u) * ld + c + 8u] = tf_fast_decode_book<Book>(tf_fast_state_h<H, 7>(c0, c1), tab);
 }
 
 inline void tf_sgmm_decode_tile(const device uchar* trellis, ulong ks, ulong ns, uint halves, uint codebook,
@@ -26,19 +26,26 @@ inline void tf_sgmm_decode_tile(const device uchar* trellis, ulong ks, ulong ns,
                                 threadgroup half* wx, uint ld, uint col_off) {
   const device uchar* ptr = trellis + ulong(kb_idx) * ks + ulong(nt) * ns;
   if (codebook == 2u) {
-    if (halves == 8u)  { tf_sgmm_decode_tile_h<8, true>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 6u)  { tf_sgmm_decode_tile_h<6, true>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 5u)  { tf_sgmm_decode_tile_h<5, true>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 10u) { tf_sgmm_decode_tile_h<10, true>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 12u) { tf_sgmm_decode_tile_h<12, true>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 4u)  { tf_sgmm_decode_tile_h<4, true>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 8u)  { tf_sgmm_decode_tile_h<8, 2u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 6u)  { tf_sgmm_decode_tile_h<6, 2u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 5u)  { tf_sgmm_decode_tile_h<5, 2u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 10u) { tf_sgmm_decode_tile_h<10, 2u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 12u) { tf_sgmm_decode_tile_h<12, 2u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 4u)  { tf_sgmm_decode_tile_h<4, 2u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+  } else if (codebook == 1u) {
+    if (halves == 8u)  { tf_sgmm_decode_tile_h<8, 1u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 6u)  { tf_sgmm_decode_tile_h<6, 1u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 5u)  { tf_sgmm_decode_tile_h<5, 1u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 10u) { tf_sgmm_decode_tile_h<10, 1u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 12u) { tf_sgmm_decode_tile_h<12, 1u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 4u)  { tf_sgmm_decode_tile_h<4, 1u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
   } else {
-    if (halves == 8u)  { tf_sgmm_decode_tile_h<8, false>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 6u)  { tf_sgmm_decode_tile_h<6, false>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 5u)  { tf_sgmm_decode_tile_h<5, false>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 10u) { tf_sgmm_decode_tile_h<10, false>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 12u) { tf_sgmm_decode_tile_h<12, false>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
-    if (halves == 4u)  { tf_sgmm_decode_tile_h<4, false>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 8u)  { tf_sgmm_decode_tile_h<8, 0u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 6u)  { tf_sgmm_decode_tile_h<6, 0u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 5u)  { tf_sgmm_decode_tile_h<5, 0u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 10u) { tf_sgmm_decode_tile_h<10, 0u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 12u) { tf_sgmm_decode_tile_h<12, 0u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
+    if (halves == 4u)  { tf_sgmm_decode_tile_h<4, 0u>(ptr, aligned4, tab, lane, wx, ld, col_off); return; }
   }
   const uint p0 = lane * 8u;
   const uint r0 = 2u * (lane & 3u);

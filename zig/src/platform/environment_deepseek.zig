@@ -121,6 +121,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_DEPTH_JOINT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "false", "1", "on", "true", "2" }, .word_values = &.{ 0, 0, 0, 1, 1, 1, 2 }, .fold = true, .trim = " \t\r\n", .forms = "0 or off or false or 1 or on or true or 2" },
             .{ .name = "TF_DSV41_DEPTH_FAIR", .scope = .dsv41, .kind = .real, .max = 4, .trim = " \t\r\n", .forms = "a finite number from 0 to 4 (default existing fair term)" },
             .{ .name = "TF_DSV41_DEPTH_HOST_MS", .scope = .dsv41, .kind = .real, .max = 100, .trim = " \t\r\n", .forms = "a finite number from 0 to 100 (default existing host term)" },
+            .{ .name = "TF_DSV41_DEPTH_CTX_MS_PER_K", .scope = .dsv41, .kind = .real, .max = 10, .trim = " \t\r\n", .forms = "a finite number from 0 to 10 (ms per 1K context tokens; default 0)" },
             .{ .name = "TF_DSV41_DRAFT_PLAIN_STREAMS", .scope = .dsv41, .kind = .size, .max = 16, .trim = " \t\r\n", .forms = "a whole count 0..16 (default 0)" },
             .{ .name = "TF_DSV41_LOOKUP_MIN", .scope = .dsv41, .kind = .u64, .min = 1, .max = 64, .trim = " ", .empty_default_only = true, .forms = "a whole count 1..64 (default 4)" },
             .{ .name = "TF_DSV41_MAX_ROWS", .scope = .dsv41, .kind = .u64, .min = 2, .max = 16, .trim = " ", .empty_default_only = true, .forms = "a whole count 2..16 (default 16)" },

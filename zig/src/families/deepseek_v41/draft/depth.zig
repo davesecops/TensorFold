@@ -21,6 +21,7 @@ pub const Settings = struct {
     joint: u2 = 1,
     fair: f64 = joint.fair,
     host_ms: f64 = joint.host_ms,
+    ctx_ms_per_k: f64 = 0.0, // TF_DSV41_DEPTH_CTX_MS_PER_K: context-dependent fixed round ms per 1024 tokens
     max_rows: u64 = 64,
     code_accept: bool = false, // TF_DSV41_CODE_ACCEPT: expand high-acceptance short-context chains
     context_bucket: u64 = 2048, // TF_DSV41_GRAPH_BUCKET; short contexts only use its linear buckets
@@ -97,6 +98,7 @@ pub const Slot = struct {
     q1: ?f64 = null,
     rows: usize = 0,
     keep: usize = 0,
+    pos: u64 = 0,
     ms: ?f64 = null, // a tree round's modelled ms
 
     fn use(st: *Slot, conf: []const f64) void {
@@ -169,6 +171,13 @@ pub const Depth = struct {
         return &s.*.?;
     }
 
+    /// Fixed non-verify ms for a single-slot round at `pos`: joint==2 host_ms plus optional context slope.
+    pub fn slotFixedMs(d: *const Depth, pos: u64) f64 {
+        const host: f64 = if (d.set.joint == 2) d.set.host_ms else 0.0;
+        const ctx: f64 = if (d.set.ctx_ms_per_k > 0.0 and pos < std.math.maxInt(u64)) (@as(f64, @floatFromInt(pos)) / 1024.0) * d.set.ctx_ms_per_k else 0.0;
+        return host + ctx;
+    }
+
     /// The slot's committed tokens per modelled ms over its recent rounds (two a drafting 2-row round before any).
     pub fn rate(d: *Depth, slot: u32) !f64 {
         const st = try d.state(slot);
@@ -176,7 +185,7 @@ pub const Depth = struct {
             const s = st.rounds.sums();
             return s.tokens / s.ms;
         }
-        return 2.0 / (d.costs.windowMs(2) + d.costs.draft);
+        return 2.0 / (d.costs.windowMs(2) + d.costs.draft + d.slotFixedMs(st.pos));
     }
 
     fn least(d: *const Depth, alone: bool, first: ?u32) usize {
@@ -314,7 +323,10 @@ pub const Depth = struct {
         d.close();
         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
         if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
-            for (asks, ks) |a, *k| k.* = try d.chooseFor(a.slot, a.conf, a.most, alone, a.first, a.sampled);
+            for (asks, ks) |a, *k| {
+                (try d.state(a.slot)).pos = a.position;
+                k.* = try d.chooseFor(a.slot, a.conf, a.most, alone, a.first, a.sampled);
+            }
             // Exact-row single windows have no paid padding to spend.
             return;
         }
@@ -430,6 +442,7 @@ pub const Depth = struct {
         }
         var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
         if (st.ms) |m| ms = m;
+        ms += d.slotFixedMs(st.pos);
         st.rounds.push(.{ .tokens = got, .ms = ms });
         st.used_len = 0;
         st.drafted = false;
@@ -578,4 +591,23 @@ test "exact_tree_rows rejects underpriced losing branches while preserving linea
     try std.testing.expect(lose.k >= 2);
     const win = try d.chooseTreeFor(0, &.{ 0.42, 0.85, 0.82, 0.80, 0.78 }, 5, &.{0.40}, true, 1, .{ .ms = 0.4, .rows = true }, 4, true);
     try std.testing.expect(win.lens[0] >= 2 and win.k >= 3);
+}
+
+test "single-slot joint=2 includes host_ms and ctx_ms_per_k in rate and record" {
+    const gpa = std.testing.allocator;
+    var verify: [16]f64 = undefined;
+    for (&verify, 0..) |*v, r| v.* = 26.6 + 5.0 * @as(f64, @floatFromInt(r));
+    var base = try Depth.init(gpa, .{ .verify = &verify, .draft = 5.2, .slot = 0.0 }, 7, .{ .joint = 1 });
+    defer base.deinit();
+    var tuned = try Depth.init(gpa, .{ .verify = &verify, .draft = 5.2, .slot = 0.0 }, 7, .{ .joint = 2, .host_ms = 3.0, .ctx_ms_per_k = 0.12 });
+    defer tuned.deinit();
+    const ask = [_]Depth.Ask{.{ .slot = 0, .conf = &.{ 0.8, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3 }, .most = 7, .first = 1, .position = 51200 }};
+    var kb: [1]usize = undefined;
+    var kt: [1]usize = undefined;
+    try base.chooseJoint(&ask, 0, 0, true, &kb);
+    try tuned.chooseJoint(&ask, 0, 0, true, &kt);
+    try base.record(0, 1 + kb[0], 3, null);
+    try tuned.record(0, 1 + kt[0], 3, null);
+    try std.testing.expect(try tuned.rate(0) < try base.rate(0));
+    try std.testing.expect(kt[0] >= kb[0]);
 }

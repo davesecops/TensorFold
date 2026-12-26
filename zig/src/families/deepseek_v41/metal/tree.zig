@@ -43,6 +43,9 @@ pub const Open = struct {
     rowmap: [R]u32 = undefined,
     /// tree rows whose choice is in (the launch phase)
     done: [R]bool = undefined,
+    /// combined multi-chain DSpark taps (all chains concatenated so ingest works pre-keep on any branch)
+    taps_buf: ?mtl.Buffer = null,
+    taps_rows: u32 = 0,
     draws: []const u64 = &.{},
     sampling: ?host.lanes.Sampling = null,
     out: []u32 = &.{},
@@ -109,6 +112,7 @@ pub const Tree = struct {
             sh.kv.deinit();
         }
         tr.shadows.deinit(t.a);
+        for (tr.open) |*o| if (o.taps_buf) |b| b.deinit();
         t.a.free(tr.open);
     }
 
@@ -125,6 +129,14 @@ pub const Tree = struct {
     pub fn map(tr: *const Tree, slot: u32) ?[]const u32 {
         const o = tr.of(slot) orelse return null;
         return if (o.live) o.rowmap[0..o.rows] else null;
+    }
+
+    /// Combined multi-chain taps buffer and map for all tree nodes while the slot's tree window is live.
+    pub fn tapsOf(tr: *const Tree, slot: u32) ?struct { buf: mtl.Buffer, rows: u32, map: []const u32 } {
+        const o = tr.of(slot) orelse return null;
+        if (!o.live) return null;
+        const b = o.taps_buf orelse return null;
+        return .{ .buf = b, .rows = o.taps_rows, .map = o.rowmap[0..o.rows] };
     }
 
     /// The slot ran another window: its tree is over.
@@ -161,6 +173,7 @@ pub const Tree = struct {
         if (tr.open.len < t.slots.len) {
             const all = try t.a.alloc(Open, t.slots.len);
             @memset(all, .{});
+            for (tr.open) |*o| if (o.taps_buf) |b| b.deinit();
             t.a.free(tr.open);
             tr.open = all;
         }
@@ -223,7 +236,7 @@ pub const Tree = struct {
                 r.end();
             }
         }
-        for (trees[0..n]) |slot| tr.finish(t, slot);
+        for (trees[0..n]) |slot| try tr.finish(t, slot);
     }
 
     /// One tree's checks, chains and shadows (synced to its slot), and its main chain's ids on the slot.
@@ -238,8 +251,9 @@ pub const Tree = struct {
         if (out.len < g.tokens.len or g.start + g.tokens.len > s.kv.limit) return error.BadRows;
         for (g.tokens) |id| if (id >= c.vocab) return error.BadToken;
         const o = &tr.open[g.slot];
-        o.* = .{};
-        errdefer o.* = .{};
+        const tb = o.taps_buf;
+        o.* = .{ .taps_buf = tb };
+        errdefer o.* = .{ .taps_buf = tb };
         try o.split(g);
         o.pending = true; // the shadows it picks are taken for this round
         for (o.chains[1..o.n_chains]) |*ch| ch.shadow = try tr.pick(t, g.slot);
@@ -284,7 +298,7 @@ pub const Tree = struct {
     }
 
     /// After the launches: the slot's window is its main chain's, its tree waits for the keep.
-    fn finish(tr: *Tree, t: *Target, slot: u32) void {
+    fn finish(tr: *Tree, t: *Target, slot: u32) !void {
         const o = &tr.open[slot];
         const s = &t.slots[slot];
         s.base = o.start;
@@ -298,7 +312,33 @@ pub const Tree = struct {
         t.stats.rows += o.rows;
         tr.stats.trees += 1;
         if (slot < tr.stats.by_slot.len) tr.stats.by_slot[slot] += 1;
-        o.mapChain(0);
+        if (s.kv.taps) |main_tb| {
+            var total_rows: u32 = 0;
+            for (o.chains[0..o.n_chains]) |ch| total_rows += ch.n;
+            const rb = tapBytes(t.env.c);
+            const need = @as(usize, total_rows) * rb;
+            if (o.taps_buf == null or o.taps_buf.?.length() < need) {
+                if (o.taps_buf) |old| old.deinit();
+                const cap_rows = @max(total_rows, 4 * R);
+                o.taps_buf = try t.env.device.buffer(@as(usize, cap_rows) * rb, mtl.ResourceOptions.shared);
+            }
+            const dst = o.taps_buf.?.contents();
+            @memset(o.rowmap[0..o.rows], unrun);
+            var off: u32 = 0;
+            for (o.chains[0..o.n_chains], 0..) |ch, k| {
+                const src_tb = if (ch.shadow) |j| tr.shadows.items[j].kv.taps.? else main_tb;
+                const nbytes = @as(usize, ch.n) * rb;
+                @memcpy(dst[@as(usize, off) * rb ..][0..nbytes], src_tb.contents()[0..nbytes]);
+                for (ch.rows[0..ch.n], 0..) |row, i| if (o.home[row] == k) {
+                    o.rowmap[row] = off + @as(u32, @intCast(i));
+                };
+                off += ch.n;
+            }
+            o.taps_rows = total_rows;
+        } else {
+            o.mapChain(0);
+            o.taps_rows = 0;
+        }
         o.live = true;
     }
 
@@ -313,7 +353,7 @@ pub const Tree = struct {
         if (path.len > ch.n) return error.NotAPath;
         for (path, ch.rows[0..path.len]) |r, row| if (r != row) return error.NotAPath;
         o.pending = false;
-        o.mapChain(k);
+        if (o.taps_buf == null) o.mapChain(k);
         const j = ch.shadow orelse return;
         const s = &t.slots[slot];
         const sh = &tr.shadows.items[j];

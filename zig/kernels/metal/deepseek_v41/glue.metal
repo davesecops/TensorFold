@@ -70,6 +70,14 @@ TF_RMS(float, "tf_dsv41_rms_f32w")
   if (TF_CTL == 4 && i == 0) Y[n] = bfloat(1.0f);
 }
 
+// In-place bf16 routed + bf16 shared join for overlapped Hybrid Dual-ANE shared-expert prefill.
+[[kernel, max_total_threads_per_threadgroup(64)]] void tf_dsv41_moe_join_bf16(
+    const device bfloat* routed [[buffer(0)]], const device bfloat* shared [[buffer(1)]], device bfloat* Y [[buffer(2)]],
+    constant uint& n [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+  if (i >= n) return;
+  Y[i] = bfloat(float(routed[i]) + float(shared[i]));
+}
+
 // h.mean(dim=2) over the hc copies (model.py:1269): out = bf16(((c0 + c1) + c2) + ... / hc), fp32 adds in copy order.
 [[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_hc_mean(
     const device bfloat* X [[buffer(0)]], device bfloat* Y [[buffer(1)]], constant TfMeanArgs& a [[buffer(2)]],

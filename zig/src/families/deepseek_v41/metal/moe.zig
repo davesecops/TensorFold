@@ -41,6 +41,7 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
         return encodeFused(x, e, w, separate, j, fin, next);
     }
     if (w.x3) |*m| return @import("moe_exl3.zig").encode(x, e, w, m, sh, j, fin);
+    if (w.x3_routed) |*m| return @import("moe_exl3.zig").encodeHybrid(x, e, w, m, sh, j, fin);
     if (w.tfq6) |*m| return @import("moe_tfq6.zig").encode(x, e, w, m, sh, j, fin);
     const s = x.s;
     const gp = &x.p.glue;
@@ -49,6 +50,7 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
     try ex.check(call);
     const route: ex.Route = .{ .ids = cv(ex.Ref, s.picks), .weights = cv(ex.Ref, s.wts), .slots = cv(ex.Ref, s.plan[0]), .nslots = cv(ex.Ref, s.plan[1]), .pairs = cv(ex.Ref, s.plan[2]), .where = cv(ex.Ref, s.plan[3]) };
     const rt = @import("non_bos_guard.zig").decode(x, w);
+    const ep = try x.p.routed(w.fp4_striped);
     const table: ex.Ref = .{ .buf = w.table };
     if (sh.plan) |pp| {
         // the gate's logits, route and plan in one launch beside the shared FP8 w1 and w3 and act_quant(x)
@@ -73,10 +75,10 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
             pipelines.xdec.encodeDown(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
             e.barrier();
         } else {
-            ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
+            ex.upCoded(ep, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
             e.barrier();
             try sharedDown(x, e, w, s.sactq);
-            ex.down(&x.p.experts, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
+            ex.down(ep, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
             e.barrier();
         }
         return joinWith(x, e, sh, j, call, next);
@@ -95,10 +97,10 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
     ex.plan(&x.p.experts, e, route, call);
     ex.quant(&x.p.experts, e, cv(ex.Ref, s.hn2), cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), call);
     e.barrier();
-    ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
+    ex.upCoded(ep, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
     e.barrier();
     try sharedDown(x, e, w, s.sactq);
-    ex.down(&x.p.experts, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
+    ex.down(ep, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
     e.barrier();
     joinWith(x, e, sh, j, call, next);
 }
@@ -133,7 +135,9 @@ pub fn sharedUp(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, i
     const s = x.s;
     const w1 = w.shared[0];
     const w3 = w.shared[2];
-    if (w1.w.buf.id != w3.w.buf.id or w1.s.buf.id != w3.s.buf.id) {
+    // The FP8 batch has independent, possibly negative byte strides. Each
+    // packed matrix instead has its own scale base. Keep the two in one wave.
+    if ((x.rows <= 16 and (w1.mx != null or w3.mx != null)) or w1.w.buf.id != w3.w.buf.id or w1.s.buf.id != w3.s.buf.id) {
         try x.proj(e, in, w1, s.sg, false);
         return x.proj(e, in, w3, s.su, false);
     }

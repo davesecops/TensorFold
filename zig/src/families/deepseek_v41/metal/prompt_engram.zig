@@ -31,12 +31,11 @@ pub fn encode(b: *const pb.Bufs, x: *const pl.Px, e: mtl.ComputeEncoder, l: *con
     const st = plus(streams, @as(usize, r0) * 8 * x.c.hidden);
     try eng.encodeAq(ep, e, cv(eng.Ref, plus(b.rows[li], @as(usize, r0) * kn[0] * 2)), cv(eng.Ref, b.emb), call);
     e.barrier();
-    const mma = pipelines.fp8_mma;
     if (x3) |v| {
         try x.x3Proj(e, v, b.emb, b.ekv, rows, false);
     } else if (bf16) |v| {
         try x.mv(e, b.emb, v.w, b.ekv, rows, v.k, v.n, false);
-    } else try mma.encode(&x.p.mma, e, cv(mma.Ref, b.emb), cv(mma.Ref, w.wkv.w), cv(mma.Ref, w.wkv.s), cv(mma.Ref, b.ekv), .{ .k = w.wkv.k, .n = w.wkv.n, .rows = rows, .out = .bf16 });
+    } else try x.proj(e, b.emb, w.wkv, b.ekv, rows);
     e.barrier();
     try eng.encodeGate(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, w.q), cv(eng.Ref, w.k), cv(eng.Ref, plus(b.mask, r0)), cv(eng.Ref, b.gate), call);
     e.barrier();

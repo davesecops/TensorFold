@@ -53,14 +53,38 @@ inline void tf_fast_hadamard(thread float (&v)[4], uint lane) {
 inline half tf_fast_mul1(ushort state) {
   const uint x = uint(state) * (TF_FAST_CTL == 1 ? 0x83DCD12Eu : 0x83DCD12Du);
   const uint bs = (x & 0x00FF00FFu) + ((x >> 8u) & 0x00FF00FFu);
+#ifdef TF_EXL3_APPLE9
+  // Both partial byte sums fit in nine bits. Their sum is at most 1020.
+  const half hs = as_type<half>(ushort((bs + (bs >> 16u)) | 0x6400u));
+#else
   const half hs = as_type<half>(ushort((bs * 0x00010001u + 0x64000000u) >> 16u));
+#endif
   return fma(hs, as_type<half>(ushort(0x1EEEu)), as_type<half>(ushort(0xC931u)));
+}
+
+// Paired bit-exact mul1 decode: dual-issue half2 FMA (+10% ALU on Apple9, 0/65536 mismatches).
+inline half2 tf_fast_mul1_pair(ushort sa, ushort sb) {
+  const uint mul = TF_FAST_CTL == 1 ? 0x83DCD12Eu : 0x83DCD12Du;
+  const uint xa = uint(sa) * mul;
+  const uint xb = uint(sb) * mul;
+  const uint bsa = (xa & 0x00FF00FFu) + ((xa >> 8u) & 0x00FF00FFu);
+  const uint bsb = (xb & 0x00FF00FFu) + ((xb >> 8u) & 0x00FF00FFu);
+  const ushort2 ha = as_type<ushort2>(bsa);
+  const ushort2 hb = as_type<ushort2>(bsb);
+  const half2 h2 = as_type<half2>(ushort2(ha.x + ha.y, hb.x + hb.y) | ushort2(0x6400u));
+  return fma(h2, half2(as_type<half>(ushort(0x1EEEu))), half2(as_type<half>(ushort(0xC931u))));
 }
 
 // Bit-exact register-only mcg decode: both FP16 terms and their FP32 sum are exact before the one FP16 rounding.
 inline half tf_fast_mcg(ushort state) {
-  const uint x = ((uint(state) * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  const uint mul = TF_FAST_CTL == 1 ? 0xCBAC1FEEu : 0xCBAC1FEDu;
+  const uint x = ((uint(state) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u;
   return half(float(as_type<half>(ushort(x))) + float(as_type<half>(ushort(x >> 16u))));
+}
+
+template <bool Mcg>
+inline half tf_fast_reg_decode(ushort state) {
+  return Mcg ? tf_fast_mcg(state) : tf_fast_mul1(state);
 }
 
 template <bool Mul1>
@@ -138,6 +162,10 @@ inline void tf_fast_funnel(uint w0, uint w1, uint w2, TfFastWalk walk, thread ui
   if (H == 8u) {
     c0 = (w0 << 20u) | (w1 >> 12u);
     c1 = w1 << 20u;
+  } else if (H == 4u || H == 5u || H == 6u || H == 10u || H == 12u) {
+    // For all supported widths <= 12, start & 31 is strictly nonzero across all 32 lanes.
+    c0 = (w0 << walk.bit) | (w1 >> walk.shift);
+    c1 = Two ? (w1 << walk.bit) : ((w1 << walk.bit) | (w2 >> walk.shift));
   } else {
     c0 = (w0 << walk.bit) | ((w1 >> walk.shift) & walk.mask);
     c1 = Two ? (w1 << walk.bit) : ((w1 << walk.bit) | ((w2 >> walk.shift) & walk.mask));
@@ -189,18 +217,18 @@ inline void tf_fast_accum_scalar8(uint c0, uint c1, half2 xa, half2 xb,
   a[7] = tf_fast_fma_step(float(xb.y), float(tf_fast_decode_book<Book>(tf_fast_state_h<H, 7>(c0, c1), tab)), a[7]);
 }
 
-template <uint H, uint R>
+template <uint H, uint R, bool Mcg = false>
 inline void tf_fast_accum_scalar8_multi(uint c0, uint c1,
                                         const thread half2 (&xa)[R], const thread half2 (&xb)[R],
                                         thread float (&a)[R][8]) {
-  const float wv0 = float(tf_fast_mul1(tf_fast_state_h<H, 0>(c0, c1)));
-  const float wv1 = float(tf_fast_mul1(tf_fast_state_h<H, 1>(c0, c1)));
-  const float wv2 = float(tf_fast_mul1(tf_fast_state_h<H, 2>(c0, c1)));
-  const float wv3 = float(tf_fast_mul1(tf_fast_state_h<H, 3>(c0, c1)));
-  const float wv4 = float(tf_fast_mul1(tf_fast_state_h<H, 4>(c0, c1)));
-  const float wv5 = float(tf_fast_mul1(tf_fast_state_h<H, 5>(c0, c1)));
-  const float wv6 = float(tf_fast_mul1(tf_fast_state_h<H, 6>(c0, c1)));
-  const float wv7 = float(tf_fast_mul1(tf_fast_state_h<H, 7>(c0, c1)));
+  const float wv0 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 0>(c0, c1)));
+  const float wv1 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 1>(c0, c1)));
+  const float wv2 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 2>(c0, c1)));
+  const float wv3 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 3>(c0, c1)));
+  const float wv4 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 4>(c0, c1)));
+  const float wv5 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 5>(c0, c1)));
+  const float wv6 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 6>(c0, c1)));
+  const float wv7 = float(tf_fast_reg_decode<Mcg>(tf_fast_state_h<H, 7>(c0, c1)));
   TF_FAST_UNROLL
   for (uint r = 0u; r < R; ++r) {
     a[r][0] = tf_fast_fma_step(float(xa[r].x), wv0, a[r][0]);

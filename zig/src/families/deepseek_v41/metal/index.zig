@@ -59,6 +59,9 @@ const TopkPartArgs = extern struct {
     parts: u32,
 };
 
+const UnpackQArgs = extern struct { rows: u32, w_stride: u32, w_scale: f32 };
+const UnpackKArgs = extern struct { keys: u32, ik_stride: u32 };
+
 pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 
 pub const Pipelines = struct {
@@ -80,6 +83,11 @@ pub const Pipelines = struct {
     /// the parallel top-512's stage 1 over a row's slices and stage 2 over their candidates
     topk_part: mtl.Pipeline,
     topk_merge: mtl.Pipeline,
+    /// TF-11B: O(R+K) pre-unboxed FP16 Q/IK + exact 0-ULP grouped score kernel (TF_DSV41_IX_F16=1)
+    unpack_q_f16: mtl.Pipeline,
+    unpack_k_f16: mtl.Pipeline,
+    score_f16: mtl.Pipeline,
+    f16_enabled: bool = false,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSourceWith(device, sources.dsv41.index, false, true);
@@ -120,8 +128,17 @@ pub const Pipelines = struct {
         p.dec_segs = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_dec_segs", false);
         errdefer p.dec_segs.deinit();
         const topk = try loadTopkParts(device);
+        errdefer topk.part.deinit();
+        errdefer topk.merge.deinit();
         p.topk_part = topk.part;
         p.topk_merge = topk.merge;
+        p.unpack_q_f16 = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_unpack_q_f16", false);
+        errdefer p.unpack_q_f16.deinit();
+        p.unpack_k_f16 = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_unpack_k_f16", false);
+        errdefer p.unpack_k_f16.deinit();
+        p.score_f16 = try mtl.Pipeline.init(device, lib, "tf_dsv41_ix_scores_f16", false);
+        errdefer p.score_f16.deinit();
+        p.f16_enabled = try @import("sys").environment.read(bool, "TF_DSV41_IX_F16", false);
         return p;
     }
 
@@ -137,6 +154,9 @@ pub const Pipelines = struct {
         p.dec_segs.deinit();
         p.topk_part.deinit();
         p.topk_merge.deinit();
+        p.unpack_q_f16.deinit();
+        p.unpack_k_f16.deinit();
+        p.score_f16.deinit();
     }
 };
 
@@ -162,6 +182,52 @@ pub fn loadTopk512(device: mtl.Device) !mtl.Pipeline {
     const lib = try mtl.Library.fromSource(device, sources.dsv41.topk512, mtl.CompileOptions.mlx());
     defer lib.deinit();
     return mtl.Pipeline.init(device, lib, "tf_topk512", false);
+}
+
+/// TF-11B: Unpack Q [rows][2048] FP4 + W -> QF [rows][32][128] half + WE [rows][32] fp32.
+pub fn encodeUnpackQF16(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, w: Ref, qf: Ref, we: Ref, rows: u32, w_stride: u32, w_scale: f32) void {
+    const args = UnpackQArgs{ .rows = rows, .w_stride = w_stride, .w_scale = w_scale };
+    e.setPipeline(p.unpack_q_f16);
+    for ([_]Ref{ q, w, qf, we }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 4);
+    e.dispatchThreads(mtl.Size.of(heads, rows, 1), mtl.Size.of(heads, @min(rows, 8), 1));
+}
+
+/// TF-11B-v3: Unpack IK [keys][ik_stride] FP4 -> pair-packed KF [(keys+1)/2][8][16][2] half + KS [keys][4] E8M0.
+pub fn encodeUnpackKF16(p: *const Pipelines, e: mtl.ComputeEncoder, ik: Ref, kf: Ref, ks: Ref, keys: u32, ik_stride: u32) void {
+    const pairs = (keys + 1) / 2;
+    const args = UnpackKArgs{ .keys = keys, .ik_stride = ik_stride };
+    e.setPipeline(p.unpack_k_f16);
+    for ([_]Ref{ ik, kf, ks }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 3);
+    e.dispatchThreads(mtl.Size.of(pairs, 1, 1), mtl.Size.of(@min(pairs, 128), 1, 1));
+}
+
+/// TF-11B: Score lane-packed QF/WE and original QS against pair-packed KF/KS (IXKT_F16=2) into S [rows][keys] fp32.
+pub fn encodeF16(p: *const Pipelines, e: mtl.ComputeEncoder, qf: Ref, we: Ref, kf: Ref, ks: Ref, s: Ref, cm: Ref, qs: Ref, c: Call) !void {
+    try check(c);
+    const groups = (c.rows + rows_group - 1) / rows_group;
+    const chunks_est = target_groups / groups + 1;
+    const ch = if (c.chunk != 0) c.chunk else @min(c.keys, std.math.clamp((c.keys / chunks_est + 15) / 16 * 16, 16, 1024));
+    if (ch < c.keys and ch % 2 != 0) return error.BadIxChunk;
+    const args = Args{
+        .rows = c.rows,
+        .keys = c.keys,
+        .start = c.start,
+        .ratio = c.ratio,
+        .chunk = ch,
+        .out_stride = c.keys,
+        .w_stride = c.w_stride,
+        .ik_stride = c.ik_stride,
+        .mask_stride = c.mask_stride,
+        .w_scale = c.w_scale,
+    };
+    e.setPipeline(p.score_f16);
+    for ([_]Ref{ qf, we, kf, ks, s, cm }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+    e.setValue(args, 6);
+    e.setBuffer(qs.buf, qs.off, 7);
+    const chunks = (c.keys + args.chunk - 1) / args.chunk;
+    e.dispatchGroups(mtl.Size.of(chunks, groups, 1), mtl.Size.of(32 * simdgroups, 1, 1));
 }
 
 pub fn check(c: Call) !void {
@@ -328,7 +394,7 @@ const dec_r1_min_keys = 16384;
 /// `encode` for decode's rows (a launch of one slot): multi-row long context uses MMA, else dynamic chunks.
 pub fn encodeDecode(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, qs: Ref, w: Ref, ik: Ref, s: Ref, cm: Ref, c: Call) !void {
     try check(c);
-    if (c.chunk == 0 and c.keys >= 16384 and c.rows >= 2) return encode(p, e, q, qs, w, ik, s, cm, c);
+    if (c.chunk == 0 and c.rows >= 2 and @as(u64, c.keys) * c.rows >= 16384) return encode(p, e, q, qs, w, ik, s, cm, c);
     const chunk = if (c.chunk != 0) c.chunk else decChunkOf(c.rows, c.keys);
     const args = Args{ .rows = c.rows, .keys = c.keys, .start = c.start, .ratio = c.ratio, .chunk = chunk, .out_stride = c.keys, .w_stride = c.w_stride, .ik_stride = c.ik_stride, .mask_stride = c.mask_stride, .w_scale = c.w_scale };
     e.setPipeline(if (c.rows == 1 and c.keys >= dec_r1_min_keys) p.dec_r1 else p.dec);

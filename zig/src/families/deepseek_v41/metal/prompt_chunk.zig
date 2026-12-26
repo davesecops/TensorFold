@@ -21,6 +21,8 @@ pub const Chunk = struct {
     last: usize = 0,
     prev_end: f64 = 0,
     has_prev: bool = false,
+    worker: ?*@import("hetero.zig").Worker = null,
+    done: u64 = 0,
 
     pub fn open(ch: *Chunk, q: mtl.Queue) void {
         ch.cbs[ch.n] = q.commandBuffer();
@@ -110,6 +112,59 @@ pub const Chunk = struct {
         ch.open(q);
     }
 
+    pub fn retireOldest(ch: *Chunk, keep_tail: usize) !void {
+        if (ch.n <= keep_tail) return;
+        const drop_n = ch.n - keep_tail;
+        for (ch.cbs[0..drop_n]) |cb| cb.wait();
+        for (ch.cbs[0..drop_n]) |cb| try submitted(cb);
+        for (ch.cbs[0..drop_n]) |cb| ch.gpu_s += cb.gpuSeconds();
+        for (ch.cbs[0..drop_n], ch.at[0..drop_n], 0..) |cb, at, k| {
+            const ready = if (k == 0) (if (ch.has_prev) @max(at, ch.prev_end) else at) else @max(at, ch.cbs[k - 1].gpuEnd());
+            ch.late_s += @max(0, cb.gpuStart() - ready);
+        }
+        ch.prev_end = ch.cbs[drop_n - 1].gpuEnd();
+        ch.has_prev = true;
+        const rem = ch.n - drop_n;
+        for (0..rem) |i| {
+            ch.cbs[i] = ch.cbs[drop_n + i];
+            ch.at[i] = ch.at[drop_n + i];
+        }
+        ch.n = rem;
+    }
+
+    /// The producer completes the plan, tiles, codes and activations. The next
+    /// concurrent buffer does only work disjoint from the host's writes.
+    pub fn handoff(ch: *Chunk, q: mtl.Queue, worker: *@import("hetero.zig").Worker, job: @import("hetero.zig").Job) !void {
+        ch.e.end();
+        const cb = ch.cbs[ch.n - 1];
+        cb.signal(worker.event, 2 * worker.calls + 1);
+        ch.at[ch.n - 1] = mtl.clock.seconds();
+        cb.commit();
+        ch.live = false;
+        ch.worker = worker;
+        ch.done = worker.publish(job, cb);
+        if (ch.n == cap) try ch.retireOldest(1);
+        ch.open(q);
+    }
+
+    pub fn resumeAfterHost(ch: *Chunk, q: mtl.Queue) !void {
+        ch.close();
+        if (ch.n >= 8) try ch.retireOldest(6);
+        ch.cbs[ch.n] = q.commandBuffer();
+        ch.cbs[ch.n].waitFor(ch.worker.?.event, ch.done);
+        ch.e = ch.cbs[ch.n].compute(.concurrent);
+        ch.n += 1;
+        ch.live = true;
+        ch.last = 0;
+    }
+
+    fn drainHost(ch: *const Chunk) bool {
+        const w = ch.worker orelse return true;
+        // An abandoned consumer may never have committed its GPU wait.
+        while (w.event.value() < ch.done) _ = w.event.wait(ch.done, 100);
+        return !w.failed.swap(false, .acq_rel);
+    }
+
     /// Splits the open buffer when its constants reach the watermark.
     pub fn room(ch: *Chunk, q: mtl.Queue) !void {
         if (!ch.live or ch.n == 0) return;
@@ -132,11 +187,13 @@ pub const Chunk = struct {
             ch.live = false;
         }
         for (ch.cbs[0..ch.n]) |cb| cb.wait();
+        _ = ch.drainHost();
     }
 
     /// Waits for every buffer, then reports the first failure (none still runs when the caller reuses the set).
     pub fn wait(ch: *const Chunk) !void {
         for (ch.cbs[0..ch.n]) |cb| cb.wait();
+        if (!ch.drainHost()) return error.PromptOffloadFailed;
         for (ch.cbs[0..ch.n]) |cb| try submitted(cb);
     }
 

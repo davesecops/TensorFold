@@ -86,7 +86,7 @@ fn baseArgs(k: usize, n: usize, r: Rows) !FastArgs {
     };
 }
 
-fn encodeRotateIn(p: *const Pipelines, e: mtl.ComputeEncoder, x: View, su: View, rot: View, a: FastArgs, r: Rows, routes: View, descriptors: View) void {
+fn rotateInNoBarrier(p: *const Pipelines, e: mtl.ComputeEncoder, x: View, su: View, rot: View, a: FastArgs, r: Rows, routes: View, descriptors: View) void {
     e.setPipeline(p.rotate_in);
     bind(e, x, 0);
     bind(e, su, 1);
@@ -97,6 +97,10 @@ fn encodeRotateIn(p: *const Pipelines, e: mtl.ComputeEncoder, x: View, su: View,
     bind(e, descriptors, 6);
     const width: usize = (a.k / 128 + 3) / 4;
     e.dispatchGroups(.{ .width = width, .height = a.rows }, .{ .width = 128 });
+}
+
+fn encodeRotateIn(p: *const Pipelines, e: mtl.ComputeEncoder, x: View, su: View, rot: View, a: FastArgs, r: Rows, routes: View, descriptors: View) void {
+    rotateInNoBarrier(p, e, x, su, rot, a, r, routes, descriptors);
     e.barrier();
 }
 
@@ -115,6 +119,26 @@ fn encodeRotateOut(p: *const Pipelines, e: mtl.ComputeEncoder, sums: View, sv: V
     e.barrier();
 }
 
+/// Rotate-out for a dense Apple9 projection wave without a trailing barrier (caller closes the wave).
+pub fn apple9RotateOut(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, sums: View, y: View, rows: u32, f32_out: bool) !void {
+    const r: Rows = .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 };
+    var a = try baseArgs(m.k, m.n, r);
+    a.sv_signs = @intFromBool(m.svh_format == .packed_signs);
+    a.has_bias = @intFromBool(m.bias != null);
+    const bias = m.bias orelse m.svh;
+    e.setPipeline(p.rotate_out);
+    bind(e, sums, 0);
+    bind(e, m.svh, 1);
+    bind(e, bias, 2);
+    bind(e, y, 3);
+    e.setValue(a, 4);
+    bind(e, sums, 5);
+    bind(e, sums, 6);
+    bind(e, sums, 7);
+    const width: usize = (a.n / 128 + 3) / 4;
+    e.dispatchGroups(.{ .width = width, .height = a.rows }, .{ .width = 128 });
+}
+
 fn encodeRotateOutReduce(p: *const Pipelines, e: mtl.ComputeEncoder, partials: View, sv: View, bias: View, y: View, a: FastArgs, r: Rows) void {
     e.setPipeline(p.rotate_out_reduce);
     bind(e, partials, 0);
@@ -126,6 +150,61 @@ fn encodeRotateOutReduce(p: *const Pipelines, e: mtl.ComputeEncoder, partials: V
     const width: usize = (a.n / 128 + 3) / 4;
     e.dispatchGroups(.{ .width = width, .height = a.rows }, .{ .width = 128 });
     e.barrier();
+}
+
+/// Only aligned mul1 or mcg tiles. The unsplit prefill variant requires whole 64-row tiles.
+pub fn apple9Eligible(p: *const Pipelines, m: Matrix, rows: usize) bool {
+    if (p.apple9 == null or (m.codebook != .mul1 and m.codebook != .mcg) or rows == 0) return false;
+    // The one-simdgroup prefill kernel needs at least 4M elements (~2048 TGs) to beat sgmm_prefill_64 on Apple9.
+    if (rows > 16 and (rows % 64 != 0 or rows * m.n < 4 * 1024 * 1024)) return false;
+    if (m.k % 128 != 0 or m.n % 128 != 0 or (m.trellis.offset | m.nStride() | (m.kStride() catch return false)) % 4 != 0) return false;
+    return switch (m.width.halves) {
+        5, 6, 8, 10, 12 => true,
+        else => false,
+    };
+}
+
+/// Rotate once per input row, sharing the barrier with the rest of a projection wave.
+pub fn apple9Rotate(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: View, rot: View, rows: u32) !void {
+    const r: Rows = .{ .count = rows, .x_stride = m.k, .y_stride = m.n };
+    var a = try baseArgs(m.k, m.n, r);
+    a.su_signs = @intFromBool(m.suh_format == .packed_signs);
+    rotateInNoBarrier(p, e, x, m.suh, rot, a, r, rot, rot);
+}
+
+pub fn apple9Sums(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, rot: View, sums: View, rows: u32) !void {
+    var a = try baseArgs(m.k, m.n, .{ .count = rows, .x_stride = m.k, .y_stride = m.n });
+    a.halves = m.width.halves;
+    a.codebook = @intCast(@backingInt(m.codebook));
+    a.tile_k_stride = try m.kStride();
+    a.tile_n_stride = m.nStride();
+    const index: usize = if (rows <= 8) 0 else if (rows <= 16) 1 else 2;
+    e.setPipeline(p.apple9.?[index]);
+    bind(e, rot, 0);
+    bind(e, m.trellis, 1);
+    bind(e, sums, 2);
+    e.setValue(a, 3);
+    const prefill = index == 2;
+    e.dispatchGroups(.{ .width = if (prefill) m.n / 32 else m.n / 16, .height = if (prefill) rows / 64 else 1 }, .{ .width = if (prefill) 32 else 512 });
+}
+
+/// SGMM 64-row sums without a trailing barrier for concurrent dense prompt waves.
+pub fn sgmm64Sums(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, rot: View, sums: View, rows: u32) !void {
+    var a = try baseArgs(m.k, m.n, .{ .count = rows, .x_stride = m.k, .y_stride = m.n });
+    a.halves = m.width.halves;
+    a.codebook = @intCast(@backingInt(m.codebook));
+    a.tile_k_stride = try m.kStride();
+    a.tile_n_stride = m.nStride();
+    a.splits = 1;
+    e.setPipeline(p.sgmm_prefill_64);
+    bind(e, rot, 0);
+    bind(e, m.trellis, 1);
+    bind(e, sums, 2);
+    e.setValue(a, 3);
+    bind(e, rot, 4);
+    bind(e, rot, 5);
+    e.setBuffer(p.codebook_table, 0, 6);
+    e.dispatchGroups(.{ .width = m.n / 64, .height = (@as(usize, rows) + 63) / 64 }, .{ .width = 256 });
 }
 
 /// Fast dense EXL3: fused 128-col or narrow 16-col Split-K for rows <= 8; SGMM 16/32/64 for rows >= 9.
@@ -152,6 +231,12 @@ pub fn encodeDense(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: Vie
     if (!opts.prerotated) encodeRotateIn(p, e, x, m.suh, scratch, a, r, routes, scratch);
     const rot_in = if (opts.prerotated) x else scratch;
 
+    if (a.routed == 0 and apple9Eligible(p, m, a.rows)) {
+        try apple9Sums(p, e, m, rot_in, sums, a.rows);
+        e.barrier();
+        if (!opts.no_epilogue) encodeRotateOut(p, e, sums, m.svh, bias, y, a, r, routes, scratch);
+        return;
+    }
     if (a.routed == 0 and a.rows <= 8) {
         if (dispatch.fastHalvesIdx(a.halves)) |hi| {
             const pick = dispatch.fastRowPick(a.rows);
@@ -305,16 +390,19 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
             }
             e.barrier();
         } else if (!use_moe128 and can_plan) {
+            // Use the decode lane's 32-column singleton jobs whenever the compact plan fits.
+            const multi = p.apple9 != null and a.rows <= 128;
             a.splits = 1;
-            e.setPipeline(p.moe_plan);
+            e.setPipeline(if (multi) p.moe_multi_plan else p.moe_plan);
             bind(e, routes, 0);
             bind(e, experts.descriptors, 1);
             bind(e, partials, 2);
             e.setValue(a, 3);
             e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
             e.barrier();
-            inline for (0..6) |bi| {
-                e.setPipeline(p.moe_buckets[bi]);
+            const buckets: []const mtl.Pipeline = if (multi) &p.moe_multi_buckets else &p.moe_buckets;
+            for (buckets, 0..) |pipe, bi| {
+                e.setPipeline(pipe);
                 bind(e, rot_in, 0);
                 bind(e, experts.descriptors, 1);
                 bind(e, partials, 2);

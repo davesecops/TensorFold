@@ -36,6 +36,21 @@ inline void tf_da_unpack(uint4 a, uint4 b, thread float4* x) {
   x[3] = float4(as_type<bfloat4>(b.zw));
 }
 
+inline float tf_da_pow2(int e) { return as_type<float>(uint(e + 127) << 23); }
+
+inline int tf_da_log2c(float v) {
+  const uint b = as_type<uint>(v);
+  return int((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
+}
+
+inline uint tf_da_e4m3(float a) {
+  uint b = as_type<uint>(a);
+  b += 0x7FFFFu + ((b >> 20) & 1u);
+  return a < 0.015625f ? uint(rint(a * 512.0f)) : (((b >> 23) - 120u) << 3) | ((b >> 20) & 7u);
+}
+
+inline float tf_da_e4m3v(uint c) { return float(as_type<half>(ushort((c & 0x7Fu) << 7))) * 256.0f; }
+
 inline float tf_da_step(float acc, float q, float k) {
   const float r = fma(q, k, acc);
   return TF_CTL == 3 ? float(half(r)) : r;
@@ -187,10 +202,41 @@ inline void tf_da_batch4(thread TfDaAcc& s, thread const float4* q, const device
       x[i] = float4(ne0, no0, ne1, no1);
     }
   }
-  device bfloat4* out4 = (device bfloat4*)(O + (ulong(row) * a.heads + h) * TF_DA_D) + 4u * lane;
-  out4[0] = bfloat4(x[0]);
-  out4[1] = bfloat4(x[1]);
-  out4[2] = bfloat4(x[2]);
-  out4[3] = bfloat4(x[3]);
+  if (a.pad == 0u) {
+    device bfloat4* out4 = (device bfloat4*)(O + (ulong(row) * a.heads + h) * TF_DA_D) + 4u * lane;
+    out4[0] = bfloat4(x[0]);
+    out4[1] = bfloat4(x[1]);
+    out4[2] = bfloat4(x[2]);
+    out4[3] = bfloat4(x[3]);
+  } else {
+    float v[16];
+    float amax = 0.0f;
+    uint bad = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+      v[4u * i + 0u] = float(bfloat(x[i].x));
+      v[4u * i + 1u] = float(bfloat(x[i].y));
+      v[4u * i + 2u] = float(bfloat(x[i].z));
+      v[4u * i + 3u] = float(bfloat(x[i].w));
+    }
+    for (uint i = 0u; i < 16u; ++i) {
+      if (!isfinite(v[i])) bad = 1u;
+      amax = max(amax, fabs(v[i]));
+    }
+    amax = max(amax, simd_shuffle_xor(amax, ushort(1)));
+    bad |= simd_shuffle_xor(bad, ushort(1));
+    const int ex = tf_da_log2c(max(amax, 1e-4f) * (1.0f / 448.0f));
+    const float inv_s = tf_da_pow2(-ex);
+    const float sc = tf_da_pow2(ex);
+    const uint hpg = a.heads / a.pad;
+    const uint gi = h / hpg;
+    const uint hi = h % hpg;
+    const ulong total_rows = ulong(a.asks) * a.n;
+    const ulong kg = ulong(hpg) * TF_DA_D;
+    device bfloat* out = O + (ulong(gi) * total_rows + row) * kg + ulong(hi) * TF_DA_D;
+    for (uint i = 0u; i < 16u; ++i) {
+      const float q = tf_da_e4m3v(tf_da_e4m3(min(fabs(v[i]) * inv_s, 448.0f))) * sc;
+      out[16u * lane + i] = bfloat(bad != 0u ? NAN : (signbit(v[i]) ? -q : q));
+    }
+  }
   if (TF_CTL == 4 && row == 0u && h == 0u && lane == 0u) O[ulong(a.asks) * a.n * a.heads * TF_DA_D] = bfloat(1.0f);
 }

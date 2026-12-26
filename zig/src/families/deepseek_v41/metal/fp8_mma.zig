@@ -27,9 +27,16 @@ pub const Pipelines = struct {
     f32_128: ?mtl.Pipeline = null,
     bf16_128: ?mtl.Pipeline = null,
     units: bool = false,
+    lane: ?Lane = null,
 
     pub fn load(device: mtl.Device) !Pipelines {
-        return loadSource(device, sources.dsv41.fp8_mma);
+        var p = try loadSource(device, sources.dsv41.fp8_mma);
+        errdefer p.deinit();
+        const env = @import("sys").environment;
+        if (try env.read(bool, "TF_DSV41_BF16_PREFILL", false) or
+            (try env.read(bool, "TF_DSV41_FP16_PREFILL", false) and try env.read(bool, "TF_DSV41_FP8_DECODE", false)))
+            p.lane = try Lane.init(device);
+        return p;
     }
 
     /// Production loader: enables Metal 4 NAX 64x64x32 BF16xBF16->FP32 on M5+ tensor-unit GPUs.
@@ -79,6 +86,91 @@ pub const Pipelines = struct {
         p.bf16.deinit();
         if (p.f32_128) |q| q.deinit();
         if (p.bf16_128) |q| q.deinit();
+        if (p.lane) |lp| lp.deinit();
+    }
+};
+
+/// Optional FP8 views for small decode launches. The original tensors stay available for fallback.
+pub const Decode = struct {
+    pack: mtl.Pipeline,
+    kernels: [3]mtl.Pipeline,
+
+    pub fn init(device: mtl.Device) !Decode {
+        const lib = try mtl.Library.fromSource(device, sources.dsv41.fp8_decode, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        const pack = try mtl.Pipeline.init(device, lib, "tf_dsv41_lane8_pack", false);
+        errdefer pack.deinit();
+        var kernels: [3]mtl.Pipeline = undefined;
+        var made: usize = 0;
+        errdefer for (kernels[0..made]) |pipe| pipe.deinit();
+        inline for (.{ "4", "8", "16" }, 0..) |per, i| {
+            kernels[i] = try mtl.Pipeline.init(device, lib, "tf_dsv41_lane8_" ++ per ++ "_16", false);
+            made += 1;
+        }
+        return .{ .pack = pack, .kernels = kernels };
+    }
+
+    pub fn deinit(p: Decode) void {
+        p.pack.deinit();
+        for (p.kernels) |pipe| pipe.deinit();
+    }
+
+    // Only shapes measured on the release. A group of wo_a has 1024 output columns.
+    pub fn minRows(k: u32, n: u32) ?u32 {
+        if (k == 1280 and n == 32768) return 1;
+        if (k == 4096 and n == 8192) return 4;
+        if (k == 8192 and n == 5120) return 5;
+        if (k == 2304 and n == 5120) return 4;
+        if (k == 5120 and n == 1280) return 4;
+        return null;
+    }
+
+    pub fn encode(p: Decode, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, rows: u32, k: u32, n: u32, groups: u32) !void {
+        if (groups == 0 or n % 32 != 0 or rows == 0 or rows > 8 or minRows(k, try std.math.mul(u32, n, groups)) == null) return error.BadFp8Shape;
+        if (x.off % 4 != 0 or w.off % 8 != 0 or y.off % 4 != 0) return error.BadFp8Shape;
+        e.setPipeline(p.kernels[if (k <= 2048) @as(usize, 0) else if (k <= 4096) @as(usize, 1) else 2]);
+        for ([_]Ref{ x, w, s, y }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+        e.setValue([4]u32{ k, n, rows, 0 }, 4);
+        e.dispatchGroups(mtl.Size.of(n / 8, groups, 1), mtl.Size.of(512, 1, 1));
+    }
+};
+
+/// Compiled only for the opt-in prefill path. FP8 decode is an independent opt-in on this allocation.
+pub const Lane = struct {
+    pack: mtl.Pipeline,
+    bf16: mtl.Pipeline,
+    decode: ?Decode = null,
+
+    pub fn init(device: mtl.Device) !Lane {
+        const text = "#define TF_SIMD_FRAGS 1\n#define TF_DSV41_LANE_BF16 1\n" ++ sources.dsv41.fp8_mma;
+        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        const pack = try mtl.Pipeline.init(device, lib, "tf_dsv41_lane_pack", false);
+        errdefer pack.deinit();
+        const bf16 = try mtl.Pipeline.init(device, lib, "tf_dsv41_lane_bf16", false);
+        errdefer bf16.deinit();
+        const enabled = try @import("sys").environment.read(bool, "TF_DSV41_FP8_DECODE", false);
+        return .{ .pack = pack, .bf16 = bf16, .decode = if (enabled) try Decode.init(device) else null };
+    }
+
+    pub fn deinit(p: Lane) void {
+        if (p.decode) |d| d.deinit();
+        p.pack.deinit();
+        p.bf16.deinit();
+    }
+
+    pub fn eligible(k: u32, n: u32) bool {
+        return k > 0 and k <= 8192 and k % 128 == 0 and n > 0 and n % 32 == 0 and @as(u64, k) * n <= std.math.maxInt(u32);
+    }
+
+    pub fn encode(p: Lane, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, rows: u32, k: u32, n: u32) !void {
+        if (rows == 0 or !eligible(k, n) or w.off % 16 != 0 or x.off % 4 != 0) return error.BadFp8Shape;
+        e.setPipeline(p.bf16);
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(w.buf, w.off, 1);
+        e.setBuffer(y.buf, y.off, 2);
+        e.setValue(Args{ .K = k, .N = n, .R = rows }, 3);
+        e.dispatchGroups(mtl.Size.of(n / 32, (rows + 31) / 32, 1), mtl.Size.of(128, 1, 1));
     }
 };
 

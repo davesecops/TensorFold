@@ -341,6 +341,12 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
     // wq_a and the key's wkv both read hq; fuse via projDual when fp8_dec is active
     if (x.p.fp8_dec != null and w.x3 == null) {
         try x.projDual(e, s.hq, ctx_.fp8Of(w, .wq_a) orelse return error.MissingProjection, s.qa, ctx_.fp8Of(w, .wkv) orelse return error.MissingProjection, s.kv);
+    } else if (w.x3 != null and x.p.x3 != null and x.p.x3.?.apple9_fast) {
+        const m = &w.x3.?.m;
+        try x.x3ProjWaveBatch(e, &.{
+            .{ .m = m.wq_a, .in = s.hq, .out = s.qa },
+            .{ .m = m.wkv, .in = s.hq, .out = s.kv },
+        }, false);
     } else {
         try x.lin(e, s.hq, w, .wq_a, s.qa);
         try x.lin(e, s.hq, w, .wkv, s.kv);
@@ -370,7 +376,13 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
     }
     e.barrier();
     if (fin) |m| pipelines.fused.mixFinish(&x.p.fused, e, m, R);
-    if (x.p.decode_fused != null and w.x3 == null and R <= pipelines.max_rows and c.q_lora % 32 == 0 and (c.heads * D) % 32 == 0 and D >= 64) {
+    const f = pipelines.fused;
+    const cv = ctx_.cv;
+    const use_wqb_rope = x.p.decode_fused != null and w.x3 == null and R <= pipelines.max_rows and c.q_lora % 32 == 0 and (c.heads * D) % 32 == 0 and D >= 64;
+    const fuse = x.p.fused.fused_attn and !use_wqb_rope;
+    const fuse_actq = fuse and c.o_groups > 0 and c.heads % c.o_groups == 0;
+    const q_ref = if (fuse) s.q else s.qrope;
+    if (use_wqb_rope) {
         const wb = ctx_.fp8Of(w, .wq_b) orelse return error.MissingProjection;
         pipelines.decode_fused.wqbRope(&x.p.decode_fused.?, e, s.qrq, wb.w, wb.s, s.q, s.qrope, rows.pos, table, wb.k, wb.n, R, D, @intCast(x.tables.positions));
         e.barrier();
@@ -382,26 +394,30 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
             } else try x.lin(e, s.qrq, w, .wq_b, s.q);
         } else try x.lin(e, s.qrq, w, .wq_b, s.q);
         e.barrier();
-        try g.rope(gp, e, s.q, s.qrope, rows.pos, table, R, c.heads, D, @intCast(x.tables.positions));
+        if (fuse) {
+            try f.ropeTail(&x.p.fused, e, cv(f.Ref, s.q), cv(f.Ref, rows.pos), cv(f.Ref, table), R, c.heads, D, @intCast(x.tables.positions));
+        } else {
+            try g.rope(gp, e, s.q, s.qrope, rows.pos, table, R, c.heads, D, @intCast(x.tables.positions));
+        }
         e.barrier();
     }
     if (x.p.attn.dspark != null) {
-        try attn.encodeDspark(&x.p.attn, e, ctx_.cv(attn.Ref, s.qrope), .{ .buf = ring }, ctx_.cv(attn.Ref, rows.asks), ctx_.cv(attn.Ref, w.sink), ctx_.cv(attn.Ref, table), ctx_.cv(attn.Ref, s.o), rows.n_asks, rows.block, c.heads, c.window);
+        try attn.encodeDsparkActq(&x.p.attn, e, ctx_.cv(attn.Ref, q_ref), .{ .buf = ring }, ctx_.cv(attn.Ref, rows.asks), ctx_.cv(attn.Ref, w.sink), ctx_.cv(attn.Ref, table), ctx_.cv(attn.Ref, if (fuse_actq) s.oq else s.o), rows.n_asks, rows.block, c.heads, c.window, if (fuse_actq) c.o_groups else 0);
     } else {
         const b: attn.Bind = .{
-            .q = ctx_.cv(attn.Ref, s.qrope),
+            .q = ctx_.cv(attn.Ref, q_ref),
             .w = .{ .buf = ring },
             .c = .{ .buf = ring },
             .i = ctx_.cv(attn.Ref, rows.sel),
             .m = ctx_.cv(attn.Ref, rows.meta),
             .sk = ctx_.cv(attn.Ref, w.sink),
             .cs = ctx_.cv(attn.Ref, table),
-            .o = ctx_.cv(attn.Ref, s.o),
+            .o = ctx_.cv(attn.Ref, if (fuse_actq) s.oq else s.o),
         };
-        try attn.encodeDecode(&x.p.attn, e, b, .{ .rows = R, .heads = c.heads, .out = .bf16 });
+        try attn.encodeDecode(&x.p.attn, e, b, .{ .rows = R, .heads = c.heads, .out = .bf16, .o_groups = if (fuse_actq) c.o_groups else 0 });
     }
     e.barrier();
-    try layer_attn.output(x, e, w);
+    if (fuse_actq) try layer_attn.outputQuantized(x, e, w) else try layer_attn.output(x, e, w);
 }
 
 /// The route's shape of a stage: the drafter's own experts, picks, and fused gate+route+plan kernel.
@@ -466,12 +482,22 @@ pub fn headProj(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d
     const c = x.c;
     const gp = &x.p.glue;
     if (d.head) |h| {
-        if (x.p.fp8_dec != null) return x.proj(e, b.hfn, h.fp8, b.logits, true);
-        if (x.rows >= 9) {
-            const m = pipelines.fp8_mma;
-            return m.encode(&x.p.mma, e, ctx_.cv(m.Ref, b.hfn), ctx_.cv(m.Ref, h.fp8.w), ctx_.cv(m.Ref, h.fp8.s), ctx_.cv(m.Ref, b.logits), .{ .k = h.fp8.k, .n = h.fp8.n, .rows = x.rows, .out = .f32 });
+        if (h.fp8) |fp| {
+            if (x.p.fp8_dec != null) return x.proj(e, b.hfn, fp, b.logits, true);
+            if (x.rows >= 9) {
+                const m = pipelines.fp8_mma;
+                return m.encode(&x.p.mma, e, ctx_.cv(m.Ref, b.hfn), ctx_.cv(m.Ref, fp.w), ctx_.cv(m.Ref, fp.s), ctx_.cv(m.Ref, b.logits), .{ .k = fp.k, .n = fp.n, .rows = x.rows, .out = .f32 });
+            }
+            return x.proj(e, b.hfn, fp, b.logits, true);
         }
-        return x.proj(e, b.hfn, h.fp8, b.logits, true);
+        e.setPipeline(h.fp4.?);
+        e.setBuffer(b.hfn.buf, b.hfn.off, 0);
+        e.setBuffer(h.buf, 0, 1);
+        e.setBuffer(h.buf, h.scale_offset, 2);
+        e.setBuffer(b.logits.buf, b.logits.off, 3);
+        e.setValue([4]u32{ c.hidden, c.vocab, x.rows, 0 }, 4);
+        e.dispatchGroups(mtl.Size.of(c.vocab / 8, (x.rows + 7) / 8, 1), mtl.Size.of(128, 1, 1));
+        return;
     }
     // an EXL3 pack's head is the target's shared trellis group; its `top.head` is a stub, never read
     if (top.head_x3) |m| return x.x3Proj(e, m, b.hfn, b.logits, true);

@@ -2,6 +2,15 @@
 #ifndef TF_CORE_MXFP4_EXPERTS_H
 #define TF_CORE_MXFP4_EXPERTS_H
 
+// One FP4 group is 16 bytes. Optional four-output striping interleaves four intact groups.
+#ifdef DS_STRIPE4
+constant constexpr uint ds_group_bytes = 64u;
+inline uint ds_row(uint n, uint bytes) { return (n & ~3u) * bytes + (n & 3u) * 16u; }
+#else
+constant constexpr uint ds_group_bytes = 16u;
+inline uint ds_row(uint n, uint bytes) { return n * bytes; }
+#endif
+
 // An expert's six checkpoint tensors by GPU address (zero-copy shard buffers or our stacks).
 struct ExpertPtrs {
   device const uchar* w1p;
@@ -98,7 +107,7 @@ inline void k3_xp_chains(thread float (&acc)[NW][RP], threadgroup const bfloat* 
     for (int h = 0; h < 2; ++h) {
       float w[NW][16];
       for (int v = 0; v < NW; ++v) {
-        const uint2 q = *(device const uint2*)(wp[v] + 16 * g + 8 * h);
+        const uint2 q = *(device const uint2*)(wp[v] + ds_group_bytes * g + 8 * h);
         for (int b = 0; b < 8; ++b) {
           const float2 f = k3_fp4_pair(((b < 4 ? q.x : q.y) >> (8 * (b & 3))) & 0xFFu);
           w[v][2 * b] = f.x;

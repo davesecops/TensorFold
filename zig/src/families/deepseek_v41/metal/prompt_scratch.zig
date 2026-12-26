@@ -120,6 +120,8 @@ pub const Scratch = struct {
     meta: Ref = undefined,
     /// an EXL3 pack's launch scratch, 16 rows at a time, last so a launch past it fails its bounds check
     x3: Ref = undefined,
+    /// optional expanded prompt-only EXL3 scratch buffer (Apple9 dense prefill / hybrid EXL3)
+    x3_buf: ?mtl.Buffer = null,
     /// optional native TFQ routed scratch buffer, allocated only when .tffp6 shards are loaded
     tfq6_buf: ?mtl.Buffer = null,
     tfq6: pipelines.tfq6.ScratchRefs = undefined,
@@ -150,7 +152,18 @@ pub const Scratch = struct {
         s.tfq6_buf = buf;
     }
 
+    pub fn initExl3(s: *Scratch, device: mtl.Device, size: usize) !void {
+        if (s.x3_buf) |b| if (b.length() >= size) return;
+        const cap = @max(size, 256);
+        const buf = try device.buffer(cap, mtl.ResourceOptions.shared);
+        @memset(buf.contents()[0..cap], 0);
+        if (s.x3_buf) |old| old.deinit();
+        s.x3_buf = buf;
+        s.x3 = .{ .buf = buf, .off = 0 };
+    }
+
     pub fn deinit(s: *Scratch) void {
+        if (s.x3_buf) |b| b.deinit();
         if (s.tfq6_buf) |b| b.deinit();
         s.buf.deinit();
     }

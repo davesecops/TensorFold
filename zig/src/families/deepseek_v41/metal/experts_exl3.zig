@@ -24,6 +24,9 @@ pub const Tables = struct {
     no_mul1: bool = false,
     /// Set by the loader when every matrix is halves-5 mcg at full width (reserved 0); false when unknown.
     h5_mcg: bool = false,
+    /// Which of the 5 multi-row decode buckets can be non-empty.
+    gu_multi_mask: u8 = 0x1F,
+    dn_multi_mask: u8 = 0x1F,
 };
 
 const Args = extern struct { k: u32, n: u32, pairs: u32, experts: u32, limit: f32 = 0 };

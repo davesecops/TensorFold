@@ -173,7 +173,16 @@
     uchar my_escs[8];
     uint my_cnt = 0u;
     if (b < blocks) {
+#ifdef TF_DSV41_LANE_ORDER
+      // The DeepSeek matvec walks K in steps of 32, with eight steps per wave.
+      uint4 v;
+      for (uint j = 0; j < 4; ++j) {
+        const ulong i = ulong(n) * K + wv * 256u + lane + 64u * j;
+        v[j] = uint(as_type<ushort>(W[i])) | (uint(as_type<ushort>(W[i + 32u])) << 16);
+      }
+#else
       const uint4 v = wr[b];
+#endif
       uchar smb[8];
       #pragma clang loop unroll(full)
       for (uint j = 0u; j < 8u; ++j) {
@@ -223,6 +232,14 @@
     const uint2 sm2 = reinterpret_cast<device const uint2*>(wp)[lane];
     const uint bits24 = uint(reinterpret_cast<device const ushort*>(wp + 256u)[lane]) | (uint(wp[320u + lane]) << 16);
     const uint4 wv4 = tf_lbf11_unpack8(sm2, bits24, esc, esc_cur, a.base_pair);
+#ifdef TF_DSV41_LANE_ORDER
+    for (uint j = 0; j < 4; ++j) {
+      const uint i = wv * 256u + lane + 64u * j;
+      reinterpret_cast<device ushort*>(dst)[i] = ushort(wv4[j]);
+      reinterpret_cast<device ushort*>(dst)[i + 32u] = ushort(wv4[j] >> 16);
+    }
+#else
     if (b < blocks) dst[b] = wv4;
+#endif
   }
 }

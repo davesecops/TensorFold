@@ -4,6 +4,7 @@
 pub const segs_h = @embedFile("segs.h");
 
 /// DeepSeek V4.1's release FP8 dense prompt rows, decoded exactly into fp32 MMA groups.
+pub const fp8_decode = @embedFile("fp8_decode.metal");
 pub const fp8_mma = @embedFile("fp8_mma.metal");
 /// DeepSeek V4.1 release FP8 dense projections: 32x32 blocks and split-invariant row sums.
 pub const fp8_rows = @embedFile("fp8_rows.metal");
@@ -105,3 +106,7 @@ pub const tfq6 = @embedFile("tfq6_common.metal") ++ "\n" ++
     @embedFile("tfq6_dec_merged.metal") ++ "\n" ++
     @embedFile("tfq6_dec_split.metal") ++ "\n" ++
     @embedFile("tfq6_pf_nax.metal");
+pub const dspark_head = @embedFile("dspark_head.metal");
+pub const fast_prefill = @embedFile("fast_prefill.metal");
+pub const fast_experts = @embedFile("fast_experts.metal");
+pub const dense_mxfp4 = @embedFile("dense_mxfp4.metal");

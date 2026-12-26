@@ -118,6 +118,7 @@ pub const Policy = struct {
     fn loneTree(p: *Policy, arena: Allocator, st: *ln.St, ask: depth.Depth.Ask) !lt.Choice {
         var sibs: [tree.max_siblings]f64 = undefined;
         for (st.sib[0..st.n_sib], sibs[0..st.n_sib], 0..) |s, *q, j| q.* = p.sibcal.q(j, s.p);
+        (try p.depth.state(ask.slot)).pos = ask.position;
         const c = try p.depth.chooseTreeFor(ask.slot, ask.conf, ask.most, sibs[0..st.n_sib], true, ask.first, p.dup, p.sib_rows, ask.sampled);
         var lens: [tree.max_siblings]u32 = @splat(0);
         var total: u32 = @intCast(c.k);

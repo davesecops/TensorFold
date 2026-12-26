@@ -27,6 +27,17 @@ pub fn packageOn(b: *std.Build, target: std.Build.ResolvedTarget, metal: *std.Bu
         .link_libc = true,
         .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "dsv41", .module = host } },
     });
+    if (target.result.os.tag == .macos and target.result.cpu.arch == .aarch64 and b.graph.host.result.os.tag == .macos) {
+        pkg.linkFramework("Accelerate", .{});
+        pkg.addCSourceFile(.{
+            .file = b.path("zig/src/families/deepseek_v41/metal/hetero_amx.c"),
+            .flags = &.{ "-O3", "-std=c11", "-fblocks", "-Wno-deprecated-declarations" },
+        });
+        pkg.addCSourceFile(.{
+            .file = b.path("zig/src/families/deepseek_v41/metal/hetero_exl3_sme.c"),
+            .flags = &.{ "-O3", "-std=c11", "-fblocks", "-Wno-deprecated-declarations" },
+        });
+    }
     const core = host.import_table.get("core").?;
     pkg.addImport("core", core); // the picture decoder image input reads
     const fsr_mod = b.createModule(.{ .root_source_file = b.path("zig/src/core/fsr/fsr.zig"), .target = target, .optimize = optimize, .link_libc = true });
@@ -287,6 +298,28 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     const prepare_step = b.step("test-dsv41-metal-prepare", "DeepSeek-V4.1 Metal: image bytes to patches");
     prepare_step.dependOn(&prepare_run.step);
     prepare_step.dependOn(&prepare_test_run.step);
+    const exact = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_metal/decode_exact_test.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "dsv41_metal", .module = p.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources } },
+    });
+    const exact_run = b.addRunArtifact(b.addTest(.{ .root_module = exact }));
+    exact_run.has_side_effects = true;
+    b.step("test-dsv41-metal-exact", "Compare packed heads and fused attention with the original Metal kernels").dependOn(&exact_run.step);
+    const quant_pkg = package(b, metal, sources, .ReleaseSafe);
+    publishedFixtures(b, quant_pkg.pkg);
+    const quant = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_metal/native_quant_test.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "dsv41_metal", .module = quant_pkg.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources } },
+    });
+    const quant_run = b.addRunArtifact(b.addTest(.{ .root_module = quant }));
+    quant_run.has_side_effects = true;
+    b.step("test-dsv41-metal-quant", "Check opt-in native projections against CPU references").dependOn(&quant_run.step);
     // the served engine over the tiny model: LaneHost replies, drafts, the prompt cache, seeds, cancels
     const serve = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_metal/serve_test.zig"),
@@ -326,6 +359,10 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     const fsr_run = b.addRunArtifact(b.addTest(.{ .root_module = fsr_mod_test }));
     fsr_run.has_side_effects = true;
     b.step("test-dsv41-metal-fsr", "DeepSeek-V4.1 Metal: bounded uncached SSD expert pool equals resident 0-ULP on GPU").dependOn(&fsr_run.step);
+    const ix_mod_test = b.createModule(.{ .root_source_file = b.path("zig/tests/dsv41_metal/index_longctx_test.zig"), .target = b.graph.host, .optimize = .ReleaseFast, .link_libc = true, .imports = &.{ .{ .name = "dsv41_metal", .module = p.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "dsv41", .module = p.host } } });
+    const ix_run = b.addRunArtifact(b.addTest(.{ .root_module = ix_mod_test }));
+    ix_run.has_side_effects = true;
+    b.step("test-dsv41-index-longctx", "DeepSeek-V4.1 Metal: long-context indexer 0-ULP parity and GPU timing").dependOn(&ix_run.step);
     // the release-checkpoint steps (TF_DSV41_REAL) stay opt-in, so the umbrella holds the default device suites
     const all = b.step("test-dsv41-metal-all", "DeepSeek-V4.1 Metal: every device test step on this GPU (layer, served, vision)");
     all.dependOn(step);

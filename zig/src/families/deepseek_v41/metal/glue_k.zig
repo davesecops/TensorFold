@@ -11,6 +11,7 @@ pub const Pipelines = struct {
     rms_f32: mtl.Pipeline,
     embed: mtl.Pipeline,
     join: mtl.Pipeline,
+    join_bf16: mtl.Pipeline,
     mean: mtl.Pipeline,
     rope: mtl.Pipeline,
     fp8: mtl.Pipeline,
@@ -30,6 +31,7 @@ pub const Pipelines = struct {
         p.rms_f32 = try mtl.Pipeline.init(device, lib, "tf_dsv41_rms_f32w", false);
         p.embed = try mtl.Pipeline.init(device, lib, "tf_dsv41_embed", false);
         p.join = try mtl.Pipeline.init(device, lib, "tf_dsv41_moe_join", false);
+        p.join_bf16 = try mtl.Pipeline.init(device, lib, "tf_dsv41_moe_join_bf16", false);
         p.mean = try mtl.Pipeline.init(device, lib, "tf_dsv41_hc_mean", false);
         p.rope = try mtl.Pipeline.init(device, lib, "tf_dsv41_rope", false);
         p.fp8 = try mtl.Pipeline.init(device, lib, "tf_dsv41_fp8_rt", false);
@@ -39,7 +41,7 @@ pub const Pipelines = struct {
     }
 
     pub fn deinit(p: *Pipelines) void {
-        for ([_]mtl.Pipeline{ p.rms_bf16, p.rms_f32, p.embed, p.join, p.mean, p.rope, p.fp8, p.fp4_e8m0, p.fp4_e4m3 }) |x| x.deinit();
+        for ([_]mtl.Pipeline{ p.rms_bf16, p.rms_f32, p.embed, p.join, p.join_bf16, p.mean, p.rope, p.fp8, p.fp4_e8m0, p.fp4_e4m3 }) |x| x.deinit();
     }
 };
 
@@ -77,6 +79,16 @@ pub fn moeJoin(p: *const Pipelines, e: mtl.ComputeEncoder, routed: Ref, shared: 
     e.setBuffer(y.buf, y.off, 2);
     e.setValue(n, 3);
     e.dispatchThreads(mtl.Size.of(n, 1, 1), mtl.Size.of(32, 1, 1));
+}
+
+/// y [n] bf16 = routed [n] bf16 + shared [n] bf16 (y may alias routed).
+pub fn moeJoinBf16(p: *const Pipelines, e: mtl.ComputeEncoder, routed: Ref, shared: Ref, y: Ref, n: u32) void {
+    e.setPipeline(p.join_bf16);
+    e.setBuffer(routed.buf, routed.off, 0);
+    e.setBuffer(shared.buf, shared.off, 1);
+    e.setBuffer(y.buf, y.off, 2);
+    e.setValue(n, 3);
+    e.dispatchThreads(mtl.Size.of(n, 1, 1), mtl.Size.of(64, 1, 1));
 }
 
 const MeanArgs = extern struct { D: u32, R: u32, hc: u32 };

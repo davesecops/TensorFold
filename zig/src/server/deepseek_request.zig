@@ -9,7 +9,7 @@ fn string(v: ?json.Value) bool {
 
 fn name(v: ?json.Value) bool {
     if (!string(v) or v.?.string.len == 0 or v.?.string.len > 64) return false;
-    for (v.?.string) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    for (v.?.string) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
     return true;
 }
 
@@ -41,7 +41,7 @@ fn tools(cx: *errors.Cx, value: ?json.Value) errors.Refused!void {
         const kind = tool.get("type");
         const f = tool.get("function");
         if (!string(kind) or !std.mem.eql(u8, kind.?.string, "function") or f == null or f.? != .object or !name(f.?.get("name")))
-            return cx.refuse("tools must contain function objects with a 1-64 character alphanumeric, underscore or hyphen name");
+            return cx.refuse("tools must contain function objects with a 1-64 character alphanumeric, underscore, hyphen or period name");
     }
 }
 

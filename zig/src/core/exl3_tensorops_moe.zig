@@ -161,14 +161,30 @@ fn heightClass(height: u32) usize {
     return if (height == 16) 0 else if (height == 32) 1 else 2;
 }
 
-/// The m_half bucket order: h6, h8, h5; other widths have no m_half kernel.
+/// The m_half bucket order: h4, h6, h8, h5; other widths have no m_half kernel.
 fn mhalfIndex(bucket: usize) ?usize {
     return switch (bucket) {
-        1 => 0,
-        2 => 1,
-        5 => 2,
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        5 => 3,
         else => null,
     };
+}
+
+/// Bitmask of the 6 width buckets present across `count` descriptors (bit b set iff bucket b appears).
+fn bucketMask(desc: x3.View, count: u32) u8 {
+    if (count == 0 or count > max_experts) return 0x3F;
+    const bytes = @as(usize, count) * @sizeOf(x3.ExpertDescriptor);
+    const len = desc.buffer.length();
+    if (desc.offset % @alignOf(x3.ExpertDescriptor) != 0 or desc.offset > len or bytes > len - desc.offset) return 0x3F;
+    const list: [*]const x3.ExpertDescriptor = @ptrCast(@alignCast(desc.buffer.contents() + desc.offset));
+    var mask: u8 = 0;
+    for (list[0..count]) |d| {
+        const b = bucketOf(d.halves);
+        if (b < 6) mask |= @as(u8, 1) << @intCast(b);
+    }
+    return if (mask == 0) 0x3F else mask;
 }
 
 /// True when `a` and `b` hold the same per-expert halves, so a gate plan's buckets and ind fit `up` too.
@@ -186,11 +202,12 @@ pub fn sameHalves(a: x3.View, b: x3.View, count: u32) bool {
 
 pub const Pipelines = struct {
     mode: Mode,
+    sgmm: bool = false,
     lib: mtl.Library,
     plan: mtl.Pipeline,
     rot_in: mtl.Pipeline,
     gemm: [6][2]mtl.Pipeline,
-    gemm_mhalf: [3][2]mtl.Pipeline,
+    gemm_mhalf: [4][2]mtl.Pipeline,
     swiglu_actq: mtl.Pipeline,
     combine: mtl.Pipeline,
     x_rot: mtl.Buffer,
@@ -203,6 +220,12 @@ pub const Pipelines = struct {
     pub fn loadWith(device: mtl.Device, mode: Mode) !Pipelines {
         if (!device.tensorUnits()) return error.TensorUnitsRequired;
         return loadSourceWith(device, sources.core_exl3_tensorops_moe, mode);
+    }
+    /// Pure Metal 3.2 simdgroup_matrix grouped MoE lane for Apple9 (M1-M4) GPUs without Metal 4 tensor units.
+    pub fn loadSgmm(device: mtl.Device) !Pipelines {
+        var out = try loadSourceWith(device, "#define TF_EXL3_SGMM_MOE 1\n" ++ sources.core_exl3_tensorops_moe, .turbo);
+        out.sgmm = true;
+        return out;
     }
     /// The same kernels from other source: the contract's planted control edits the mul1 multiplier.
     pub fn loadSource(device: mtl.Device, src: []const u8) !Pipelines {
@@ -221,7 +244,7 @@ pub const Pipelines = struct {
         var gemm: [6][2]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (0..made) |i| if (mode == .turbo) gemm[i / 2][i % 2].deinit() else gemm[i][0].deinit();
-        var gemm_mhalf: [3][2]mtl.Pipeline = undefined;
+        var gemm_mhalf: [4][2]mtl.Pipeline = undefined;
         var made_m: usize = 0;
         errdefer for (0..made_m) |i| gemm_mhalf[i / 2][i % 2].deinit();
         if (mode == .turbo) {
@@ -240,7 +263,8 @@ pub const Pipelines = struct {
                     if (gemm[bi][mi].simdWidth() != 32 or gemm[bi][mi].maxThreads() < 128) return error.UnsupportedExl3Simd;
                 }
             }
-            const mhalf_names: [3][2][:0]const u8 = .{
+            const mhalf_names: [4][2][:0]const u8 = .{
+                .{ "tf_exl3_to_moe_h4_bm32m", "tf_exl3_to_moe_h4_bm64m" },
                 .{ "tf_exl3_to_moe_h6_bm32m", "tf_exl3_to_moe_h6_bm64m" },
                 .{ "tf_exl3_to_moe_h8_bm32m", "tf_exl3_to_moe_h8_bm64m" },
                 .{ "tf_exl3_to_moe_h5_bm32m", "tf_exl3_to_moe_h5_bm64m" },
@@ -281,7 +305,7 @@ pub const Pipelines = struct {
     pub fn deinit(p: *Pipelines) void {
         if (p.mode == .turbo) {
             for (0..6) |bi| for (0..2) |mi| p.gemm[bi][mi].deinit();
-            for (0..3) |bi| for (0..2) |mi| p.gemm_mhalf[bi][mi].deinit();
+            for (0..4) |bi| for (0..2) |mi| p.gemm_mhalf[bi][mi].deinit();
         } else {
             for (0..6) |bi| p.gemm[bi][0].deinit();
         }
@@ -341,10 +365,11 @@ pub fn encodeRot(p: *const Pipelines, e: mtl.ComputeEncoder, x: x3.View, descrip
     e.dispatchIndirect(p.plan_buf, rotIndOffset(h), .{ .width = 128 });
 }
 
-fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View, y: x3.View, k: u32, n: u32, x_rot_rows: u32) void {
+fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View, y: x3.View, k: u32, n: u32, x_rot_rows: u32, bmask: u8) void {
     const h_lo: usize = if (p.mode == .twosum) 1 else 0;
     for (h_lo..(if (p.mode == .twosum) 2 else 3)) |h| {
         for (0..6) |b| {
+            if ((bmask & (@as(u8, 1) << @intCast(b))) == 0) continue;
             var pipe = if (p.mode == .twosum) p.gemm[b][0] else p.gemm[b][if (h == 0) 0 else 1];
             if (p.mode != .twosum and h == 1) {
                 if (mhalfIndex(b)) |idx| pipe = p.gemm_mhalf[idx][0] else pipe = p.gemm[b][1];
@@ -423,7 +448,7 @@ pub fn encodeProjectionWithPlan(
     encodeRot(p, e, x, descriptors, picks_n, k, x_stride, per_slot_x, 32);
     if (p.mode != .twosum) encodeRot(p, e, x, descriptors, picks_n, k, x_stride, per_slot_x, 64);
     e.barrier(); // each height rotates its own tiles
-    encodeGemms(p, e, descriptors, y, k, n, max_tiles * 32);
+    encodeGemms(p, e, descriptors, y, k, n, max_tiles * 32, bucketMask(descriptors, experts_n));
 }
 
 fn tileM(p: *const Pipelines, slots: u32, experts: u32) u32 {

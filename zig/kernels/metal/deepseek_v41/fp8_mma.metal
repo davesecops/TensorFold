@@ -541,6 +541,87 @@ template <typename T>
   if (TF_CTL == 4 && tg.x == 0 && tg.y == 0 && tid == 0) Y[ulong(a.R) * a.N] = T(1.0f);
 }
 
+// Optional immutable dense prefill view. A whole projection falls back to the
+// checkpoint path if any byte pair falls outside the proven normal range.
+#ifdef TF_DSV41_LANE_BF16
+kernel void tf_dsv41_lane_pack(
+    device const uchar* W [[buffer(0)]], device const uchar* S [[buffer(1)]],
+    device uint* out [[buffer(2)]], device atomic_uint* invalid [[buffer(3)]],
+    constant uint& K [[buffer(4)]], uint z [[thread_position_in_grid]]) {
+  const uint G = K / 32, j = z % 4, lane = z / 4 % 32, s = z / 128 % 4;
+  const uint g = z / 512 % G, tile = z / 512 / G;
+  const uint fm = (lane / 4 & 4) + lane / 2 % 4, fn = (lane / 4 & 2) * 2 + lane % 2 * 2;
+  const uint n = tile * 32 + 8 * j + fn, k = g * 32 + 8 * s + fm;
+  const uint scale = S[tile * G + g];
+  const uint lo = W[n * K + k], hi = W[(n + 1) * K + k];
+  // E4M3 magnitudes run from 2^-9 to 448. Scale codes 10..246 keep
+  // all nonzero products and the original scale * 256 normal and finite.
+  if (scale < 10 || scale > 246 || (lo & 127) == 127 || (hi & 127) == 127) {
+    atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+    return;
+  }
+  const float f = tf_dsv41_mma_e8m0(scale);
+  const uint a = as_type<uint>(tf_dsv41_mma_e4m3(lo) * f);
+  const uint b = as_type<uint>(tf_dsv41_mma_e4m3(hi) * f);
+  if ((a | b) & 65535u) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+  out[z] = (a >> 16) | (b & 0xffff0000u);
+}
+
+// One 32-wide dot root, with a single aligned load of four pairs per K step.
+inline void tf_dsv41_lane_root(thread float4 (&cur)[2], device const uint4* wt, device const ushort* x) {
+  simdgroup_matrix<float, 8, 8> acc[4];
+  for (uint j = 0; j < 4; ++j) acc[j] = simdgroup_matrix<float, 8, 8>(0.0f);
+  for (uint s = 0; s < 4; ++s) {
+    const uint v = *(device const uint*)(x + 8 * s);
+    const uint4 weights = wt[32 * s];
+    simdgroup_matrix<bfloat, 8, 8> xa;
+    xa.thread_elements()[0] = as_type<bfloat2>(v).x;
+    xa.thread_elements()[1] = as_type<bfloat2>(v).y;
+    for (uint j = 0; j < 4; ++j) {
+      simdgroup_matrix<bfloat, 8, 8> wb;
+      wb.thread_elements()[0] = as_type<bfloat2>(weights[j]).x;
+      wb.thread_elements()[1] = as_type<bfloat2>(weights[j]).y;
+      simdgroup_multiply_accumulate(acc[j], xa, wb, acc[j]);
+    }
+  }
+  for (uint h = 0; h < 2; ++h)
+    cur[h] = float4(acc[2 * h].thread_elements()[0], acc[2 * h].thread_elements()[1],
+                    acc[2 * h + 1].thread_elements()[0], acc[2 * h + 1].thread_elements()[1]);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_lane_bf16(
+    device const ushort* X [[buffer(0)]], device const uint4* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant TfDsv41Fp8MmaArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint fm = (lane / 4 & 4) + lane / 2 % 4, fn = (lane / 4 & 2) * 2 + lane % 2 * 2;
+  const uint r = (tg.y * 4 + sg) * 8 + fm, groups = a.K / 32;
+  const device ushort* x = X + ulong(min(r, a.R - 1)) * a.K + fn;
+  const device uint4* w = W + tg.x * groups * 128 + lane;
+  uint levels = 0;
+  while ((1u << levels) < groups) ++levels;
+  TfDsv41MmaTree t;
+  float4 up[TF_LV][2];
+  for (uint g = 0; g < groups; g += 4) {
+    float4 cur[2];
+    tf_dsv41_lane_root(t.s0, w + 128 * g, x + g * 32);
+    tf_dsv41_lane_root(cur, w + 128 * (g + 1), x + (g + 1) * 32);
+    t.s1[0] = t.s0[0] + cur[0], t.s1[1] = t.s0[1] + cur[1];
+    tf_dsv41_lane_root(t.s0, w + 128 * (g + 2), x + (g + 2) * 32);
+    tf_dsv41_lane_root(cur, w + 128 * (g + 3), x + (g + 3) * 32);
+    cur[0] = t.s0[0] + cur[0], cur[1] = t.s0[1] + cur[1];
+    cur[0] = t.s1[0] + cur[0], cur[1] = t.s1[1] + cur[1];
+    tf_dsv41_mma_push2(t, up, cur, g / 4);
+  }
+  if (r < a.R)
+    for (uint h = 0; h < 2; ++h) {
+      const float4 v = tf_dsv41_mma_close(t, up, groups, levels, h);
+      for (uint i = 0; i < 4; ++i)
+        Y[ulong(r) * a.N + tg.x * 32 + 16 * h + 8 * (i / 2) + fn + i % 2] = bfloat(v[i]);
+    }
+}
+#endif
+
 #endif
 
 template [[host_name("tf_dsv41_fp8_mma_f32")]] [[kernel]] decltype(tf_dsv41_fp8_mma<float>) tf_dsv41_fp8_mma<float>;

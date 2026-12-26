@@ -126,31 +126,41 @@ inline float tf_attn_reduce2(float v0, float v1, uint lane) {
   return w;
 }
 
-// Two keys: the scores in the fixed lane order, then softmax key by key; a block that never raises the max shares exps.
+// Two keys: unpack once into registers, score in fixed lane order, then softmax key by key (0-ULP bit-exact).
 inline void tf_attn_batch(thread TfAcc& s, thread const TfQ& q, thread const TfKey* k, uint valid, float scale,
                           uint lane) {
-  const float w = tf_attn_reduce2(tf_attn_dot(q.v[0], k[0]), tf_attn_dot(q.v[0], k[1]), lane) * scale;
+  float x0[16], x1[16];
+  tf_attn_x16(k[0], x0);
+  tf_attn_x16(k[1], x1);
+  float d0 = 0.0f, d1 = 0.0f;
+  for (uint i = 0; i < 16; ++i) d0 = tf_attn_step(d0, q.v[0][i], x0[i]);
+  for (uint i = 0; i < 16; ++i) d1 = tf_attn_step(d1, q.v[0][i], x1[i]);
+  const float w = tf_attn_reduce2(d0, d1, lane) * scale;
   const bool mine = ((valid >> (lane & 1u)) & 1u) != 0;
   if (!simd_any(mine && w > s.m[0])) {
     const float p = precise::exp(w - s.m[0]);
-    for (uint u = 0; u < TF_ATTN_KU; ++u)
-      if ((valid >> u) & 1u) {
-        float x[16];
-        tf_attn_x16(k[u], x);
-        const float pu = simd_broadcast(p, u);
-        s.l[0] = s.l[0] + pu;
-        for (uint i = 0; i < 16; ++i) s.acc[0][i] = fma(pu, x[i], s.acc[0][i]);
-        s.n += 1;
-      }
-    return;
-  }
-  for (uint u = 0; u < TF_ATTN_KU; ++u)
-    if ((valid >> u) & 1u) {
-      float x[16];
-      tf_attn_x16(k[u], x);
-      tf_attn_update(s, 0, simd_broadcast(w, u), x);
+    if (valid & 1u) {
+      const float pu = simd_broadcast(p, 0);
+      s.l[0] = s.l[0] + pu;
+      for (uint i = 0; i < 16; ++i) s.acc[0][i] = fma(pu, x0[i], s.acc[0][i]);
       s.n += 1;
     }
+    if (valid & 2u) {
+      const float pu = simd_broadcast(p, 1);
+      s.l[0] = s.l[0] + pu;
+      for (uint i = 0; i < 16; ++i) s.acc[0][i] = fma(pu, x1[i], s.acc[0][i]);
+      s.n += 1;
+    }
+    return;
+  }
+  if (valid & 1u) {
+    tf_attn_update(s, 0, simd_broadcast(w, 0), x0);
+    s.n += 1;
+  }
+  if (valid & 2u) {
+    tf_attn_update(s, 0, simd_broadcast(w, 1), x1);
+    s.n += 1;
+  }
 }
 
 inline uint tf_attn_window_row(thread const TfAttnMeta& m, int t) {
@@ -256,6 +266,71 @@ inline void tf_attn_join(thread TfAccN<HS>& t, uint hh, float mc, float lc, thre
   t.m[hh] = nm;
 }
 
+inline float tf_attn_pow2(int e) { return as_type<float>(uint(e + 127) << 23); }
+
+inline int tf_attn_log2c(float v) {
+  const uint b = as_type<uint>(v);
+  return int((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
+}
+
+inline uint tf_attn_e4m3(float a) {
+  uint b = as_type<uint>(a);
+  b += 0x7FFFFu + ((b >> 20) & 1u);
+  return a < 0.015625f ? uint(rint(a * 512.0f)) : (((b >> 23) - 120u) << 3) | ((b >> 20) & 7u);
+}
+
+inline float tf_attn_e4m3v(uint c) { return float(as_type<half>(ushort((c & 0x7Fu) << 7))) * 256.0f; }
+
+// Sink, normalisation, the inverse RoPE of the last 64 dims and the store (or fused 0-ULP act_quant + group transpose when a.pad > 0).
+template <typename T, uint HS>
+inline void tf_attn_store_out(thread TfAccN<HS>& s, uint hh, float sink, const device float* cs, device T* O,
+                              constant TfAttnArgs& a, uint r, uint h, uint lane) {
+  const float m = s.m[hh];
+  const float top = sink > m ? sink : m;
+  const float af = precise::exp(m - top);
+  const float e = precise::exp(sink - top);
+  const float den = fma(s.l[hh], af, e);
+  float x[16];
+  for (uint i = 0; i < 16; ++i) x[i] = (s.acc[hh][i] * af) / den;
+  if (lane >= 28) {
+    for (uint i = 0; i < 16; i += 2) {
+      const uint pr = 8 * (lane - 28) + i / 2;
+      const float c = cs[pr], sn = cs[32 + pr];
+      const float ne = fma(x[i], c, x[i + 1] * sn);
+      const float no = fma(x[i + 1], c, -(x[i] * sn));
+      x[i] = ne;
+      x[i + 1] = no;
+    }
+  }
+  if (a.pad == 0u) {
+    device T* out = O + (ulong(r) * a.heads + h) * TF_ATTN_D;
+    for (uint i = 0; i < 16; ++i) out[16 * lane + i] = T(x[i]);
+    return;
+  }
+  float v[16];
+  float amax = 0.0f;
+  uint bad = 0u;
+  for (uint i = 0; i < 16; ++i) {
+    v[i] = float(bfloat(x[i]));
+    if (!isfinite(v[i])) bad = 1u;
+    amax = max(amax, fabs(v[i]));
+  }
+  amax = max(amax, simd_shuffle_xor(amax, ushort(1)));
+  bad |= simd_shuffle_xor(bad, ushort(1));
+  const int ex = tf_attn_log2c(max(amax, 1e-4f) * (1.0f / 448.0f));
+  const float inv_s = tf_attn_pow2(-ex);
+  const float sc = tf_attn_pow2(ex);
+  const uint hpg = a.heads / a.pad;
+  const uint gi = h / hpg;
+  const uint hi = h % hpg;
+  const ulong kg = ulong(hpg) * TF_ATTN_D;
+  device T* out = O + (ulong(gi) * a.rows + r) * kg + ulong(hi) * TF_ATTN_D;
+  for (uint i = 0; i < 16; ++i) {
+    const float q = tf_attn_e4m3v(tf_attn_e4m3(min(fabs(v[i]) * inv_s, 448.0f))) * sc;
+    out[16 * lane + i] = T(bfloat(bad != 0u ? NAN : (signbit(v[i]) ? -q : q)));
+  }
+}
+
 // Sink, normalisation, the inverse RoPE of the last 64 dims and the store of a head's row.
 template <typename T, uint HS>
 inline void tf_attn_store(thread TfAccN<HS>& s, uint hh, float sink, const device float* cs, device T* out, uint lane) {
@@ -334,8 +409,7 @@ inline void tf_attn_dec_row(const device uint4* Q, const device uint4* W, const 
     }
   }
   for (uint hh = 0; hh < TF_ATTN_HS; ++hh)
-    tf_attn_store(s, hh, SK[h0 + hh], CS + ulong(m.pos + m.rope) * 64, O + (ulong(r) * a.heads + h0 + hh) * TF_ATTN_D,
-                  lane);
+    tf_attn_store_out(s, hh, SK[h0 + hh], CS + ulong(m.pos + m.rope) * 64, O, a, r, h0 + hh, lane);
   if (TF_CTL == 4 && r == 0 && h0 == 0 && lane == 0) O[ulong(a.rows) * a.heads * TF_ATTN_D] = T(1.0f);
 }
 

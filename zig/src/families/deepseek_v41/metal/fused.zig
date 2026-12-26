@@ -9,7 +9,21 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 pub const mix_sums = 25;
 pub const mix_parts = 8;
 
-const names = [_][:0]const u8{ "tf_dsv41_f_hcmix_part", "tf_dsv41_f_hcmix_fin", "tf_dsv41_f_kv", "tf_dsv41_f_swiglu", "tf_dsv41_f_joinpost", "tf_dsv41_f_actq", "tf_dsv41_f_kv_segs" };
+const names = [_][:0]const u8{
+    "tf_dsv41_f_hcmix_part",
+    "tf_dsv41_f_hcmix_fin",
+    "tf_dsv41_f_kv",
+    "tf_dsv41_f_swiglu",
+    "tf_dsv41_f_joinpost",
+    "tf_dsv41_f_actq",
+    "tf_dsv41_f_kv_segs",
+    "tf_dsv41_f_rope_tail",
+    "tf_dsv41_f_ixq_rope_pack",
+    "tf_dsv41_f_lat_rope_fp4rt",
+    "tf_dsv41_f_lat_rope_fp4rt_segs",
+    "tf_dsv41_f_ik_norm_rope_pack",
+    "tf_dsv41_f_ik_norm_rope_pack_segs",
+};
 
 /// The norm kernels' widths: values a thread holds; a row of `dim` takes the first NV with 256 NV >= dim.
 const nvs = [_]u32{ 1, 2, 5, 8, 20, 32 };
@@ -28,6 +42,12 @@ pub const Pipelines = struct {
     actq: mtl.Pipeline,
     /// `kv` over several slots, each row into its slot's ring (segs.zig's table)
     kv_segs: mtl.Pipeline,
+    rope_tail: mtl.Pipeline,
+    ixq_rope_pack: mtl.Pipeline,
+    lat_rope_fp4rt: mtl.Pipeline,
+    lat_rope_fp4rt_segs: mtl.Pipeline,
+    ik_norm_rope_pack: mtl.Pipeline,
+    ik_norm_rope_pack_segs: mtl.Pipeline,
     prenorm: [nvs.len]mtl.Pipeline,
     normq: [nvs.len]mtl.Pipeline,
     /// the wide rows' prenorm in two launches: a simdgroup a group for the sums (20 or 32 steps), then a thread a value
@@ -35,6 +55,8 @@ pub const Pipelines = struct {
     pre_b: mtl.Pipeline,
     /// 4-value-a-thread actq for aligned k % 128 == 0 (same bits as actq)
     actq4: mtl.Pipeline,
+    /// TF_DSV41_FUSED_ATTN=1: opt-in 0-ULP decode attention/RoPE/KV-source barrier fusions
+    fused_attn: bool = false,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.dsv41.fused);
@@ -45,14 +67,32 @@ pub const Pipelines = struct {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
         var p: Pipelines = undefined;
-        inline for (@typeInfo(Pipelines).@"struct".field_names[0..names.len], names) |f, n| @field(p, f) = try mtl.Pipeline.init(device, lib, n, false);
+        p.fused_attn = try @import("sys").environment.read(bool, "TF_DSV41_FUSED_ATTN", false);
+        var made: [names.len + 2 * nvs.len + 4]mtl.Pipeline = undefined;
+        var count: usize = 0;
+        errdefer for (made[0..count]) |pipe| pipe.deinit();
+        inline for (@typeInfo(Pipelines).@"struct".field_names[0..names.len], names) |f, n| {
+            @field(p, f) = try mtl.Pipeline.init(device, lib, n, false);
+            made[count] = @field(p, f);
+            count += 1;
+        }
         inline for (nvs, 0..) |v, i| {
             p.prenorm[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_dsv41_f_prenorm_v{d}", .{v}), false);
+            made[count] = p.prenorm[i];
+            count += 1;
             p.normq[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_dsv41_f_normq_v{d}", .{v}), false);
+            made[count] = p.normq[i];
+            count += 1;
         }
         p.pre_a[0] = try mtl.Pipeline.init(device, lib, "tf_dsv41_f_pre_a_v20", false);
+        made[count] = p.pre_a[0];
+        count += 1;
         p.pre_a[1] = try mtl.Pipeline.init(device, lib, "tf_dsv41_f_pre_a_v32", false);
+        made[count] = p.pre_a[1];
+        count += 1;
         p.pre_b = try mtl.Pipeline.init(device, lib, "tf_dsv41_f_pre_b", false);
+        made[count] = p.pre_b;
+        count += 1;
         p.actq4 = try mtl.Pipeline.init(device, lib, "tf_dsv41_f_actq4", false);
         return p;
     }
@@ -224,4 +264,65 @@ pub fn actq(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, s: anyty
         e.dispatchThreads(mtl.Size.of(s.k / 4, s.nb, s.na), mtl.Size.of(@min(s.k / 4, 256), 1, 1))
     else
         e.dispatchThreads(mtl.Size.of(s.k, s.nb, s.na), mtl.Size.of(@min(s.k, 256), 1, 1));
+}
+
+/// In-place RoPE on only the rotated tail 64 dims of [rows][heads][dim].
+pub fn ropeTail(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, pos: Ref, cs: Ref, rows: u32, heads: u32, dim: u32, positions: u32) !void {
+    try @import("glue.zig").checkRope(heads, dim, positions);
+    e.setPipeline(p.rope_tail);
+    bind(e, &.{ x, pos, cs });
+    e.setValue(extern struct { heads: u32, head_stride: u32, row_stride: u32, off: u32, positions: u32 }{
+        .heads = heads,
+        .head_stride = dim,
+        .row_stride = heads * dim,
+        .off = dim - 64,
+        .positions = positions,
+    }, 3);
+    e.dispatchThreads(mtl.Size.of(32, heads, rows), mtl.Size.of(32, @min(heads, 8), 1));
+}
+
+/// Fused rope(ixq) + fp4pack -> (ixqc, ixqs) for index_dim == 128.
+pub fn ixqRopePack(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, pos: Ref, cs: Ref, codes: Ref, scales: Ref, rows: u32, heads: u32, positions: u32) void {
+    e.setPipeline(p.ixq_rope_pack);
+    bind(e, &.{ x, pos, cs, codes, scales });
+    e.setValue(extern struct { heads: u32, positions: u32 }{ .heads = heads, .positions = positions }, 5);
+    e.dispatchGroups(mtl.Size.of(heads, rows, 1), mtl.Size.of(128, 1, 1));
+}
+
+/// Fused rope(latn) + fp4rt -> pool for dim a multiple of 32 (>= 64).
+pub fn latRopeFp4Rt(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, pos: Ref, cs: Ref, dest: Ref, rows: u32, dim: u32, positions: u32) !void {
+    if (dim < 64 or dim % 32 != 0) return error.BadKvShape;
+    e.setPipeline(p.lat_rope_fp4rt);
+    bind(e, &.{ x, y, pos, cs, dest });
+    e.setValue(extern struct { dim: u32, positions: u32 }{ .dim = dim, .positions = positions }, 5);
+    e.dispatchGroups(mtl.Size.of(dim / 32, rows, 1), mtl.Size.of(32, 1, 1));
+}
+
+/// Multi-slot fused rope(latn) + fp4rt -> slot pool.
+pub fn latRopeFp4RtSegs(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, pos: Ref, cs: Ref, dest: Ref, segs: Ref, slots: Ref, rows: u32, dim: u32, positions: u32) !void {
+    if (dim < 64 or dim % 32 != 0) return error.BadKvShape;
+    e.setPipeline(p.lat_rope_fp4rt_segs);
+    bind(e, &.{ x, x, pos, cs, dest });
+    e.setValue(extern struct { dim: u32, positions: u32 }{ .dim = dim, .positions = positions }, 5);
+    e.setBuffer(segs.buf, segs.off, 6);
+    e.setBuffer(slots.buf, slots.off, 7);
+    e.dispatchGroups(mtl.Size.of(dim / 32, rows, 1), mtl.Size.of(32, 1, 1));
+}
+
+/// Fused rmsnorm(ik) + rope + fp4pack -> keys (index_dim == 128).
+pub fn ikNormRopePack(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, keys: Ref, pos: Ref, cs: Ref, dest: Ref, rows: u32, positions: u32, eps: f32) void {
+    e.setPipeline(p.ik_norm_rope_pack);
+    bind(e, &.{ x, w, keys, pos, cs, dest });
+    e.setValue(extern struct { positions: u32, eps: f32 }{ .positions = positions, .eps = eps }, 6);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+/// Multi-slot fused rmsnorm(ik) + rope + fp4pack -> slot keys (index_dim == 128).
+pub fn ikNormRopePackSegs(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, pos: Ref, cs: Ref, dest: Ref, segs: Ref, slots: Ref, rows: u32, positions: u32, eps: f32) void {
+    e.setPipeline(p.ik_norm_rope_pack_segs);
+    bind(e, &.{ x, w, x, pos, cs, dest });
+    e.setValue(extern struct { positions: u32, eps: f32 }{ .positions = positions, .eps = eps }, 6);
+    e.setBuffer(segs.buf, segs.off, 7);
+    e.setBuffer(slots.buf, slots.off, 8);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
 }

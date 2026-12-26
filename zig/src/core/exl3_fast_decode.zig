@@ -49,6 +49,10 @@ pub const Pipelines = struct {
         return loadSource(device, sources.core_exl3_fast_decode);
     }
 
+    pub fn loadFastFma(device: mtl.Device) !Pipelines {
+        return loadSource(device, "#define TF_EXL3_FAST_FMA 1\n" ++ sources.core_exl3_fast_decode);
+    }
+
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();

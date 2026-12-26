@@ -16,8 +16,7 @@ inline void tf_attn_dec_swa_row(const device uint4* Q, const device uint4* W, co
   tf_attn_zero(s);
   tf_attn_window<PF>(s, q, W, wm, a.scale, lane);
   for (uint hh = 0; hh < TF_ATTN_HS; ++hh)
-    tf_attn_store(s, hh, SK[h0 + hh], CS + ulong(m.pos + m.rope) * 64, O + (ulong(r) * a.heads + h0 + hh) * TF_ATTN_D,
-                  lane);
+    tf_attn_store_out(s, hh, SK[h0 + hh], CS + ulong(m.pos + m.rope) * 64, O, a, r, h0 + hh, lane);
   if (TF_CTL == 4 && r == 0 && h0 == 0 && lane == 0) O[ulong(a.rows) * a.heads * TF_ATTN_D] = T(1.0f);
 }
 
@@ -91,8 +90,7 @@ inline void tf_attn_dec_2sg_row(const device uint4* Q, const device uint4* W, co
     }
   }
   for (uint hh = 0; hh < TF_ATTN_HS; ++hh)
-    tf_attn_store(s, hh, SK[h0 + hh], CS + ulong(m.pos + m.rope) * 64, O + (ulong(r) * a.heads + h0 + hh) * TF_ATTN_D,
-                  lane);
+    tf_attn_store_out(s, hh, SK[h0 + hh], CS + ulong(m.pos + m.rope) * 64, O, a, r, h0 + hh, lane);
   if (TF_CTL == 4 && r == 0 && h0 == 0 && lane == 0) O[ulong(a.rows) * a.heads * TF_ATTN_D] = T(1.0f);
 }
 

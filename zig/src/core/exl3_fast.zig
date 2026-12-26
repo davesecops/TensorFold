@@ -94,6 +94,7 @@ comptime {
 }
 
 pub const LoadOptions = struct {
+    apple9_fast: bool = false,
     /// Explicit `TF_EXL3_FAST_MOE128={0,1}` override; `null` uses chip-aware auto-dispatch.
     moe128: ?bool = null,
     /// Narrow-N threshold (columns) for 16-col narrow dense kernels.
@@ -129,12 +130,14 @@ pub const Pipelines = struct {
     codebook_table: mtl.Buffer,
     prefer_moe128: bool,
     narrow_n: u32,
+    apple9: ?[3]mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadWith(device, .{});
     }
 
     pub fn loadWith(device: mtl.Device, opts: LoadOptions) !Pipelines {
+        if (opts.apple9_fast) return loadSource(device, "#define TF_EXL3_APPLE9 1\n" ++ sources.core_exl3_fast, opts);
         return loadSource(device, sources.core_exl3_fast, opts);
     }
 
@@ -217,6 +220,11 @@ pub const Pipelines = struct {
         p.rot_swiglu_prerotate = try one(device, lib, "tf_exl3_rot_swiglu_prerotate", &loaded, &count);
         p.rot_combine = try one(device, lib, "tf_exl3_rot_combine", &loaded, &count);
         p.rot_combpost = try one(device, lib, "tf_exl3_rot_combpost", &loaded, &count);
+        p.apple9 = if (opts.apple9_fast) .{
+            try one(device, lib, "tf_exl3_a9_rows8", &loaded, &count),
+            try one(device, lib, "tf_exl3_a9_rows16", &loaded, &count),
+            try one(device, lib, "tf_exl3_a9_rows64", &loaded, &count),
+        } else null;
         p.codebook_table = try populateCodebookTable(device);
         const dev_name = std.mem.span(device.name());
         p.prefer_moe128 = dispatch.preferMoe128(dev_name, device.generation(), opts.moe128);
@@ -225,6 +233,7 @@ pub const Pipelines = struct {
     }
 
     pub fn deinit(p: *Pipelines) void {
+        if (p.apple9) |pipes| for (pipes) |pipe| pipe.deinit();
         p.rotate_in.deinit();
         p.rotate_out.deinit();
         p.rotate_out_reduce.deinit();
