@@ -178,153 +178,25 @@ pub fn down(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, t: Tables, r: 
     e.barrier();
 }
 
-/// Maximum routed slots (rows * topk) handled by the Apple9 h5 MCG 2-bucket planner (18 rows at topk=6).
-pub const a9_h5_max_slots: u32 = 108;
-
-pub const A9H5PlanArgs = extern struct { slots: u32, experts: u32, gu_n: u32, dn_n: u32 };
-pub const A9H5Job = extern struct { expert: u32, count: u32, rows: [8]u32 };
-pub const A9H5Plan = extern struct { ind_dn: [2][4]u32, ind_gu: [2][4]u32, jobs: [a9_h5_max_slots]A9H5Job };
-pub const A9H5Args = extern struct { k: u32, n: u32, slots: u32, experts: u32, direct: u32, pad: u32 = 0, x_slot_stride: u64, y_slot_stride: u64 };
-pub const A9H5RotGuArgs = extern struct { k: u32, slots: u32, topk: u32, experts: u32, direct: u32 = 0, pad0: u32 = 0, pad1: u32 = 0, pad2: u32 = 0 };
-pub const A9H5SwigluArgs = extern struct { k: u32, slots: u32, experts: u32, act_quant: u32 = 1, limit: f32 = 10.0, weighted: u32 = 1, pad0: u32 = 0, pad1: u32 = 0 };
-pub const A9H5CombArgs = extern struct { rows: u32, n: u32, picks: u32, experts: u32, shared_stride: u32, y_stride: u32, has_shared: u32 = 1, has_hc: u32 = 0 };
-
-comptime {
-    std.debug.assert(@sizeOf(A9H5PlanArgs) == 16 and @sizeOf(A9H5Job) == 40 and @sizeOf(A9H5Plan) == 4384);
-    std.debug.assert(@sizeOf(A9H5Args) == 40 and @sizeOf(A9H5RotGuArgs) == 32);
-    std.debug.assert(@sizeOf(A9H5SwigluArgs) == 32 and @sizeOf(A9H5CombArgs) == 32);
-}
-
-/// Exact Apple9 8x8 MMA lane bijection matching `tf_a9h5_lane` in `experts_exl3.metal`.
-pub fn a9H5Lane(lane: u32) u32 {
-    return (lane & 17) | ((lane & 6) << 1) | ((lane & 8) >> 2);
-}
-
-pub const A9H5Walk = struct { w0: u32, w1: u32, bit: u32, shift: u32 };
-
-/// Exact h5 trellis word/bit walk matching `tf_a9h5_walk` in `experts_exl3.metal`.
-pub fn a9H5Walk(li: u32) A9H5Walk {
-    var start: u32 = ((((li << 3) + 1) * 5 - 1) >> 1) + 624;
-    if (start >= 640) start -= 640;
-    const w0 = start >> 5;
-    const bit = start & 31;
-    const w1 = if (w0 + 1 >= 20) w0 + 1 - 20 else w0 + 1;
-    return .{ .w0 = w0, .w1 = w1, .bit = bit, .shift = 32 - bit };
-}
-
-/// MCG decode matching `tf_a9h5_mcg`: equals `half(float(h0)+float(h1))` for all 65,536 states (32,448 unrounded FP32).
-pub fn a9H5Mcg(s: u16) f16 {
-    const x: u32 = ((@as(u32, s) *% 0xCBAC1FED) & 0x8FFF8FFF) ^ 0x3B603B60;
-    const h0: f16 = @bitCast(@as(u16, @truncate(x)));
-    const h1: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
-    return h0 + h1;
-}
-
-/// Pure-CPU route multiplicity and cap-4 vs cap-8 job accounting for a single routed layer dispatch.
-pub const RouteStats = struct {
-    valid_slots: u32 = 0,
-    invalid_slots: u32 = 0,
-    distinct_experts: u32 = 0,
-    mult_r1: u32 = 0,
-    mult_r2: u32 = 0,
-    mult_r3: u32 = 0,
-    mult_r4: u32 = 0,
-    mult_r5_8: u32 = 0,
-    mult_gt8: u32 = 0,
-    max_mult: u32 = 0,
-    jobs_cap4: u32 = 0,
-    jobs_cap8: u32 = 0,
-    jobs_saved_cap8: u32 = 0,
-};
-
-/// Count distinct experts, pick multiplicities, and `sum(ceil(picks/4))` vs `sum(ceil(picks/8))` job counts.
-pub fn analyzeRoutes(picks: []const u32, expert_count: u32) RouteStats {
-    var st: RouteStats = .{};
-    var seen_ex: [1024]u32 = undefined;
-    var seen_cnt: [1024]u32 = undefined;
-    var distinct: usize = 0;
-    for (picks) |ex| {
-        if (ex >= expert_count) {
-            st.invalid_slots += 1;
-            continue;
-        }
-        st.valid_slots += 1;
-        var found: ?usize = null;
-        for (0..distinct) |i| if (seen_ex[i] == ex) {
-            found = i;
-            break;
-        };
-        if (found) |idx| {
-            seen_cnt[idx] += 1;
-        } else if (distinct < seen_ex.len) {
-            seen_ex[distinct] = ex;
-            seen_cnt[distinct] = 1;
-            distinct += 1;
-        }
-    }
-    st.distinct_experts = @intCast(distinct);
-    for (seen_cnt[0..distinct]) |cnt| {
-        if (cnt > st.max_mult) st.max_mult = cnt;
-        switch (cnt) {
-            1 => st.mult_r1 += 1,
-            2 => st.mult_r2 += 1,
-            3 => st.mult_r3 += 1,
-            4 => st.mult_r4 += 1,
-            5...8 => st.mult_r5_8 += 1,
-            else => st.mult_gt8 += 1,
-        }
-        st.jobs_cap4 += (cnt + 3) / 4;
-        st.jobs_cap8 += (cnt + 7) / 8;
-    }
-    st.jobs_saved_cap8 = st.jobs_cap4 -| st.jobs_cap8;
-    return st;
-}
-
-/// Pure-CPU twin of `tf_dsv41_a9_h5_moe_plan`: groups up to 8 slots per expert into R=1 (b=0) and R=2..8 (b=1).
-pub fn planA9H5(picks: []const u32, expert_count: u32, gu_n: u32, dn_n: u32, out: *A9H5Plan) void {
-    const n: usize = @min(picks.len, a9_h5_max_slots);
-    var tex: [a9_h5_max_slots]u32 = undefined;
-    var tbk: [a9_h5_max_slots]u8 = @splat(0xFF);
-    var row_lists: [a9_h5_max_slots][8]u32 = undefined;
-    var counts: [a9_h5_max_slots]u32 = @splat(0);
-    for (0..n) |tid| tex[tid] = if (picks[tid] < expert_count) picks[tid] else 0xFFFF_FFFF;
-    var c0: u32 = 0;
-    var c1: u32 = 0;
-    for (0..n) |tid| {
-        const ex = tex[tid];
-        if (ex == 0xFFFF_FFFF) continue;
-        var before: u32 = 0;
-        var after: u32 = 0;
-        var rs: [8]u32 = @splat(@intCast(tid));
-        for (0..n) |j| {
-            if (tex[j] != ex) continue;
-            if (j < tid) before += 1 else if (j > tid) {
-                if (after < 7) rs[after + 1] = @intCast(j);
-                after += 1;
-            }
-        }
-        if ((before & 7) == 0) {
-            const cnt = @min(@as(u32, 8), after + 1);
-            counts[tid] = cnt;
-            row_lists[tid] = rs;
-            tbk[tid] = @intFromBool(cnt > 1);
-            if (cnt > 1) c1 += 1 else c0 += 1;
-        }
-    }
-    const l0: u32 = @intFromBool(c0 > 0);
-    const l1: u32 = @intFromBool(c1 > 0);
-    out.ind_dn[0] = .{ l0 * (dn_n >> 5), c0, l0, 0 };
-    out.ind_dn[1] = .{ l1 * (dn_n >> 5), c1, l1, c0 };
-    out.ind_gu[0] = .{ l0 * (gu_n >> 5), c0, l0 * 2, 0 };
-    out.ind_gu[1] = .{ l1 * (gu_n >> 5), c1, l1 * 2, c0 };
-    var next: [2]u32 = .{ 0, c0 };
-    for (0..n) |tid| {
-        if (tbk[tid] == 0xFF) continue;
-        const b = tbk[tid];
-        out.jobs[next[b]] = .{ .expert = tex[tid], .count = counts[tid], .rows = row_lists[tid] };
-        next[b] += 1;
-    }
-}
+const a9h5 = @import("experts_exl3_a9h5.zig");
+pub const a9_h5_max_slots = a9h5.a9_h5_max_slots;
+pub const A9H5PlanArgs = a9h5.A9H5PlanArgs;
+pub const A9H5Job = a9h5.A9H5Job;
+pub const A9H5Plan = a9h5.A9H5Plan;
+pub const A9H5Args = a9h5.A9H5Args;
+pub const A9H5RotGuArgs = a9h5.A9H5RotGuArgs;
+pub const A9H5SwigluArgs = a9h5.A9H5SwigluArgs;
+pub const A9H5CombArgs = a9h5.A9H5CombArgs;
+pub const A9H5Walk = a9h5.A9H5Walk;
+pub const RouteStats = a9h5.RouteStats;
+pub const a9H5Lane = a9h5.a9H5Lane;
+pub const a9H5InvLane = a9h5.a9H5InvLane;
+pub const a9H5Walk = a9h5.a9H5Walk;
+pub const packA9H5RowOrder = a9h5.packA9H5RowOrder;
+pub const a9H5Mcg = a9h5.a9H5Mcg;
+pub const analyzeRoutes = a9h5.analyzeRoutes;
+pub const planA9H5 = a9h5.planA9H5;
+pub const planA9H5RowOrders = a9h5.planA9H5RowOrders;
 
 /// Codebook marker classification across routed expert descriptors (`mcg=1` vs `mul1=2` vs `inst3=0`).
 pub const CodebookKind = enum(u3) {
@@ -504,7 +376,7 @@ pub fn hybridA9H5Start(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, t: Tables
     if (!direct) {
         e.setPipeline(p.plan);
         bind(e, &.{ asRef(picks), plan_ref });
-        e.setValue(A9H5PlanArgs{ .slots = n_slots, .experts = t.count, .gu_n = expert_width, .dn_n = hidden }, 2);
+        e.setValue(A9H5PlanArgs{ .slots = n_slots, .experts = t.count, .gu_n = expert_width, .dn_n = hidden, .picks = topk, .rows = rows }, 2);
         e.setBuffer(p.stats_buf, 0, 3);
         e.dispatchGroups(.{ .width = 1 }, .{ .width = 128 });
     }
@@ -512,6 +384,7 @@ pub fn hybridA9H5Start(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, t: Tables
     bind(e, &.{ asRef(in), asRef(picks), t.gate, sc });
     e.setValue(A9H5RotGuArgs{ .k = hidden, .slots = n_slots, .topk = topk, .experts = t.count, .direct = @intFromBool(direct) }, 4);
     e.setBuffer(p.stats_buf, 0, 5);
+    e.setBuffer(plan_ref.buf, plan_ref.off, 6);
     e.dispatchGroups(.{ .width = (hidden / 128 + 3) / 4, .height = n_slots }, .{ .width = 128 });
     const gu_gate = at(sc, lay.gu_sums_off);
     return .{ .scratch = sc, .plan_ref = plan_ref, .gu_sums_gate = gu_gate, .gu_sums_up = at(gu_gate, @as(usize, n_slots) * expert_width * 4), .dn_sums = at(sc, lay.dn_sums_off), .slots = n_slots, .direct = direct };
@@ -522,7 +395,8 @@ fn dispatchA9H5Matmul(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, x_ref: Ref
     bind(e, &.{ x_ref, desc, picks, plan_ref, sums });
     e.setValue(a, 5);
     if (a.direct != 0) {
-        e.dispatchGroups(.{ .width = a.n / 32, .height = a.slots, .depth = depth }, .{ .width = 128 });
+        const col_tile: u32 = if (a.is_down != 0) 64 else 32;
+        e.dispatchGroups(.{ .width = a.n / col_tile, .height = a.slots, .depth = depth }, .{ .width = 128 });
         return;
     }
     e.dispatchIndirect(plan_ref.buf, plan_ref.off + ind_off, .{ .width = 128 });
@@ -537,14 +411,14 @@ pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: Hybr
     const pk = asRef(picks);
     const out_r = asRef(out);
     e.barrier();
-    dispatchA9H5Matmul(p, e, hp.scratch, t.gate, pk, hp.plan_ref, hp.gu_sums_gate, .{ .k = hidden, .n = expert_width, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .x_slot_stride = @as(u64, hp.slots) * hidden, .y_slot_stride = @as(u64, hp.slots) * expert_width }, @offsetOf(A9H5Plan, "ind_gu"), 2);
+    dispatchA9H5Matmul(p, e, hp.scratch, t.gate, pk, hp.plan_ref, hp.gu_sums_gate, .{ .k = hidden, .n = expert_width, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 0, .x_slot_stride = @as(u64, hp.slots) * hidden, .y_slot_stride = @as(u64, hp.slots) * expert_width }, @offsetOf(A9H5Plan, "ind_gu"), 2);
     e.barrier();
     e.setPipeline(p.swiglu_prerotate);
     bind(e, &.{ hp.gu_sums_gate, hp.gu_sums_up, asRef(wts), pk, t.gate, t.down, hp.scratch });
     e.setValue(A9H5SwigluArgs{ .k = expert_width, .slots = hp.slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
     e.dispatchGroups(.{ .width = expert_width / 128, .height = hp.slots }, .{ .width = 32 });
     e.barrier();
-    dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
+    dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 1, .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
     e.barrier();
     e.setPipeline(p.combpost);
     bind(e, &.{ hp.dn_sums, if (has_shared) asRef(shared_down) else out_r, pk, t.down, out_r });
@@ -555,6 +429,7 @@ pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: Hybr
         setView(e, h.comb, 8);
         setView(e, h.out, 9);
     } else for (6..10) |i| e.setBuffer(out_r.buf, out_r.off, i);
+    e.setBuffer(hp.plan_ref.buf, hp.plan_ref.off, 10);
     e.dispatchGroups(.{ .width = hidden / 128, .height = rows }, .{ .width = 256 });
     e.barrier();
 }

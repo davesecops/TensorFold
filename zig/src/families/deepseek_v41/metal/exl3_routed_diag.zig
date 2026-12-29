@@ -60,6 +60,12 @@ pub fn boundA9H5(rows: u32) BoundDispatch {
     return .{ .gu = k, .dn = k };
 }
 
+/// Exact GU/down kernel pair bound by Wave 4's default Apple9 scalar h5 MCG lane.
+pub fn boundScalarH5(rows: u32) BoundDispatch {
+    const k: BoundKernel = if (rows == 1) .fast_routed_h5mcg32 else .fast_moe_rows;
+    return .{ .gu = k, .dn = k };
+}
+
 fn ozakiKernel(rows: u32, wk: x3_oz_ms.WidthKind) BoundKernel {
     const direct = rows == 1 and wk != .mixed;
     return switch (wk) {

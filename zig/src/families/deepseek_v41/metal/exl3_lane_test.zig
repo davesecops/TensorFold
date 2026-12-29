@@ -110,7 +110,7 @@ test "EXL3 scratch caps A9H5 planner exact partition across r=1,2,4,8,9 and edge
         try std.testing.expectEqual(plan.ind_dn[1][1], plan.ind_gu[1][1]);
         try std.testing.expectEqual(@as(u32, if (plan.ind_dn[0][1] > 0) 2304 / 32 else 0), plan.ind_gu[0][0]);
         try std.testing.expectEqual(@as(u32, if (plan.ind_dn[0][1] > 0) 2 else 0), plan.ind_gu[0][2]);
-        try std.testing.expectEqual(@as(u32, if (plan.ind_dn[1][1] > 0) 5120 / 32 else 0), plan.ind_dn[1][0]);
+        try std.testing.expectEqual(@as(u32, if (plan.ind_dn[1][1] > 0) 5120 / 64 else 0), plan.ind_dn[1][0]);
         try std.testing.expectEqual(@as(u32, if (plan.ind_dn[1][1] > 0) 1 else 0), plan.ind_dn[1][2]);
         try std.testing.expectEqual(plan.ind_dn[0][1], plan.ind_dn[1][3]);
         try std.testing.expectEqual(plan.ind_gu[0][1], plan.ind_gu[1][3]);
@@ -537,4 +537,5 @@ test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch se
 
 test {
     _ = @import("exl3_ozaki_moe_test.zig");
+    _ = @import("exl3_w4_test.zig");
 }

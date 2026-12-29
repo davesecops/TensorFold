@@ -32,8 +32,8 @@ pub const experts_kimi =
     @embedFile("../core/mxfp4_experts.h");
 /// DeepSeek V4.1's routed-expert gate/up (clamped SwiGLU, the reference's activation rounding) over the copy.
 pub const experts = @embedFile("experts.metal");
-/// DeepSeek V4.1's routed experts over EXL3 trellises: the slots' dots and the gate/up epilogue (after core EXL3).
-pub const experts_exl3 = @embedFile("experts_exl3.metal");
+/// DeepSeek V4.1's routed experts over EXL3 trellises: base TwoSum slots and Apple9 h5 MCG MMA fast path.
+pub const experts_exl3 = @embedFile("experts_exl3.metal") ++ "\n" ++ @embedFile("experts_exl3_a9h5.metal");
 /// DeepSeek V4.1's opt-in register-lean EXL3 slots (TF_DSV41_EXL3_REGLEAN), appended after experts_exl3.
 pub const experts_exl3_lean = @embedFile("experts_exl3_lean.metal");
 /// DeepSeek V4.1's opt-in bit-exact dense EXL3 sums on M5 tensor units (TF_DSV41_EXL3_EXACT), after core exl3_nax.
