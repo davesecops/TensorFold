@@ -24,6 +24,59 @@ pub const shift_unpack =
     \\
 ;
 
+pub const xdec_planes_def =
+    \\
+    \\inline void xdec_planes(uint w, thread half2& a, thread half2& b, thread half2& c, thread half2& d) {
+    \\  const uint even = ((w & 0x07070707u) << 1u) | ((w & 0x08080808u) << 4u);
+    \\  const uint odd  = ((w & 0x70707070u) >> 3u) | (w & 0x80808080u);
+    \\  a = as_type<half2>((even & 0x00ff00ffu) << 8u);
+    \\  b = as_type<half2>((odd & 0x00ff00ffu) << 8u);
+    \\  c = as_type<half2>(even & 0xff00ff00u);
+    \\  d = as_type<half2>(odd & 0xff00ff00u);
+    \\}
+    \\
+;
+
+pub const xdec_stage_old =
+    \\    const float2 p0 = xdec_fp4_pair(v & 0xFFu) * sc;
+    \\    const float2 p1 = xdec_fp4_pair((v >> 8u) & 0xFFu) * sc;
+    \\    const float2 p2 = xdec_fp4_pair((v >> 16u) & 0xFFu) * sc;
+    \\    const float2 p3 = xdec_fp4_pair((v >> 24u) & 0xFFu) * sc;
+    \\    *(threadgroup bfloat4*)(dst + 8u * w) = bfloat4(float4(p0.x, p0.y, p1.x, p1.y));
+    \\    *(threadgroup bfloat4*)(dst + 8u * w + 4u) = bfloat4(float4(p2.x, p2.y, p3.x, p3.y));
+    \\
+;
+
+pub const xdec_stage_new =
+    \\    half2 h04, h15, h26, h37;
+    \\    xdec_planes(v, h04, h15, h26, h37);
+    \\    const float2 p04 = float2(h04) * sc;
+    \\    const float2 p15 = float2(h15) * sc;
+    \\    const float2 p26 = float2(h26) * sc;
+    \\    const float2 p37 = float2(h37) * sc;
+    \\    *(threadgroup bfloat4*)(dst + 8u * w) = bfloat4(float4(p04.x, p15.x, p26.x, p37.x));
+    \\    *(threadgroup bfloat4*)(dst + 8u * w + 4u) = bfloat4(float4(p04.y, p15.y, p26.y, p37.y));
+    \\
+;
+
+pub const xdec_dot_old =
+    \\    const float2 f0 = xdec_fp4_pair(v & 0xFFu);
+    \\    const float2 f1 = xdec_fp4_pair((v >> 8u) & 0xFFu);
+    \\    const float2 f2 = xdec_fp4_pair((v >> 16u) & 0xFFu);
+    \\    const float2 f3 = xdec_fp4_pair((v >> 24u) & 0xFFu);
+    \\
+;
+
+pub const xdec_dot_new =
+    \\    half2 h04, h15, h26, h37;
+    \\    xdec_planes(v, h04, h15, h26, h37);
+    \\    const float2 f0 = float2(h04.x, h15.x);
+    \\    const float2 f1 = float2(h26.x, h37.x);
+    \\    const float2 f2 = float2(h04.y, h15.y);
+    \\    const float2 f3 = float2(h26.y, h37.y);
+    \\
+;
+
 /// One `pNM` lane: (v & mag) shifted by `mag_by` or'd with (v & sign) shifted by `sign_by` (negative: right).
 const Lane = struct { mag: u32, mag_by: i8, sign: u32, sign_by: i8 };
 
@@ -155,6 +208,32 @@ test "xnax unpack: the kernel runs the shift-only lines, its fallback and nan pa
     try std.testing.expect(std.mem.indexOf(u8, src, "const float2 p = xnax_fp4_pair((v >> (8u * b)) & 0xFFu);") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "if (scode > 240u) {\n    if (scode == 255u) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, src, "const float sc = as_type<float>((uint(scode) + 14u) << 23);") != null);
+    const dsrc = sources.dsv41.xdec;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dsrc, xdec_planes_def));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dsrc, xdec_stage_new));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dsrc, xdec_dot_new));
+    try std.testing.expect(std.mem.indexOf(u8, dsrc, "const float2 p = xdec_fp4_pair((v >> (8u * b)) & 0xFFu);") != null);
+}
+
+fn evalXdecPlanes(w: u32) [8]u16 {
+    const even = ((w & 0x07070707) << 1) | ((w & 0x08080808) << 4);
+    const odd = ((w & 0x70707070) >> 3) | (w & 0x80808080);
+    const a = (even & 0x00ff00ff) << 8;
+    const b = (odd & 0x00ff00ff) << 8;
+    const c = even & 0xff00ff00;
+    const d = odd & 0xff00ff00;
+    return .{
+        @truncate(a),       @truncate(b),       @truncate(c),       @truncate(d),
+        @truncate(a >> 16), @truncate(b >> 16), @truncate(c >> 16), @truncate(d >> 16),
+    };
+}
+
+test "xdec bit-plane unpack: all 16-bit patterns in either half of a word match xdec_fp4_pair bit for bit" {
+    for (0..1 << 16) |i| {
+        const u: u32 = @intCast(i);
+        for ([_]u32{ u | ((u ^ 0x5A3C) << 16), (u << 16) | (u ^ 0xC3A5) }) |v|
+            try std.testing.expectEqualSlices(u16, &halves(v, null), &evalXdecPlanes(v));
+    }
 }
 
 test "xnax unpack: all 16 nibbles at all 16 positions and all 256 scale codes give the same f16 and bf16 bits" {
