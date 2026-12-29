@@ -149,6 +149,7 @@ fn simFullPromptAttentionRow(
     sel: []const i32,
     cs_row: *const [64]f32,
     sink: f32,
+    run_rows: usize,
     out_bf16: *[512]u16,
     out_actq: *[512]u16,
 ) void {
@@ -172,12 +173,12 @@ fn simFullPromptAttentionRow(
         for (0..D) |d| acc[d] = @mulAdd(f32, p, kv.fp4F32FromBf16(krow[d]), acc[d]);
     }
     var run: usize = 0;
-    while (run * 64 < sel.len) : (run += 1) {
-        const end = @min(sel.len, (run + 1) * 64);
+    while (run * run_rows < sel.len) : (run += 1) {
+        const end = @min(sel.len, (run + 1) * run_rows);
         var cm: f32 = -std.math.inf(f32);
         var cl: f32 = 0.0;
         var cacc: [D]f32 = @splat(0.0);
-        for (run * 64..end) |j| {
+        for (run * run_rows..end) |j| {
             if (sel[j] < 0) continue;
             const krow = &comp_bf16[@intCast(sel[j])];
             var dot: f32 = 0.0;
@@ -312,14 +313,34 @@ test "csa2 nvfp4: P2 QA pos=1023 witness is bit-identical across r=1..8, H16/H32
     try t.expectEqual(@as(u16, 0x3b17), ref_bf16[4]);
     try t.expectEqual(@as(f32, 0.002197265625), kv.fp4F32FromBf16(ref_actq[4]));
 
-    // 3. Full-prompt FP32 per-key P reference (`csa2_attn.metal`) gives 0x3b18 / 0.00244140625 (NVFP4 is opt-in).
+    // 3. Full-prompt FP32 per-key P reference (`csa2_attn.metal`, 128-key runs) gives 0x3b18 / 0.00244140625.
+    const run_rows: usize = csa2.max_selected / (csa2.chunks - 1);
+    try t.expectEqual(@as(usize, 128), run_rows);
     var prompt_bf16: [D]u16 = undefined;
     var prompt_actq: [D]u16 = undefined;
-    simFullPromptAttentionRow(&q_bf16, win_bf16, comp_bf16, &sel, &cs_row, 0.0, &prompt_bf16, &prompt_actq);
+    simFullPromptAttentionRow(&q_bf16, win_bf16, comp_bf16, &sel, &cs_row, 0.0, run_rows, &prompt_bf16, &prompt_actq);
     try t.expectEqual(@as(u16, 0x3b18), prompt_bf16[4]);
     try t.expectEqual(@as(f32, 0.00244140625), kv.fp4F32FromBf16(prompt_actq[4]));
     try t.expect(!csa2.nvfp4Enabled(false, null));
     try t.expect(!csa2.nvfp4Enabled(true, null));
+
+    // 4. QA 128-key vs 64-key run boundary witness: 128-key gives 0x35cc / 0.0000015497208 (64-key loses 2^-10 -> 0).
+    const q_zero: [D]u16 = @splat(0);
+    @memset(win_bf16, @splat(0));
+    @memset(comp_bf16, @splat(0));
+    for (0..32) |r| comp_bf16[r][4] = kv.fp4Bf16FromF32(768.0);
+    for (64..96) |r| comp_bf16[r][4] = kv.fp4Bf16FromF32(-768.0);
+    comp_bf16[96][4] = kv.fp4Bf16FromF32(1.0 / 1024.0);
+    var b64_bf16: [D]u16 = undefined;
+    var b64_actq: [D]u16 = undefined;
+    simFullPromptAttentionRow(&q_zero, win_bf16, comp_bf16, &sel, &cs_row, 0.0, 64, &b64_bf16, &b64_actq);
+    try t.expectEqual(@as(u16, 0x0000), b64_bf16[4]);
+    try t.expectEqual(@as(f32, 0.0), kv.fp4F32FromBf16(b64_actq[4]));
+    var b128_bf16: [D]u16 = undefined;
+    var b128_actq: [D]u16 = undefined;
+    simFullPromptAttentionRow(&q_zero, win_bf16, comp_bf16, &sel, &cs_row, 0.0, run_rows, &b128_bf16, &b128_actq);
+    try t.expectEqual(@as(u16, 0x35cc), b128_bf16[4]);
+    try t.expectEqual(@as(f32, 0.0000015497208), kv.fp4F32FromBf16(b128_actq[4]));
 }
 
 test "csa2 nvfp4: Flash-MLA Split-K + inverse RoPE + sink + fused act_quant matches FP32 reference <= 1e-3" {
