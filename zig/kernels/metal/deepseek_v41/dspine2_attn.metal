@@ -13,6 +13,108 @@ struct TfDs2UnionArgs {
   uint out_k;   // 768 (sparse_topk)
 };
 
+// Lock-free open-addressed hash table + parallel prefix-sum order-preserving union_l32_l36:
+// keeps all L36 slots, appends first novel (>=0 and not in L36) from L32 in exact original order, pads -1.
+inline void tf_ds2_union_impl(
+    const device int* row36,
+    const device int* row32,
+    device int* out_a,
+    device int* out_b,
+    bool write_b,
+    constant TfDs2UnionArgs& a,
+    threadgroup atomic_uint* htab,
+    threadgroup uchar* novel,
+    threadgroup uint* sg_cnt,
+    uint tid,
+    uint sg,
+    uint lane) {
+  for (uint i = tid; i < 1024u; i += 256u) {
+    atomic_store_explicit(&htab[i], 0xFFFFFFFFu, memory_order_relaxed);
+  }
+  const uint copy_base = min(a.base_k, a.out_k);
+  for (uint i = tid; i < copy_base; i += 256u) {
+    const int v = row36[i];
+    out_a[i] = v;
+    if (write_b) out_b[i] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (a.out_k <= a.base_k) return;
+
+  const uint check_base = min(a.base_k, 512u);
+  const uint check_aux = min(a.aux_k, 512u);
+  for (uint i = tid; i < check_base; i += 256u) {
+    const int v = row36[i];
+    if (v >= 0) {
+      const uint uv = uint(v);
+      uint slot = (uv * 2654435761u) >> 22u;
+      for (uint probe = 0u; probe < 1024u;) {
+        uint expected = 0xFFFFFFFFu;
+        if (atomic_compare_exchange_weak_explicit(
+                &htab[slot], &expected, uv, memory_order_relaxed, memory_order_relaxed)) {
+          break;
+        }
+        if (expected == uv) break;
+        if (expected == 0xFFFFFFFFu) continue;
+        slot = (slot + 1u) & 1023u;
+        ++probe;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < check_aux; i += 256u) {
+    const int c = row32[i];
+    uchar is_nov = (c >= 0) ? 1u : 0u;
+    if (is_nov != 0u) {
+      const uint uc = uint(c);
+      uint slot = (uc * 2654435761u) >> 22u;
+      for (uint probe = 0u; probe < 1024u; ++probe) {
+        const uint cur = atomic_load_explicit(&htab[slot], memory_order_relaxed);
+        if (cur == uc) {
+          is_nov = 0u;
+          break;
+        }
+        if (cur == 0xFFFFFFFFu) break;
+        slot = (slot + 1u) & 1023u;
+      }
+    }
+    novel[i] = is_nov;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Two-chunk 256-thread parallel prefix sum & scatter (0 serial loops, exact ascending order).
+  uint base_pos = a.base_k;
+  for (uint chunk = 0u; chunk < 2u; ++chunk) {
+    const uint idx = chunk * 256u + tid;
+    const uint f = (idx < check_aux) ? uint(novel[idx]) : 0u;
+    const uint in_sg = simd_prefix_exclusive_sum(f);
+    const uint sg_tot = simd_sum(f);
+    if (lane == 0u) sg_cnt[sg] = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg_off = 0u;
+    for (uint s = 0u; s < sg; ++s) sg_off += sg_cnt[s];
+    uint chunk_tot = 0u;
+    for (uint s = 0u; s < 8u; ++s) chunk_tot += sg_cnt[s];
+    if (f != 0u) {
+      const uint pos = base_pos + sg_off + in_sg;
+      if (pos < a.out_k) {
+        const int v = row32[idx];
+        out_a[pos] = v;
+        if (write_b) out_b[pos] = v;
+      }
+    }
+    base_pos += chunk_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint written = min(base_pos, a.out_k);
+  for (uint pos = written + tid; pos < a.out_k; pos += 256u) {
+    out_a[pos] = -1;
+    if (write_b) out_b[pos] = -1;
+  }
+}
+
 // Order-preserving union_l32_l36: keep all L36 slots, append first novel (>=0 and not in L36) from L32, pad -1.
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dspine2_union_l32_l36(
     const device int* L36 [[buffer(0)]],
@@ -20,54 +122,17 @@ struct TfDs2UnionArgs {
     device int* OUT [[buffer(2)]],
     constant TfDs2UnionArgs& a [[buffer(3)]],
     uint tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
   if (tg >= a.rows) return;
-  threadgroup int s36[512];
+  threadgroup atomic_uint htab[1024];
   threadgroup uchar novel[512];
+  threadgroup uint sg_cnt[8];
   const device int* row36 = L36 + ulong(tg) * a.base_k;
   const device int* row32 = L32 + ulong(tg) * a.aux_k;
   device int* dst = OUT + ulong(tg) * a.out_k;
-
-  const uint copy_base = min(a.base_k, a.out_k);
-  for (uint i = tid; i < a.base_k; i += 256u) {
-    const int v = row36[i];
-    if (i < 512u) s36[i] = v;
-    if (i < copy_base) dst[i] = v;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (a.out_k <= a.base_k) return;
-
-  const uint check_aux = min(a.aux_k, 512u);
-  const uint check_base = min(a.base_k, 512u);
-  for (uint i = tid; i < check_aux; i += 256u) {
-    const int c = row32[i];
-    uchar is_nov = (c >= 0) ? 1u : 0u;
-    if (is_nov != 0u) {
-      for (uint j = 0; j < check_base; ++j) {
-        if (s36[j] == c) {
-          is_nov = 0u;
-          break;
-        }
-      }
-    }
-    novel[i] = is_nov;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid == 0u) {
-    uint pos = a.base_k;
-    for (uint i = 0; i < check_aux && pos < a.out_k; ++i) {
-      if (novel[i] != 0u) {
-        dst[pos] = row32[i];
-        pos += 1u;
-      }
-    }
-    while (pos < a.out_k) {
-      dst[pos] = -1;
-      pos += 1u;
-    }
-  }
+  tf_ds2_union_impl(row36, row32, dst, dst, false, a, htab, novel, sg_cnt, tid, sg, lane);
 }
 
 inline float tf_ds2_pow2(int e) { return as_type<float>(uint(e + 127) << 23); }
@@ -284,59 +349,16 @@ struct TfDs2SwaCommitArgs {
     device int* OUT_DB [[buffer(3)]],
     const device uint* RESULT [[buffer(4)]],
     constant TfDs2UnionArgs& a [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup int s36[512];
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint htab[1024];
   threadgroup uchar novel[512];
+  threadgroup uint sg_cnt[8];
   const uint acc = RESULT[0];
   const device int* row36 = L36 + ulong(acc) * a.base_k;
   const device int* row32 = L32 + ulong(acc) * a.aux_k;
-
-  const uint copy_base = min(a.base_k, a.out_k);
-  for (uint i = tid; i < a.base_k; i += 256u) {
-    const int v = row36[i];
-    if (i < 512u) s36[i] = v;
-    if (i < copy_base) {
-      OUT_SLOT[i] = v;
-      OUT_DB[i] = v;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (a.out_k <= a.base_k) return;
-
-  const uint check_aux = min(a.aux_k, 512u);
-  const uint check_base = min(a.base_k, 512u);
-  for (uint i = tid; i < check_aux; i += 256u) {
-    const int c = row32[i];
-    uchar is_nov = (c >= 0) ? 1u : 0u;
-    if (is_nov != 0u) {
-      for (uint j = 0; j < check_base; ++j) {
-        if (s36[j] == c) {
-          is_nov = 0u;
-          break;
-        }
-      }
-    }
-    novel[i] = is_nov;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid == 0u) {
-    uint pos = a.base_k;
-    for (uint i = 0; i < check_aux && pos < a.out_k; ++i) {
-      if (novel[i] != 0u) {
-        const int v = row32[i];
-        OUT_SLOT[pos] = v;
-        OUT_DB[pos] = v;
-        pos += 1u;
-      }
-    }
-    while (pos < a.out_k) {
-      OUT_SLOT[pos] = -1;
-      OUT_DB[pos] = -1;
-      pos += 1u;
-    }
-  }
+  tf_ds2_union_impl(row36, row32, OUT_SLOT, OUT_DB, true, a, htab, novel, sg_cnt, tid, sg, lane);
 }
 
 struct TfDs2AttnAsk {
@@ -445,14 +467,34 @@ struct TfDs2EarlyPickAsk {
   const device bfloat* e_bon = FULL_EMBED + ulong(bonus) * H;
   const device bfloat* e_msk = FULL_EMBED + ulong(mask_id) * H;
   const device bfloat* fh = FUSED_HIDDEN + ulong(acc) * H;
-  for (uint d = tid; d < H; d += 256u) {
-    const bfloat hv = fh[d];
-    ANCHOR_PREV_H[d] = hv;
-    DB_PREV_H[d] = hv;
-    RAW_EMBEDS[d] = e_bon[d];
-    const bfloat mv = e_msk[d];
-    for (uint s = 1u; s < a.block_size; ++s) {
-      RAW_EMBEDS[ulong(s) * H + d] = mv;
+  if ((H & 3u) == 0u) {
+    const uint H4 = H >> 2u;
+    const device bfloat4* e_bon4 = reinterpret_cast<const device bfloat4*>(e_bon);
+    const device bfloat4* e_msk4 = reinterpret_cast<const device bfloat4*>(e_msk);
+    const device bfloat4* fh4 = reinterpret_cast<const device bfloat4*>(fh);
+    device bfloat4* anc4 = reinterpret_cast<device bfloat4*>(ANCHOR_PREV_H);
+    device bfloat4* db4 = reinterpret_cast<device bfloat4*>(DB_PREV_H);
+    device bfloat4* raw4 = reinterpret_cast<device bfloat4*>(RAW_EMBEDS);
+    for (uint d4 = tid; d4 < H4; d4 += 256u) {
+      const bfloat4 hv = fh4[d4];
+      anc4[d4] = hv;
+      db4[d4] = hv;
+      raw4[d4] = e_bon4[d4];
+      const bfloat4 mv = e_msk4[d4];
+      for (uint s = 1u; s < a.block_size; ++s) {
+        raw4[ulong(s) * H4 + d4] = mv;
+      }
+    }
+  } else {
+    for (uint d = tid; d < H; d += 256u) {
+      const bfloat hv = fh[d];
+      ANCHOR_PREV_H[d] = hv;
+      DB_PREV_H[d] = hv;
+      RAW_EMBEDS[d] = e_bon[d];
+      const bfloat mv = e_msk[d];
+      for (uint s = 1u; s < a.block_size; ++s) {
+        RAW_EMBEDS[ulong(s) * H + d] = mv;
+      }
     }
   }
 }

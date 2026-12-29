@@ -111,6 +111,15 @@ pub fn forwardRows(c: *const host.config.Config) u32 {
     return forwardRowsFor(c, false);
 }
 
+/// Effective DSpine2 autoregressive tail slots: explicit `TF_DSV41_DRAFT_DEPTH` always wins;
+/// otherwise cap at `forward_rows - 1` so an 8-row EXL3 / hybrid-EXL3 verify window never wastes
+/// an unreachable 8th autoregressive tail step (`1 anchor + 7 drafts = 8 verify rows`).
+pub fn effectiveTailSlots(block_size: u32, forward_rows: u32, env_cap: ?usize) u32 {
+    if (env_cap) |cap| return @intCast(@max(1, @min(cap, block_size)));
+    if (forward_rows <= 1) return @max(1, block_size);
+    return @max(1, @min(block_size, forward_rows - 1));
+}
+
 /// Whether `serve` advertises kept states: an EXL3 pack keeps them but runs no speculative warm pass, nor its cut.
 pub fn keptStates(c: *const host.config.Config, on: bool) bool {
     return on and c.format != .exl3;
@@ -147,19 +156,23 @@ pub const Metal = struct {
             m.t.prof = m.rp;
         }
         errdefer if (m.rp) |p| p.deinit();
+        errdefer if (m.early_ds2) |ey| ey.deinit();
+        errdefer if (m.ds2) |p| p.deinit();
+        errdefer if (m.early) |ey| ey.deinit();
+        errdefer if (m.dp) |p| p.deinit();
         const e = parts.env;
         if (opt.drafts) {
             if (parts.dspine2) |w| {
                 m.ds2 = try dspine2.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, m.t, opt.slots);
-                errdefer m.ds2.?.deinit();
+                if (!m.ds2.?.tail_slots_from_env) {
+                    m.ds2.?.tail_slots = effectiveTailSlots(w.dc.block_size, forwardRowsFor(e.c, m.hasHybridExl3()), null);
+                }
                 if (opt.early) m.early_ds2 = try early_ds2_.Early.init(a, m.ds2.?);
-                errdefer if (m.early_ds2) |ey| ey.deinit();
                 m.ds2.?.early = m.early_ds2;
                 m.t.behind = m.ds2.?.behind();
                 m.ds2.?.prof = m.rp;
             } else if (parts.dspark) |w| {
                 m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .markov_topk = opt.markov_topk, .trees = opt.trees, .narrow = opt.narrow });
-                errdefer m.dp.?.deinit();
                 m.ad = .{ .x = m.dp.?, .t = m.t };
                 if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
                 m.ad.early = m.early;
@@ -393,4 +406,18 @@ test "dsv41 metal serve: an EXL3 pack keeps its store but advertises no speculat
     try std.testing.expectEqual(@as(u32, 16), forwardRows(&c));
     c.format = .exl3;
     try std.testing.expectEqual(@as(u32, 8), forwardRows(&c));
+}
+
+test "serve: effectiveTailSlots auto-caps EXL3/hybrid to forward_rows - 1 while honoring explicit env" {
+    // Hybrid EXL3 / EXL3 (forward_rows = 8): 1 anchor + 7 drafts = 8 verify rows -> cap at 7 when env unset
+    try std.testing.expectEqual(@as(u32, 7), effectiveTailSlots(8, 8, null));
+    // FP8 / BF16 (forward_rows = 16): full 8-slot block fits in 9 <= 16 verify rows
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 16, null));
+    // Explicit TF_DSV41_DRAFT_DEPTH override always wins (clamped to 1..block_size)
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 8));
+    try std.testing.expectEqual(@as(u32, 4), effectiveTailSlots(8, 16, 4));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTailSlots(8, 8, 0));
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 64));
+    // Defensive forward_rows <= 1 fallback
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 1, null));
 }

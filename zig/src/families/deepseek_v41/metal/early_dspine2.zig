@@ -22,6 +22,65 @@ pub fn fitsTables(start: u64, win_len: usize, block: u32, positions: usize) bool
     return tail <= positions and start <= @as(u64, positions) - tail;
 }
 
+/// Pure-CPU state-machine decision for `Early.collect`.
+pub const CollectDecision = enum {
+    /// Speculative picks, bonus token, and sampling parameters all matched: land run & reuse drafts.
+    use_chain,
+    /// Accepted length `acc + 1 == m` matched (committed SWA/prev_h/sparse are exact), but bonus token
+    /// or sampling parameters differed: land run and re-run `proposeOne` without re-ingesting.
+    keep_commit_repropose,
+    /// Accepted length differed (`acc + 1 != m`): restore undo snapshot, re-ingest `m` rows, and re-run `proposeOne`.
+    rollback_reingest_repropose,
+};
+
+/// Pure-CPU state-machine decision for `Early.drain`.
+pub const DrainDecision = enum {
+    /// `covers` was never called for this chain: restore full undo snapshot.
+    restore_undo,
+    /// `covers` deferred `m` rows and `acc + 1 == m`: keep committed GPU state and land run.
+    keep_commit,
+    /// `covers` deferred `m` rows and `acc + 1 != m`: restore undo snapshot and re-ingest `m` rows.
+    rollback_reingest,
+};
+
+pub fn isZeroBasedPrefix(rows: []const u32, max_rows: u32) bool {
+    if (rows.len == 0 or rows.len > max_rows) return false;
+    for (rows, 0..) |r, i| if (r != i) return false;
+    return true;
+}
+
+pub fn paramsMatch(
+    staged_sampled: bool,
+    staged_seed: u64,
+    staged_temp: f32,
+    ask: iface.Ask,
+) bool {
+    const ask_temp: f32 = @floatCast(@max(ask.params.temperature, 0.0));
+    return ask.params.sampled == staged_sampled and
+        (!ask.params.sampled or (ask.params.seed == staged_seed and @abs(ask_temp - staged_temp) <= 1e-6 and ask.params.pos0 == ask.start + 1));
+}
+
+pub fn decideCollect(
+    got_acc: u32,
+    got_bonus: u32,
+    deferred_m: u32,
+    staged_sampled: bool,
+    staged_seed: u64,
+    staged_temp: f32,
+    ask: iface.Ask,
+) CollectDecision {
+    if (got_acc + 1 != deferred_m) return .rollback_reingest_repropose;
+    if (got_bonus == ask.anchor and paramsMatch(staged_sampled, staged_seed, staged_temp, ask)) {
+        return .use_chain;
+    }
+    return .keep_commit_repropose;
+}
+
+pub fn decideDrain(got_acc: u32, deferred: ?u32) DrainDecision {
+    const m = deferred orelse return .restore_undo;
+    return if (got_acc + 1 == m) .keep_commit else .rollback_reingest;
+}
+
 pub const Stats = struct {
     queued: u64 = 0,
     keyed: u64 = 0,
@@ -262,6 +321,8 @@ pub const Early = struct {
         const cb = x.queue.commandBuffer();
         const ce = cb.compute(.concurrent);
 
+        // Overlap `picks.encodeRows` concurrently with `aux_hidden_fusion` (no barrier between them!),
+        // then overlap `union_l32_l36_dyn` + 3x Own-SWA commit concurrently with Entry Fusion!
         e.picks.encodeRows(
             ce,
             .{ .buf = logits, .off = logits_off },
@@ -270,23 +331,17 @@ pub const Early = struct {
             n,
             x.c.vocab,
         );
-        ce.barrier();
 
-        x.cx.encodeCommitDynamic(
+        const fused_src = x.cx.encodeCommitDynamicPrep(
             ce,
-            x.c,
             x.p,
             &x.dsp,
             x.w,
-            x.tables,
-            &ts.kv,
             x.top.embed,
             g.slot,
             g.start,
             .{ .buf = taps[0], .off = 0 },
             .{ .buf = cap.l40, .off = 0 },
-            .{ .buf = cap.sel_l32, .off = 0 },
-            .{ .buf = cap.sel_l36, .off = 0 },
             .{ .buf = e.state, .off = tokens_at },
             .{ .buf = e.state, .off = picks_at },
             .{ .buf = e.state, .off = result_at },
@@ -297,15 +352,23 @@ pub const Early = struct {
             x.db.pick_ask,
             x.db.raw_embeds,
             x.db.prev_h,
-            x.db.glob_slots,
             accept_args,
         ) catch {
             ce.end();
             return;
         };
-        ce.barrier();
 
-        x.encodeOne(ce, glob_pool) catch {
+        x.encodeOneWithTail(ce, glob_pool, .{
+            .cx = &x.cx,
+            .c = x.c,
+            .target_kv = &ts.kv,
+            .slot = g.slot,
+            .n = n,
+            .fused_src = fused_src,
+            .sel_l32 = .{ .buf = cap.sel_l32, .off = 0 },
+            .sel_l36 = .{ .buf = cap.sel_l36, .off = 0 },
+            .result = .{ .buf = e.state, .off = result_at },
+        }) catch {
             ce.end();
             return;
         };
@@ -331,8 +394,7 @@ pub const Early = struct {
     pub fn covers(e: *Early, slot: u32, start: u64, taps: mtl.Buffer, off: usize, rows: []const u32) bool {
         const ch = &(e.chain orelse return false);
         if (ch.slot != slot or ch.start != start or ch.deferred != null or taps.id != ch.taps.id or off != 0) return false;
-        if (rows.len == 0 or rows.len > ch.rows) return false;
-        for (rows, 0..) |r, i| if (r != i) return false;
+        if (!isZeroBasedPrefix(rows, ch.rows)) return false;
         ch.deferred = @intCast(rows.len);
         return true;
     }
@@ -355,22 +417,23 @@ pub const Early = struct {
         const got = try e.wait(ch);
         const m = ch.deferred.?;
         const ask = ch.ask.?;
-        const ask_temp: f32 = @floatCast(@max(ask.params.temperature, 0.0));
-        const params_ok = ask.params.sampled == ch.staged_sampled and
-            (!ask.params.sampled or (ask.params.seed == ch.staged_seed and @abs(ask_temp - ch.staged_temp) <= 1e-6 and ask.params.pos0 == ask.start + 1));
-        if (got.acc + 1 == m and got.bonus == ask.anchor and params_ok) {
-            e.x.cx.runs[ch.slot].land(ch.start, m);
-            e.x.readOutputs(&out[0]);
-            e.stats.used += 1;
-            return;
+        switch (decideCollect(got.acc, got.bonus, m, ch.staged_sampled, ch.staged_seed, ch.staged_temp, ask)) {
+            .use_chain => {
+                e.x.cx.runs[ch.slot].land(ch.start, m);
+                e.x.readOutputs(&out[0]);
+                e.stats.used += 1;
+            },
+            .keep_commit_repropose => {
+                e.stats.dropped += 1;
+                e.x.cx.runs[ch.slot].land(ch.start, m);
+                try e.x.proposeOne(ask, &out[0]);
+            },
+            .rollback_reingest_repropose => {
+                e.stats.dropped += 1;
+                try e.replaceSlot(ch, m);
+                try e.x.proposeOne(ask, &out[0]);
+            },
         }
-        e.stats.dropped += 1;
-        if (got.acc + 1 == m) {
-            e.x.cx.runs[ch.slot].land(ch.start, m);
-        } else {
-            try e.replaceSlot(ch, m);
-        }
-        try e.x.proposeOne(ask, &out[0]);
     }
 
     pub fn drain(e: *Early) !void {
@@ -378,14 +441,10 @@ pub const Early = struct {
         e.chain = null;
         const got = try e.wait(ch);
         if (ch.begun) e.stats.dropped += 1;
-        const m = ch.deferred orelse {
-            e.restoreUndo(ch.slot, ch.start, ch.rows);
-            return;
-        };
-        if (got.acc + 1 == m) {
-            e.x.cx.runs[ch.slot].land(ch.start, m);
-        } else {
-            try e.replaceSlot(ch, m);
+        switch (decideDrain(got.acc, ch.deferred)) {
+            .restore_undo => e.restoreUndo(ch.slot, ch.start, ch.rows),
+            .keep_commit => e.x.cx.runs[ch.slot].land(ch.start, ch.deferred.?),
+            .rollback_reingest => try e.replaceSlot(ch, ch.deferred.?),
         }
     }
 
@@ -486,6 +545,60 @@ test "early_dspine2: fitsTables bounds and Undo save/restore exact bit-identity"
         try t.expectEqualSlices(u16, orig_r0[off..][0..4], r0[off..][0..4]);
         try t.expectEqualSlices(u16, orig_r1[off..][0..4], r1[off..][0..4]);
     }
+    // Slot 0 was untouched by slot 1's save/restore
+    try t.expectEqualSlices(u16, orig_r0[0 .. 8 * 4], r0[0 .. 8 * 4]);
+    try t.expectEqualSlices(u16, orig_r1[0 .. 8 * 4], r1[0 .. 8 * 4]);
     try t.expectEqualSlices(u16, &orig_ph, &ph);
     try t.expectEqualSlices(i32, &orig_sp, &sp);
+}
+
+test "early_dspine2: state-machine collect/drain/prefix/params transitions and negative controls" {
+    const t = std.testing;
+    // Prefix checks
+    try t.expect(isZeroBasedPrefix(&.{0}, 8));
+    try t.expect(isZeroBasedPrefix(&.{ 0, 1, 2, 3 }, 8));
+    try t.expect(!isZeroBasedPrefix(&.{}, 8));
+    try t.expect(!isZeroBasedPrefix(&.{ 0, 1, 2, 3, 4 }, 4)); // exceeds ch.rows
+    try t.expect(!isZeroBasedPrefix(&.{ 1, 2 }, 8)); // non-zero start
+    try t.expect(!isZeroBasedPrefix(&.{ 0, 2 }, 8)); // gap
+
+    const greedy_ask: iface.Ask = .{
+        .slot = 0,
+        .start = 104,
+        .anchor = 777,
+        .params = .{ .sampled = false, .temperature = 0.0, .seed = 999, .pos0 = 0 },
+    };
+    // Exact greedy hit (ignores seed/pos0 differences when both greedy)
+    try t.expectEqual(CollectDecision.use_chain, decideCollect(3, 777, 4, false, 123, 0.0, greedy_ask));
+    // Bonus mismatch with exact acc + 1 == m keeps committed SWA state and only re-proposes
+    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(3, 778, 4, false, 123, 0.0, greedy_ask));
+    // Partial/zero accept mismatch triggers full rollback + re-ingest + re-propose
+    try t.expectEqual(CollectDecision.rollback_reingest_repropose, decideCollect(2, 777, 4, false, 123, 0.0, greedy_ask));
+    try t.expectEqual(CollectDecision.rollback_reingest_repropose, decideCollect(5, 777, 4, false, 123, 0.0, greedy_ask));
+    try t.expectEqual(CollectDecision.rollback_reingest_repropose, decideCollect(0, 777, 2, false, 123, 0.0, greedy_ask));
+
+    // Sampled parameter matching & negative controls
+    const samp_ask: iface.Ask = .{
+        .slot = 0,
+        .start = 200,
+        .anchor = 42,
+        .params = .{ .sampled = true, .temperature = 0.7, .seed = 0xCAFE, .pos0 = 201 },
+    };
+    try t.expectEqual(CollectDecision.use_chain, decideCollect(0, 42, 1, true, 0xCAFE, 0.7, samp_ask));
+    // Mismatched sampled flag -> keep_commit_repropose
+    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, false, 0xCAFE, 0.7, samp_ask));
+    // Mismatched seed -> keep_commit_repropose
+    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, true, 0xBEEF, 0.7, samp_ask));
+    // Mismatched temperature -> keep_commit_repropose
+    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, true, 0xCAFE, 0.8, samp_ask));
+    // Mismatched pos0 (must equal ask.start + 1) -> keep_commit_repropose
+    var bad_pos0 = samp_ask;
+    bad_pos0.params.pos0 = 200;
+    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, true, 0xCAFE, 0.7, bad_pos0));
+
+    // Drain transitions
+    try t.expectEqual(DrainDecision.restore_undo, decideDrain(3, null));
+    try t.expectEqual(DrainDecision.keep_commit, decideDrain(3, 4));
+    try t.expectEqual(DrainDecision.rollback_reingest, decideDrain(2, 4));
+    try t.expectEqual(DrainDecision.rollback_reingest, decideDrain(4, 2));
 }

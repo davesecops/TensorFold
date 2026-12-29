@@ -100,6 +100,14 @@ pub const TailCachedActArgs = extern struct {
     pad: u32 = 0,
 };
 
+pub const AuxConcatNormArgs = extern struct {
+    rows: u32,
+    num_aux: u32,
+    hidden: u32,
+    eps: f32,
+    norm_byte_offs: [9]u64 = @splat(0),
+};
+
 pub const AuxGateArgs = extern struct {
     rows: u32,
     rank: u32,
@@ -159,6 +167,20 @@ pub const SpineLiftArgs = extern struct {
     hc_mult: u32,
     protect_slot0: u32,
     write_scale: f32,
+};
+
+pub const PostPreNormArgs = extern struct {
+    rows: u32,
+    norm_rows: u32,
+    hidden: u32,
+    eps: f32,
+};
+
+pub const HcPreNormArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    eps: f32,
+    pad: u32 = 0,
 };
 
 pub const TopkArgs = extern struct {
@@ -236,17 +258,22 @@ pub const Pipelines = struct {
     attn_part: mtl.Pipeline,
     attn_merge: mtl.Pipeline,
     // dspine2_spine.metal
+    aux_concat_norm: mtl.Pipeline,
     aux_gate_silu: mtl.Pipeline,
     bf16_scale_add: mtl.Pipeline,
     silu: mtl.Pipeline,
     swiglu: mtl.Pipeline,
     concat_eh_norm: mtl.Pipeline,
     entry_fuse_expand: mtl.Pipeline,
+    entry_slot0_rms: mtl.Pipeline,
+    entry_slots_expand: mtl.Pipeline,
     top16_soft_emb: mtl.Pipeline,
     top16_select: mtl.Pipeline,
     top16_gather: mtl.Pipeline,
     spine_alibi_attn: mtl.Pipeline,
     spine_write_lift: mtl.Pipeline,
+    post_pre_norm: mtl.Pipeline,
+    hcpre_rmsnorm: mtl.Pipeline,
     // dspine2_tail.metal
     quant_rowwise_fp8: mtl.Pipeline,
     pass1_topk: mtl.Pipeline,
@@ -290,6 +317,8 @@ pub const Pipelines = struct {
 
         const lib_spine = try mtl.Library.fromSource(device, sources.dsv41.dspine2_spine, opts);
         defer lib_spine.deinit();
+        p.aux_concat_norm = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_aux_concat_norm", false);
+        errdefer p.aux_concat_norm.deinit();
         p.aux_gate_silu = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_aux_gate_silu", false);
         errdefer p.aux_gate_silu.deinit();
         p.bf16_scale_add = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_bf16_scale_add", false);
@@ -302,6 +331,10 @@ pub const Pipelines = struct {
         errdefer p.concat_eh_norm.deinit();
         p.entry_fuse_expand = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_entry_fuse_expand", false);
         errdefer p.entry_fuse_expand.deinit();
+        p.entry_slot0_rms = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_entry_slot0_rms", false);
+        errdefer p.entry_slot0_rms.deinit();
+        p.entry_slots_expand = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_entry_slots_expand", false);
+        errdefer p.entry_slots_expand.deinit();
         p.top16_soft_emb = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_top16_soft_emb", false);
         errdefer p.top16_soft_emb.deinit();
         p.top16_select = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_top16_select", false);
@@ -312,6 +345,10 @@ pub const Pipelines = struct {
         errdefer p.spine_alibi_attn.deinit();
         p.spine_write_lift = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_spine_write_lift", false);
         errdefer p.spine_write_lift.deinit();
+        p.post_pre_norm = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_post_pre_norm", false);
+        errdefer p.post_pre_norm.deinit();
+        p.hcpre_rmsnorm = try mtl.Pipeline.init(device, lib_spine, "tf_dsv41_dspine2_hcpre_rmsnorm", false);
+        errdefer p.hcpre_rmsnorm.deinit();
 
         const lib_tail = try mtl.Library.fromSource(device, sources.dsv41.keyed ++ sources.dsv41.dspine2_tail, opts);
         defer lib_tail.deinit();
@@ -346,17 +383,22 @@ pub const Pipelines = struct {
         p.attn_bf16.deinit();
         p.attn_part.deinit();
         p.attn_merge.deinit();
+        p.aux_concat_norm.deinit();
         p.aux_gate_silu.deinit();
         p.bf16_scale_add.deinit();
         p.silu.deinit();
         p.swiglu.deinit();
         p.concat_eh_norm.deinit();
         p.entry_fuse_expand.deinit();
+        p.entry_slot0_rms.deinit();
+        p.entry_slots_expand.deinit();
         p.top16_soft_emb.deinit();
         p.top16_select.deinit();
         p.top16_gather.deinit();
         p.spine_alibi_attn.deinit();
         p.spine_write_lift.deinit();
+        p.post_pre_norm.deinit();
+        p.hcpre_rmsnorm.deinit();
         p.quant_rowwise_fp8.deinit();
         p.pass1_topk.deinit();
         p.tail_hoist_norm.deinit();
@@ -460,6 +502,13 @@ pub fn encodeSharedAttnSplitK(
     e.dispatchGroups(mtl.Size.of(a.heads, a.asks, 1), mtl.Size.of(32 * a.n, 1, 1));
 }
 
+pub fn encodeAuxConcatNorm(p: *const Pipelines, e: mtl.ComputeEncoder, taps: Ref, l40: Ref, arena: Ref, aux_cat: Ref, l40_n: Ref, a: AuxConcatNormArgs) void {
+    e.setPipeline(p.aux_concat_norm);
+    bind(e, &.{ taps, l40, arena, aux_cat, l40_n });
+    e.setValue(a, 5);
+    e.dispatchGroups(mtl.Size.of(a.rows, a.num_aux + 1, 1), mtl.Size.of(256, 1, 1));
+}
+
 pub fn encodeAuxGateSilu(p: *const Pipelines, e: mtl.ComputeEncoder, a_lat: Ref, g_lat: Ref, g_bias: Ref, out: Ref, a: AuxGateArgs) void {
     e.setPipeline(p.aux_gate_silu);
     bind(e, &.{ a_lat, g_lat, g_bias, out });
@@ -503,11 +552,58 @@ pub fn encodeEntryFuseExpand(p: *const Pipelines, e: mtl.ComputeEncoder, raw_emb
     e.dispatchGroups(mtl.Size.of(a.asks, 1, 1), mtl.Size.of(256, 1, 1));
 }
 
+pub fn encodeEntrySlot0Rms(p: *const Pipelines, e: mtl.ComputeEncoder, raw_embeds: Ref, mtp_proj: Ref, mtp_gate: Ref, anc_pos: Ref, streams: Ref, pres: Ref, entry_rms: Ref, a: EntryArgs) void {
+    e.setPipeline(p.entry_slot0_rms);
+    bind(e, &.{ raw_embeds, mtp_proj, mtp_gate, anc_pos, streams, pres, entry_rms });
+    e.setValue(a, 7);
+    e.dispatchGroups(mtl.Size.of(a.asks, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodeEntrySlotsExpand(p: *const Pipelines, e: mtl.ComputeEncoder, raw_embeds: Ref, slot_embed: Ref, ctx_deltas: Ref, entry_rms: Ref, streams: Ref, a: EntryArgs) void {
+    if (a.block_size <= 1) return;
+    e.setPipeline(p.entry_slots_expand);
+    bind(e, &.{ raw_embeds, slot_embed, ctx_deltas, entry_rms, streams });
+    e.setValue(a, 5);
+    const gx = ((a.hidden + 3) / 4 + 63) / 64;
+    e.dispatchGroups(mtl.Size.of(gx, a.asks * (a.block_size - 1), 1), mtl.Size.of(64, 1, 1));
+}
+
 pub fn encodeTop16SoftEmb(p: *const Pipelines, e: mtl.ComputeEncoder, logits_core: Ref, emb_core: Ref, full_embed: Ref, anchor_ids: Ref, e_in: Ref, a: Top16Args) void {
     e.setPipeline(p.top16_soft_emb);
     bind(e, &.{ logits_core, emb_core, full_embed, anchor_ids, e_in });
     e.setValue(a, 5);
     e.dispatchGroups(mtl.Size.of(a.asks * a.block_size, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodeTop16Select(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    logits_core: Ref,
+    top_idx: Ref,
+    top_prob: Ref,
+    a: Top16Args,
+) void {
+    e.setPipeline(p.top16_select);
+    bind(e, &.{ logits_core, top_idx, top_prob });
+    e.setValue(a, 3);
+    e.dispatchGroups(mtl.Size.of(a.asks * (a.block_size - 1), 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodeTop16Gather(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    top_idx: Ref,
+    top_prob: Ref,
+    emb_core: Ref,
+    full_embed: Ref,
+    anchor_ids: Ref,
+    e_in: Ref,
+    a: Top16Args,
+) void {
+    e.setPipeline(p.top16_gather);
+    bind(e, &.{ top_idx, top_prob, emb_core, full_embed, anchor_ids, e_in });
+    e.setValue(a, 6);
+    e.dispatchGroups(mtl.Size.of((a.hidden + 255) / 256, a.asks * a.block_size, 1), mtl.Size.of(256, 1, 1));
 }
 
 pub fn encodeTop16Split(
@@ -522,15 +618,9 @@ pub fn encodeTop16Split(
     e_in: Ref,
     a: Top16Args,
 ) void {
-    e.setPipeline(p.top16_select);
-    bind(e, &.{ logits_core, top_idx, top_prob });
-    e.setValue(a, 3);
-    e.dispatchGroups(mtl.Size.of(a.asks * (a.block_size - 1), 1, 1), mtl.Size.of(256, 1, 1));
+    encodeTop16Select(p, e, logits_core, top_idx, top_prob, a);
     e.barrier();
-    e.setPipeline(p.top16_gather);
-    bind(e, &.{ top_idx, top_prob, emb_core, full_embed, anchor_ids, e_in });
-    e.setValue(a, 6);
-    e.dispatchGroups(mtl.Size.of((a.hidden + 255) / 256, a.asks * a.block_size, 1), mtl.Size.of(256, 1, 1));
+    encodeTop16Gather(p, e, top_idx, top_prob, emb_core, full_embed, anchor_ids, e_in, a);
 }
 
 pub fn encodeSpineAlibiAttn(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, k: Ref, v: Ref, slopes: Ref, rec_bias: Ref, u_prev: Ref, u_next_f32: Ref, u_next_bf16: Ref, a: SpineAttnArgs) void {
@@ -545,6 +635,42 @@ pub fn encodeSpineWriteLift(p: *const Pipelines, e: mtl.ComputeEncoder, h_pre: R
     e.setPipeline(p.spine_write_lift);
     bind(e, &.{ h_pre, write_out, pre_mix, streams });
     e.setValue(a, 4);
+    e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodePostPreNorm(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    aout: Ref,
+    res: Ref,
+    post: Ref,
+    comb: Ref,
+    pre: Ref,
+    read_norm: Ref,
+    x1_out: Ref,
+    h_pre: Ref,
+    sp_hn: Ref,
+    a: PostPreNormArgs,
+) void {
+    e.setPipeline(p.post_pre_norm);
+    bind(e, &.{ aout, res, post, comb, pre, read_norm, x1_out, h_pre, sp_hn });
+    e.setValue(a, 9);
+    e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodeHcPreRmsnorm(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    streams: Ref,
+    pre: Ref,
+    norm: Ref,
+    hf: Ref,
+    hfn: Ref,
+    a: HcPreNormArgs,
+) void {
+    e.setPipeline(p.hcpre_rmsnorm);
+    bind(e, &.{ streams, pre, norm, hf, hfn });
+    e.setValue(a, 5);
     e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(256, 1, 1));
 }
 
@@ -633,5 +759,10 @@ test "dspine2 pipelines: Metal struct ABIs match exact sizes and alignments" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(SpineAttnArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(SpineLiftArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(TailPickAsk));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(AuxConcatNormArgs));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(AuxConcatNormArgs));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(AuxConcatNormArgs, "norm_byte_offs"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(PostPreNormArgs));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(HcPreNormArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(TailPickArgs));
 }
