@@ -14,7 +14,7 @@ struct TfDs2AuxConcatNormArgs {
   ulong norm_byte_offs[9];
 };
 
-// Batched RMSNorm for AuxHiddenFusion matching glue.metal tf_dsv41_rms lane order and XOR butterfly 0-ULP.
+// Batched RMSNorm for AuxHiddenFusion matching glue_tmp.metal tf_dsv41_g_rmsnorm ascending XOR (1,2,4,8,16) 0-ULP.
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dspine2_aux_concat_norm(
     const device bfloat* TAPS [[buffer(0)]],
     const device bfloat* L40 [[buffer(1)]],
@@ -39,14 +39,14 @@ struct TfDs2AuxConcatNormArgs {
   float s = 0.0f;
   for (uint d = tid; d < H; d += 256u) {
     const float v = float(src[d]);
-    s = fma(v, v, s);
+    s = s + v * v;
   }
-  for (uint m = 16u; m > 0u; m >>= 1u) s += simd_shuffle_xor(s, ushort(m));
+  for (ushort m = 1u; m < 32u; m <<= 1u) s += simd_shuffle_xor(s, m);
   if (lane == 0u) part[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float total = part[0];
   for (uint j = 1u; j < 8u; ++j) total += part[j];
-  const float inv = precise::rsqrt(precise::divide(total, float(H)) + a.eps);
+  const float inv = precise::rsqrt(total / float(H) + a.eps);
   for (uint d = tid; d < H; d += 256u) {
     dst[d] = bfloat(wt[d] * (float(src[d]) * inv));
   }

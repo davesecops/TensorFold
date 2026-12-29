@@ -159,7 +159,7 @@ pub const Pipelines = struct {
     sgmm_pipes: ?sgmm.Pipelines = null,
     nax_pipes: ?nax.Pipelines = null,
     nax_decode: bool = false,
-    /// Apple9 Packed NVFP4 Flash-MLA KV packer and decode bundle (auto on Apple9; TF_DSV41_KV_NVFP4=0/1).
+    /// Opt-in Apple9 Packed NVFP4 Flash-MLA KV packer and decode bundle (default OFF; TF_DSV41_KV_NVFP4=1).
     nvfp4: ?Nvfp4Pipelines = null,
 
     pub fn load(device: mtl.Device) !Pipelines {

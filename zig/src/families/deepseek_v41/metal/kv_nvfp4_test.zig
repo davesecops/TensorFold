@@ -128,11 +128,17 @@ test "kv nvfp4: P1 prompt cache hit and tree copyRows interior-only dim-16 edits
     try t.expectEqual(@as(f32, 0.0), nv.fp4F32FromBf16(unpacked_stale[16]));
     try t.expect(legacySparseSpotMatch(pool, fp4, 15));
 
-    // 1. Prompt cache hit at same length (`snapshots.invalidateSlotFp4` called by `Store.restore`) forces full repack!
+    // 1. Prompt cache hit via snapshots.Store.restoreRunsAndInvalidate overwrites pool & forces full repack!
+    const saved_pool = try a.dupe(u16, pool);
+    defer a.free(saved_pool);
+    pool[15 * 512 + 16] = 0;
     var regions = [_]kv.Region{.{ .window = .{ .id = @ptrFromInt(0x1001) }, .fp4 = &fc }};
     const slot: kv.Slot = .{ .regions = &regions, .limit = 64, .a = a };
     const gen_before = fc.pool_gen;
-    snapshots.invalidateSlotFp4(&slot);
+    const dst_runs = [_][]u8{std.mem.sliceAsBytes(pool)};
+    const src_runs = [_][]const u8{std.mem.sliceAsBytes(saved_pool)};
+    snapshots.Store.restoreRunsAndInvalidate(&dst_runs, &src_runs, &slot);
+    try t.expectEqual(nv.fp4Bf16FromF32(6.0), pool[15 * 512 + 16]);
     try t.expect(fc.pool_gen != gen_before);
     try t.expect(fc.synced_gen != fc.pool_gen);
     try t.expect(nv.needsFp4FullPack(&fc, 32, 16));
@@ -147,11 +153,17 @@ test "kv nvfp4: P1 prompt cache hit and tree copyRows interior-only dim-16 edits
     nv.unpackFp4Row(fp4[15 * nv.fp4_row_bytes ..][0..nv.fp4_row_bytes], &unpacked_fresh);
     try t.expectEqual(@as(f32, 6.0), nv.fp4F32FromBf16(unpacked_fresh[16]));
 
-    // 2. Tree adoption `copyRows` ([30, 32) and [0, 32)) invalidates destination fp4 even for interior-only edits!
-    nv.markSynced(&fc, 16, 24, 32);
-    kv.invalidateFp4(&regions[0]);
-    try t.expect(nv.needsFp4FullPack(&fc, 32, 16));
-    try t.expect(!nv.fp4ReadyForRead(&fc, 16, 32));
+    // 2. Tree adoption via tree.copyPoolRange ([30, 32) -> lo=15 and [0, 32) -> lo=0) invalidates destination fp4!
+    var dst_keys: [16 * kv.index_key_bytes]u8 = @splat(0);
+    var src_keys: [16 * kv.index_key_bytes]u8 = @splat(0x2A);
+    saved_pool[15 * 512 + 16] = nv.fp4Bf16FromF32(4.0);
+    for ([_]usize{ 15, 0 }) |lo_row| {
+        nv.markSynced(&fc, 16, 24, 32);
+        tree.copyPoolRange(std.mem.sliceAsBytes(pool), std.mem.sliceAsBytes(saved_pool), &dst_keys, &src_keys, lo_row, 512 * 2, kv.index_key_bytes, &regions[0]);
+        try t.expectEqual(nv.fp4Bf16FromF32(4.0), pool[15 * 512 + 16]);
+        try t.expect(nv.needsFp4FullPack(&fc, 32, 16));
+        try t.expect(!nv.fp4ReadyForRead(&fc, 16, 32));
+    }
 
     // 3. Incremental append control: normal decode continuation (32->40->48) must NOT spuriously trigger full repacks!
     nv.markSynced(&fc, 16, 24, 32);
@@ -194,14 +206,16 @@ test "kv nvfp4: P2 ratio-1 L20 and ratio-2 partial/full keeps at 131072 avoid fu
     nv.markSynced(&r2_fc, 65540, 131072, 131080);
     try t.expect(!nv.needsFp4FullPack(&r2_fc, 131080, 65540));
 
-    // Allocation gate checks (disabled on 3-node tail, shared pool, non-512 dim, Apple10 default, env=0).
-    try t.expect(kv.shouldAllocateFp4(0, false, 512, false, null));
-    try t.expect(!kv.shouldAllocateFp4(32, false, 512, false, null));
-    try t.expect(!kv.shouldAllocateFp4(0, true, 512, false, null));
-    try t.expect(!kv.shouldAllocateFp4(0, false, 256, false, null));
+    // Strict opt-in allocation gate: default OFF on all chips; enabled only on explicit TF_DSV41_KV_NVFP4=1!
+    try t.expect(!kv.shouldAllocateFp4(0, false, 512, false, null));
     try t.expect(!kv.shouldAllocateFp4(0, false, 512, true, null));
     try t.expect(!kv.shouldAllocateFp4(0, false, 512, false, "0"));
+    try t.expect(!kv.shouldAllocateFp4(0, false, 512, false, "bogus"));
+    try t.expect(kv.shouldAllocateFp4(0, false, 512, false, "1"));
     try t.expect(kv.shouldAllocateFp4(0, false, 512, true, "1"));
+    try t.expect(!kv.shouldAllocateFp4(32, false, 512, false, "1"));
+    try t.expect(!kv.shouldAllocateFp4(0, true, 512, false, "1"));
+    try t.expect(!kv.shouldAllocateFp4(0, false, 256, false, "1"));
 }
 
 test "tree residency: slotBuffers includes companion fp4 buffers symmetrically for join and leave" {

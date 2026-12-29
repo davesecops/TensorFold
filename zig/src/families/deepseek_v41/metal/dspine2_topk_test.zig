@@ -429,4 +429,19 @@ test "dspine2: P2 pass1_topk deterministic lowest-ID ties, 2048 equal maxima, si
         _ = try simPass1TopkScheduled(a, &nan_row, 1024, mode, 0xF66_0001 + mi, false, out_ids[0..1024], out_vals[0..1024]);
         try t.expectEqual(@as(u32, 0), out_ids[0]);
     }
+
+    // 7. K=1025 device-fence path with unique max scattered to position 33 verifies every (id, val) pair!
+    @memset(row, -5.0);
+    for (0..1025) |i| row[i] = 10.0 + @as(f32, @floatFromInt(i)) * 0.001;
+    row[33] = 999.0;
+    for ([_]ArrivalOrder{ .forward, .reverse, .shuffled }, 0..) |mode, mi| {
+        const res = try simPass1TopkScheduled(a, row, 1025, mode, 0xF77_0001 + mi, false, out_ids[0..1025], out_vals[0..1025]);
+        try t.expect(!res.used_tgsm_out);
+        try t.expectEqual(@as(u32, 33), out_ids[0]);
+        try t.expectEqual(@as(f32, 999.0), out_vals[0]);
+        for (0..1025) |i| try t.expectEqual(row[out_ids[i]], out_vals[i]);
+        @memcpy(sorted_got[0..1025], out_ids[0..1025]);
+        std.mem.sort(u32, sorted_got[0..1025], {}, std.sort.asc(u32));
+        for (0..1025) |i| try t.expectEqual(@as(u32, @intCast(i)), sorted_got[i]);
+    }
 }

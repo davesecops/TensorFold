@@ -70,7 +70,7 @@ struct TfDs2PostPreNormArgs {
   float eps;
 };
 
-// Fused Post-Attention hc_post + hc_pre + read_norm matching hc.metal O4/O5 + glue.metal tf_dsv41_rms 0-ULP.
+// Fused Post-Attention hc_post + hc_pre + read_norm matching hc.metal O4/O5 + glue_tmp.metal ascending XOR 0-ULP.
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dspine2_post_pre_norm(
     const device bfloat* AOUT [[buffer(0)]],
     const device bfloat* RES [[buffer(1)]],
@@ -128,17 +128,17 @@ struct TfDs2PostPreNormArgs {
     if (do_norm) {
       if (use_sh) sh_h[d] = hpb;
       const float hv = float(hpb);
-      s = fma(hv, hv, s);
+      s = s + hv * hv;
     }
   }
   if (!do_norm) return;
 
-  for (uint m = 16u; m > 0u; m >>= 1u) s += simd_shuffle_xor(s, ushort(m));
+  for (ushort m = 1u; m < 32u; m <<= 1u) s += simd_shuffle_xor(s, m);
   if (lane == 0u) part[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float total = part[0];
   for (uint j = 1u; j < 8u; ++j) total += part[j];
-  const float inv = precise::rsqrt(precise::divide(total, float(H)) + a.eps);
+  const float inv = precise::rsqrt(total / float(H) + a.eps);
   device bfloat* out = SP_HN + ulong(tg) * H;
   for (uint d = tid; d < H; d += 256u) {
     const float hv = use_sh ? float(sh_h[d]) : float(hp_row[d]);
@@ -153,7 +153,7 @@ struct TfDs2HcPreNormArgs {
   uint pad;
 };
 
-// Fused Stage-2 Exit hc_pre + RMSNorm matching hc.metal O4 + glue.metal tf_dsv41_rms 0-ULP (zero allocas).
+// Fused Stage-2 Exit hc_pre + RMSNorm matching hc.metal O4 + glue_tmp.metal ascending XOR 0-ULP (zero allocas).
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dspine2_hcpre_rmsnorm(
     const device bfloat* STREAMS [[buffer(0)]],
     const device float* PRE [[buffer(1)]],
@@ -184,14 +184,14 @@ struct TfDs2HcPreNormArgs {
     hf_row[d] = hpb;
     if (use_sh) sh_h[d] = hpb;
     const float hv = float(hpb);
-    s = fma(hv, hv, s);
+    s = s + hv * hv;
   }
-  for (uint m = 16u; m > 0u; m >>= 1u) s += simd_shuffle_xor(s, ushort(m));
+  for (ushort m = 1u; m < 32u; m <<= 1u) s += simd_shuffle_xor(s, m);
   if (lane == 0u) part[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float total = part[0];
   for (uint j = 1u; j < 8u; ++j) total += part[j];
-  const float inv = precise::rsqrt(precise::divide(total, float(H)) + a.eps);
+  const float inv = precise::rsqrt(total / float(H) + a.eps);
   for (uint d = tid; d < H; d += 256u) {
     const float hv = use_sh ? float(sh_h[d]) : float(hf_row[d]);
     hfn_row[d] = bfloat(NORM[d] * (hv * inv));

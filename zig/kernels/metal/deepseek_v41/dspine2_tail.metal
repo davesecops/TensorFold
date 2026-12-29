@@ -413,7 +413,11 @@ __attribute__((always_inline)) inline void tf_tl_put_entry(
     sg_off_sh[sg] = lid;
     sg_pos[sg] = lpos;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tgsm_out) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  }
   if (tid == 0u && K > 0u) {
     uint bk = 0u;
     uint bid = 0xFFFFFFFFu;
@@ -449,8 +453,6 @@ __attribute__((always_inline)) inline void tf_tl_put_entry(
       dst_ids[tid] = atomic_load_explicit(&hist[tid], memory_order_relaxed);
       dst_vals[tid] = as_type<float>(atomic_load_explicit(&hist[1024u + tid], memory_order_relaxed));
     }
-  } else {
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   }
 }
 

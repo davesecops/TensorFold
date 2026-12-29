@@ -141,22 +141,103 @@ fn simNvfp4AttentionRow(
     for (0..16) |blk| actQuantBlock32(out_bf16[blk * 32 ..][0..32], out_actq[blk * 32 ..][0..32]);
 }
 
-test "csa2 nvfp4: ABI sizes, Apple9 auto-enable, env toggle, and width-independent Split-K bounds" {
+/// Independent full-prompt FP32 per-key `P` reference matching `csa2_attn.metal:tf_dsv41_attn_pre`.
+fn simFullPromptAttentionRow(
+    q_bf16: *const [512]u16,
+    win_bf16: []const [512]u16,
+    comp_bf16: []const [512]u16,
+    sel: []const i32,
+    cs_row: *const [64]f32,
+    sink: f32,
+    out_bf16: *[512]u16,
+    out_actq: *[512]u16,
+) void {
+    const D: usize = 512;
+    const sc = csa2.scale();
+    var m: f32 = -std.math.inf(f32);
+    var l: f32 = 0.0;
+    var acc: [D]f32 = @splat(0.0);
+    for (win_bf16) |krow| {
+        var dot: f32 = 0.0;
+        for (0..D) |d| dot = @mulAdd(f32, kv.fp4F32FromBf16(q_bf16[d]), kv.fp4F32FromBf16(krow[d]), dot);
+        const w = dot * sc;
+        if (w > m) {
+            const af: f32 = if (m == -std.math.inf(f32)) 0.0 else @exp(m - w);
+            l *= af;
+            for (&acc) |*x| x.* *= af;
+            m = w;
+        }
+        const p = @exp(w - m);
+        l += p;
+        for (0..D) |d| acc[d] = @mulAdd(f32, p, kv.fp4F32FromBf16(krow[d]), acc[d]);
+    }
+    var run: usize = 0;
+    while (run * 64 < sel.len) : (run += 1) {
+        const end = @min(sel.len, (run + 1) * 64);
+        var cm: f32 = -std.math.inf(f32);
+        var cl: f32 = 0.0;
+        var cacc: [D]f32 = @splat(0.0);
+        for (run * 64..end) |j| {
+            if (sel[j] < 0) continue;
+            const krow = &comp_bf16[@intCast(sel[j])];
+            var dot: f32 = 0.0;
+            for (0..D) |d| dot = @mulAdd(f32, kv.fp4F32FromBf16(q_bf16[d]), kv.fp4F32FromBf16(krow[d]), dot);
+            const w = dot * sc;
+            if (w > cm) {
+                const af: f32 = if (cm == -std.math.inf(f32)) 0.0 else @exp(cm - w);
+                cl *= af;
+                for (&cacc) |*x| x.* *= af;
+                cm = w;
+            }
+            const p = @exp(w - cm);
+            cl += p;
+            for (0..D) |d| cacc[d] = @mulAdd(f32, p, kv.fp4F32FromBf16(krow[d]), cacc[d]);
+        }
+        if (cl == 0.0) continue;
+        const nm = @max(m, cm);
+        const a0: f32 = if (m == -std.math.inf(f32)) 0.0 else @exp(m - nm);
+        const a1: f32 = @exp(cm - nm);
+        l = l * a0 + cl * a1;
+        for (0..D) |d| acc[d] = acc[d] * a0 + cacc[d] * a1;
+        m = nm;
+    }
+    const top = @max(sink, m);
+    const af = if (m == -std.math.inf(f32)) 0.0 else @exp(m - top);
+    const den = l * af + @exp(sink - top);
+    var out_f: [D]f32 = undefined;
+    for (0..D) |d| out_f[d] = (acc[d] * af) / den;
+    for (0..32) |pr| {
+        const d0 = 448 + 2 * pr;
+        const x0 = out_f[d0];
+        const x1 = out_f[d0 + 1];
+        out_f[d0] = @mulAdd(f32, x0, cs_row[pr], x1 * cs_row[32 + pr]);
+        out_f[d0 + 1] = @mulAdd(f32, x1, cs_row[pr], -(x0 * cs_row[32 + pr]));
+    }
+    for (0..D) |d| out_bf16[d] = kv.fp4Bf16FromF32(out_f[d]);
+    for (0..16) |blk| actQuantBlock32(out_bf16[blk * 32 ..][0..32], out_actq[blk * 32 ..][0..32]);
+}
+
+test "csa2 nvfp4: ABI sizes, strict opt-in default OFF env toggle, and width-independent Split-K bounds" {
     const t = std.testing;
     try t.expectEqual(@as(usize, 16), @sizeOf(csa2.Nvfp4PackArgs));
     try t.expectEqual(@as(usize, 16), @sizeOf(csa2.Nvfp4PackRowsArgs));
     try t.expectEqual(@as(usize, 24), @sizeOf(csa2.Nvfp4Args));
     try t.expectEqual(@as(usize, 16_908_288), csa2.nvfp4PartsBytes());
 
-    try t.expect(csa2.nvfp4Enabled(false, null));
-    try t.expect(csa2.nvfp4Enabled(false, ""));
+    // Strict opt-in: default OFF on both Apple9 (!tensor_units) and Apple10 (tensor_units) unless explicitly enabled.
+    try t.expect(!csa2.nvfp4Enabled(false, null));
+    try t.expect(!csa2.nvfp4Enabled(false, ""));
     try t.expect(!csa2.nvfp4Enabled(true, null));
     try t.expect(!csa2.nvfp4Enabled(false, "0"));
     try t.expect(!csa2.nvfp4Enabled(false, "false"));
     try t.expect(!csa2.nvfp4Enabled(false, " off "));
+    const bad = csa2.parseNvfp4Env(false, "bogus");
+    try t.expect(!bad.enabled);
+    try t.expect(bad.invalid);
+    try t.expect(csa2.nvfp4Enabled(false, "1"));
     try t.expect(csa2.nvfp4Enabled(true, "1"));
     try t.expect(csa2.nvfp4Enabled(true, "true"));
-    try t.expect(csa2.nvfp4Enabled(true, "YES"));
+    try t.expect(csa2.nvfp4Enabled(false, "YES"));
 
     // Width-independent split count: exact 8 splits for every decode width r=1..16, <= 128 row-splits.
     for (1..17) |ri| {
@@ -228,6 +309,17 @@ test "csa2 nvfp4: P2 QA pos=1023 witness is bit-identical across r=1..8, H16/H32
     simNvfp4AttentionRow(&q_bf16, win_bf16, comp_bf16, comp_fp4, &sel, &cs_row, 0.0, true, null, null, &seg_bf16, &seg_actq);
     try t.expectEqualSlices(u16, &ref_bf16, &seg_bf16);
     try t.expectEqualSlices(u16, &ref_actq, &seg_actq);
+    try t.expectEqual(@as(u16, 0x3b17), ref_bf16[4]);
+    try t.expectEqual(@as(f32, 0.002197265625), kv.fp4F32FromBf16(ref_actq[4]));
+
+    // 3. Full-prompt FP32 per-key P reference (`csa2_attn.metal`) gives 0x3b18 / 0.00244140625 (NVFP4 is opt-in).
+    var prompt_bf16: [D]u16 = undefined;
+    var prompt_actq: [D]u16 = undefined;
+    simFullPromptAttentionRow(&q_bf16, win_bf16, comp_bf16, &sel, &cs_row, 0.0, &prompt_bf16, &prompt_actq);
+    try t.expectEqual(@as(u16, 0x3b18), prompt_bf16[4]);
+    try t.expectEqual(@as(f32, 0.00244140625), kv.fp4F32FromBf16(prompt_actq[4]));
+    try t.expect(!csa2.nvfp4Enabled(false, null));
+    try t.expect(!csa2.nvfp4Enabled(true, null));
 }
 
 test "csa2 nvfp4: Flash-MLA Split-K + inverse RoPE + sink + fused act_quant matches FP32 reference <= 1e-3" {
@@ -414,7 +506,17 @@ test "csa2 nvfp4: P3 failure injection at every base/NVFP4 pipeline and buffer s
         try t.expectEqual(@as(usize, 0), st.live_pipes);
         try t.expectEqual(@as(usize, 0), st.live_bufs);
     }
-    // Happy path allocates all 23 pipelines + 1 buffer and releases all cleanly on deinit.
+    // Default OFF (raw_nvfp4 == null): loads only 14 base pipelines, 0 NVFP4 pipelines, 0 buffers.
+    {
+        var st: FakeMtl.State = .{};
+        var p = try Bundle.load(.{ .st = &st }, "base", "nvfp4", null);
+        try t.expect(p.nvfp4 == null);
+        try t.expectEqual(@as(usize, 14), st.live_pipes);
+        try t.expectEqual(@as(usize, 0), st.live_bufs);
+        p.deinit();
+        try t.expectEqual(@as(usize, 0), st.live_pipes);
+    }
+    // Opt-in ON (raw_nvfp4 == "1"): allocates all 23 pipelines + 1 buffer and releases all cleanly on deinit.
     {
         var st: FakeMtl.State = .{};
         var p = try Bundle.load(.{ .st = &st }, "base", "nvfp4", "1");

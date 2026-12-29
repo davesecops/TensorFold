@@ -20,8 +20,9 @@ pub const Nvfp4Args = extern struct { rows: u32, heads: u32, scale: f32, splits:
 
 pub const Nvfp4EnvParse = struct { enabled: bool, invalid: bool };
 
-/// Parse `TF_DSV41_KV_NVFP4` (`0/1/true/false/on/off/yes/no`); unset auto-enables on Apple9 (`!tensor_units`).
+/// Parse `TF_DSV41_KV_NVFP4` (`0/1/true/false/on/off/yes/no`); strictly opt-in (default OFF on all chips).
 pub fn parseNvfp4Env(tensor_units: bool, raw_env: ?[]const u8) Nvfp4EnvParse {
+    _ = tensor_units;
     if (raw_env) |raw| {
         const s = std.mem.trim(u8, raw, " \t\r\n");
         if (s.len > 0) {
@@ -31,13 +32,13 @@ pub fn parseNvfp4Env(tensor_units: bool, raw_env: ?[]const u8) Nvfp4EnvParse {
             if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "yes")) {
                 return .{ .enabled = true, .invalid = false };
             }
-            return .{ .enabled = !tensor_units, .invalid = true };
+            return .{ .enabled = false, .invalid = true };
         }
     }
-    return .{ .enabled = !tensor_units, .invalid = false };
+    return .{ .enabled = false, .invalid = false };
 }
 
-/// Explicit `TF_DSV41_KV_NVFP4=0/1` overrides; unset auto-enables on Apple9 (`!tensor_units`).
+/// Opt-in gate for packed NVFP4 Flash-MLA (`default OFF` unless `TF_DSV41_KV_NVFP4=1/true/on/yes`).
 pub fn nvfp4Enabled(tensor_units: bool, raw_env: ?[]const u8) bool {
     return parseNvfp4Env(tensor_units, raw_env).enabled;
 }

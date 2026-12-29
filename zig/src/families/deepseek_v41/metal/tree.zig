@@ -424,6 +424,13 @@ fn buffers(st: *const kv.Slot, out: *[max_slot_buffers]mtl.Buffer) []const mtl.B
     return slotBuffers(st, out);
 }
 
+/// Copy `[lo..hi)` compressed pool and index key rows and invalidate `dst_region`'s companion NVFP4 shadow.
+pub fn copyPoolRange(dst_pool: []u8, src_pool: []const u8, dst_keys: []u8, src_keys: []const u8, lo: usize, row_bytes: usize, key_bytes: usize, dst_region: *const kv.Region) void {
+    @memcpy(dst_pool[lo * row_bytes ..], src_pool[lo * row_bytes ..]);
+    @memcpy(dst_keys[lo * key_bytes ..], src_keys[lo * key_bytes ..]);
+    kv.invalidateFp4(dst_region);
+}
+
 /// Positions [from, to) of `src` into `dst`: window rows (all when `whole`), pool and key rows they reach, carries.
 pub fn copyRows(c: *const Config, dst: *const kv.Slot, src: *const kv.Slot, from: u64, to: u64, whole: bool) void {
     const nw = kv.windowSlots(c);
@@ -440,10 +447,8 @@ pub fn copyRows(c: *const Config, dst: *const kv.Slot, src: *const kv.Slot, from
             const all = @min(snapshots.poolRowsOf(c, dst, @intCast(l), to), snapshots.poolRowsOf(c, src, @intCast(l), to));
             const lo: usize = @min(all, from / ratio);
             const hi: usize = @min(all, to / ratio + 1);
-            @memcpy(kv.poolBytes(&d, hi * row)[lo * row ..], kv.poolBytes(&s, hi * row)[lo * row ..]);
             const kb = kv.index_key_bytes;
-            @memcpy(kv.keysBytes(&d, hi * kb)[lo * kb ..], kv.keysBytes(&s, hi * kb)[lo * kb ..]);
-            kv.invalidateFp4(&d);
+            copyPoolRange(kv.poolBytes(&d, hi * row), kv.poolBytes(&s, hi * row), kv.keysBytes(&d, hi * kb), kv.keysBytes(&s, hi * kb), lo, row, kb, &d);
         }
         if (d.carry) |dc| @memcpy(dc.contents()[0..dc.length()], s.carry.?.contents()[0..dc.length()]);
     }

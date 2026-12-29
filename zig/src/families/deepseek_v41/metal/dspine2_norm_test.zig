@@ -13,8 +13,37 @@ fn f32Of(b: u16) f32 {
     return @bitCast(@as(u32, b) << 16);
 }
 
-/// Unshared baseline scalar reduction matching `glue.metal` `tf_dsv41_rms` (256 threads, XOR butterfly, part[0..7]).
-fn refGlueSumSq(src: []const u16) f32 {
+/// Unshared baseline scalar reduction matching `glue_tmp.metal` `tf_dsv41_g_rmsnorm` (unfused + ascending XOR 1..16).
+fn refGlueTmpSumSq(src: []const u16) f32 {
+    var lane_acc: [256]f32 = @splat(0.0);
+    for (0..256) |tid| {
+        var s: f32 = 0.0;
+        var d = tid;
+        while (d < src.len) : (d += 256) {
+            const v = f32Of(src[d]);
+            s = s + v * v;
+        }
+        lane_acc[tid] = s;
+    }
+    var part: [8]f32 = undefined;
+    for (0..8) |sg| {
+        var vals: [32]f32 = undefined;
+        @memcpy(&vals, lane_acc[sg * 32 ..][0..32]);
+        var m: usize = 1;
+        while (m < 32) : (m <<= 1) {
+            var next: [32]f32 = undefined;
+            for (0..32) |l| next[l] = vals[l] + vals[l ^ m];
+            vals = next;
+        }
+        part[sg] = vals[0];
+    }
+    var total = part[0];
+    for (1..8) |j| total += part[j];
+    return total;
+}
+
+/// Negative control: descending XOR (`16..1`) diverges from active `glue_tmp.metal` ascending `1..16`.
+fn oldBrokenDescXorSumSq(src: []const u16) f32 {
     var lane_acc: [256]f32 = @splat(0.0);
     for (0..256) |tid| {
         var s: f32 = 0.0;
@@ -182,8 +211,8 @@ test "dspine2: P2 QA H=5120 entry fusion 0x34b7 witness and all 6 Commit-1 norms
     try t.expectEqual(ref_slot1_0, cand_slot1_0);
     try t.expectEqual(@as(u16, 0x34b7), cand_slot1_0);
 
-    // 2. Audit ALL glue.metal-backed norms (`aux_concat_norm`, `post_pre_norm`, `hcpre_rmsnorm`) at H=5120!
-    const glue_ref_sum = refGlueSumSq(&slot0);
+    // 2. Audit ALL glue_tmp.metal-backed norms (`aux_concat_norm`, `post_pre_norm`, `hcpre_rmsnorm`) at H=5120!
+    const glue_ref_sum = refGlueTmpSumSq(&slot0);
     try t.expectEqual(@as(u32, 0x3f80_0002), @as(u32, @bitCast(glue_ref_sum)));
     try t.expect(glue_ref_sum != broken_sum);
     const glue_inv = 1.0 / @sqrt(glue_ref_sum / @as(f32, @floatFromInt(H)) + eps);
@@ -200,7 +229,7 @@ test "dspine2: P2 QA H=5120 entry fusion 0x34b7 witness and all 6 Commit-1 norms
             const hpb = slot0[d];
             sh_h[d] = hpb;
             const hv = f32Of(hpb);
-            s = @mulAdd(f32, hv, hv, s);
+            s = s + hv * hv;
         }
         pp_lane[tid] = s;
     }
@@ -208,8 +237,8 @@ test "dspine2: P2 QA H=5120 entry fusion 0x34b7 witness and all 6 Commit-1 norms
     for (0..8) |sg| {
         var vals: [32]f32 = undefined;
         @memcpy(&vals, pp_lane[sg * 32 ..][0..32]);
-        var m: usize = 16;
-        while (m > 0) : (m >>= 1) {
+        var m: usize = 1;
+        while (m < 32) : (m <<= 1) {
             var nx: [32]f32 = undefined;
             for (0..32) |l| nx[l] = vals[l] + vals[l ^ m];
             vals = nx;
@@ -224,6 +253,71 @@ test "dspine2: P2 QA H=5120 entry fusion 0x34b7 witness and all 6 Commit-1 norms
         const ref_out = bf16(wt[d] * (f32Of(slot0[d]) * glue_inv));
         const got_out = bf16(wt[d] * (f32Of(sh_h[d]) * pp_inv));
         try t.expectEqual(ref_out, got_out);
+    }
+
+    // 2b. QA Round-2 exact glue_tmp.metal ascending-XOR witnesses (0x4218 vs 0x4219 and 0x428f vs 0x428e)!
+    const Witness = struct { eps: f32, first4: [4]u16, want0: u16, broken0: u16 };
+    const witnesses = [_]Witness{
+        .{ .eps = 1e-20, .first4 = .{ 0x3eaa, 0x3977, 0x39e7, 0x3f07 }, .want0 = 0x4218, .broken0 = 0x4219 },
+        .{ .eps = 1e-6, .first4 = .{ 0x3f47, 0x3b78, 0x39d1, 0x3bc4 }, .want0 = 0x428f, .broken0 = 0x428e },
+    };
+    const unit_wt: [H]f32 = @splat(1.0);
+    const one_hot_pre: [4]f32 = .{ 1.0, 0.0, 0.0, 0.0 };
+    const zero_post: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 };
+    const id_comb: [16]f32 = .{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    for (witnesses) |w| {
+        var x_in: [H]u16 = @splat(0);
+        @memcpy(x_in[0..4], &w.first4);
+        const ref_s = refGlueTmpSumSq(&x_in);
+        const ref_inv = 1.0 / @sqrt(ref_s / @as(f32, @floatFromInt(H)) + w.eps);
+        const ref_y0 = bf16(unit_wt[0] * (f32Of(x_in[0]) * ref_inv));
+        try t.expectEqual(w.want0, ref_y0);
+
+        const desc_s = oldBrokenDescXorSumSq(&x_in);
+        const desc_inv = 1.0 / @sqrt(desc_s / @as(f32, @floatFromInt(H)) + w.eps);
+        try t.expectEqual(w.broken0, bf16(unit_wt[0] * (f32Of(x_in[0]) * desc_inv)));
+
+        // Model post_pre_norm (identity COMB, zero POST, one-hot PRE), hcpre_rmsnorm, and aux_concat_norm.
+        var hp_out: [H]u16 = undefined;
+        var lane_s: [256]f32 = @splat(0.0);
+        for (0..256) |tid| {
+            var acc: f32 = 0.0;
+            var d = tid;
+            while (d < H) : (d += 256) {
+                const r0 = f32Of(x_in[d]);
+                const y0 = bf16(zero_post[0] * 0.0 + (((id_comb[0] * r0 + id_comb[4] * 0.0) + id_comb[8] * 0.0) + id_comb[12] * 0.0));
+                const hpb = bf16(((one_hot_pre[0] * f32Of(y0) + one_hot_pre[1] * 0.0) + one_hot_pre[2] * 0.0) + one_hot_pre[3] * 0.0);
+                hp_out[d] = hpb;
+                const hv = f32Of(hpb);
+                acc = acc + hv * hv;
+            }
+            lane_s[tid] = acc;
+        }
+        var pt: [8]f32 = undefined;
+        for (0..8) |sg| {
+            var vals: [32]f32 = undefined;
+            @memcpy(&vals, lane_s[sg * 32 ..][0..32]);
+            var m: usize = 1;
+            while (m < 32) : (m <<= 1) {
+                var nx: [32]f32 = undefined;
+                for (0..32) |l| nx[l] = vals[l] + vals[l ^ m];
+                vals = nx;
+            }
+            pt[sg] = vals[0];
+        }
+        var tot = pt[0];
+        for (1..8) |j| tot += pt[j];
+        const cand_inv = 1.0 / @sqrt(tot / @as(f32, @floatFromInt(H)) + w.eps);
+        try t.expectEqual(@as(u32, @bitCast(ref_inv)), @as(u32, @bitCast(cand_inv)));
+        try t.expectEqual(w.want0, bf16(unit_wt[0] * (f32Of(hp_out[0]) * cand_inv)));
+        for (0..H) |d| {
+            try t.expectEqual(bf16(unit_wt[d] * (f32Of(x_in[d]) * ref_inv)), bf16(unit_wt[d] * (f32Of(hp_out[d]) * cand_inv)));
+        }
     }
 
     // 3. `concat_eh_norm`, `spine_write_lift`, and TGSM-cached `tail_rms_align` at H=5120 match unshared baseline!
