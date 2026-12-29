@@ -6,8 +6,7 @@ const ane_shared = @import("ane_shared.zig");
 
 pub const HostExpertPtrs = weights.HostExpertPtrs;
 
-/// Maximum routed-expert CPU AMX share (%) accepted by TF_DSV41_CPU_AMX.
-pub const max_cpu_amx: u32 = 40;
+const max_cpu_amx: u32 = 40;
 
 /// Existing default CPU AMX share (%) when ANE shared offload is off and TF_DSV41_CPU_AMX is unset.
 pub const default_cpu_amx_no_ane: u32 = 0;
@@ -19,17 +18,17 @@ pub const OffloadConfig = struct {
 };
 
 /// Resolves CPU AMX share (%): ANE=1 defaults unset AMX to 0, explicit overrides win, ANE=0 keeps `no_ane_default`.
-pub fn resolveCpuAmxPct(use_ane: bool, explicit_amx: ?u32, allow_amx: bool, no_ane_default: u32) u32 {
+fn resolveCpuAmxPct(use_ane: bool, explicit_amx: ?u32, allow_amx: bool, no_ane_default: u32) u32 {
     if (!allow_amx) return 0;
     if (explicit_amx) |pct| return @min(pct, max_cpu_amx);
     return if (use_ane) 0 else @min(no_ane_default, max_cpu_amx);
 }
 
 /// Parses raw TF_DSV41_ANE_SHARED and TF_DSV41_CPU_AMX strings using `no_ane_default` when ANE is off and AMX is unset.
-pub fn resolveOffloadRaw(raw_ane: ?[]const u8, raw_amx: ?[]const u8, allow_amx: bool, no_ane_default: u32) !OffloadConfig {
+fn resolveOffloadRaw(raw_ane: ?[]const u8, raw_amx: ?[]const u8, allow_amx: bool, no_ane_default: u32) !OffloadConfig {
     const env = @import("sys").environment;
     const use_ane = try env.value(bool, "TF_DSV41_ANE_SHARED", raw_ane, false);
-    const explicit_amx = try env.value(?u32, "TF_DSV41_CPU_AMX", raw_amx, null);
+    const explicit_amx = if (allow_amx) try env.value(?u32, "TF_DSV41_CPU_AMX", raw_amx, null) else null;
     return .{
         .cpu_pct = resolveCpuAmxPct(use_ane, explicit_amx, allow_amx, no_ane_default),
         .use_ane = use_ane,
@@ -271,7 +270,7 @@ test "dsv41 prefill: hetero AMX/ANE default matrix disables unset AMX under ANE=
     const c_blank = try resolveOffloadRaw("1", "", true, def);
     try t.expect(c_blank.use_ane);
     try t.expectEqual(@as(u32, 0), c_blank.cpu_pct);
-    const c_disallowed = try resolveOffloadRaw("1", "14", false, def);
+    const c_disallowed = try resolveOffloadRaw("1", "bad", false, def);
     try t.expect(c_disallowed.use_ane);
     try t.expectEqual(@as(u32, 0), c_disallowed.cpu_pct);
     // Non-zero ANE=0 default proves ANE=1 actively suppresses unset AMX while ANE=0 preserves it.
