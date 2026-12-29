@@ -226,7 +226,7 @@ template <uint RP, uint NT>
   }
 }
 
-// Zero-K-TGSM register-shuffle STRIPE8 MMA matching Wave 2 exact NS/TN geometry and KC=4/16 reduction order.
+// Zero-K-TGSM register-shuffle STRIPE8 MMA with NS/TN geometry and exact base KC=4/16 reduction order.
 template <uint NS, uint TN>
 [[kernel, max_total_threads_per_threadgroup(32u * NS)]] void tf_dsv41_dense_mx_m(
     const device bfloat2* X [[buffer(0)]], const device uint* W [[buffer(1)]],
@@ -283,6 +283,6 @@ DMX_K("tf_dsv41_dense_mx_g16_c8_r1", tf_dsv41_dense_mx_g16<1, 1>)
 DMX_K("tf_dsv41_dense_mx_g16_c8_r2", tf_dsv41_dense_mx_g16<2, 1>)
 DMX_K("tf_dsv41_dense_mx_g16_c16_r1", tf_dsv41_dense_mx_g16<1, 2>)
 DMX_K("tf_dsv41_dense_mx_g16_c16_r2", tf_dsv41_dense_mx_g16<2, 2>)
-DMX_K("tf_dsv41_dense_mx_m4_4", tf_dsv41_dense_mx_m<4, 4>)
-DMX_K("tf_dsv41_dense_mx_m16_1", tf_dsv41_dense_mx_m<16, 1>)
-DMX_K("tf_dsv41_dense_mx_m16_2", tf_dsv41_dense_mx_m<16, 2>)
+DMX_K("tf_dsv41_dense_mx_m4_c32", tf_dsv41_dense_mx_m<4, 4>)
+DMX_K("tf_dsv41_dense_mx_m16_c8", tf_dsv41_dense_mx_m<16, 1>)
+DMX_K("tf_dsv41_dense_mx_m16_c16", tf_dsv41_dense_mx_m<16, 2>)

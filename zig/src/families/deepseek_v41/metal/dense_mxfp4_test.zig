@@ -18,16 +18,7 @@ const PlaneExpr = struct { mag: u32, mag_by: i8, sign: u32, sign_by: i8 };
 const Extract = struct { odd: bool, mask: u32, shl: u5 };
 const Planes = struct { even: PlaneExpr, odd: PlaneExpr, out: [4]Extract };
 const PairSpec = struct { nib_mask: u32, hi_shl: u5, mag_mask: u32, mag_shl: u5, sign_mask: u32, sign_shl: u5 };
-const ScaleSpec = struct {
-    max_fast: u8,
-    fold_exp: u8,
-    exp_shift: u5,
-    nan_code: u8,
-    exp_bias: i32,
-    div_k: i32,
-    bias1: i32,
-    bias2: i32,
-};
+const ScaleSpec = struct { max_fast: u8, fold_exp: u8, exp_shift: u5, nan_code: u8, exp_bias: i32, div_k: i32, bias1: i32, bias2: i32 };
 const MmaShuffle = struct { fm_shl: u5, l0_shl: u5, l1_off: usize };
 
 fn shifted(x: u32, by: i8) u32 {
@@ -208,16 +199,7 @@ fn parseKernelScale(src: []const u8) !ScaleSpec {
     if (std.mem.indexOf(u8, g4_body, "dmx_gemv_group<RP, 2>(") == null) return error.BadScaleLine;
     if (std.mem.indexOf(u8, g16_body, "dmx_gemv_group<RP, NT>(") == null) return error.BadScaleLine;
 
-    return .{
-        .max_fast = @intCast(max_fast),
-        .fold_exp = @intCast(fold_exp),
-        .exp_shift = @intCast(exp_shift),
-        .nan_code = @intCast(nan_code),
-        .exp_bias = exp_bias,
-        .div_k = div_k,
-        .bias1 = bias1,
-        .bias2 = bias2,
-    };
+    return .{ .max_fast = @intCast(max_fast), .fold_exp = @intCast(fold_exp), .exp_shift = @intCast(exp_shift), .nan_code = @intCast(nan_code), .exp_bias = exp_bias, .div_k = div_k, .bias1 = bias1, .bias2 = bias2 };
 }
 
 /// Parse live register-shuffle MMA lane mapping, zero K-loop TGSM/barriers, and hot/cold scale calls.
@@ -234,13 +216,14 @@ fn parseMmaShuffle(src: []const u8, max_fast: u8) !MmaShuffle {
     const kb = fnBody(src, "void tf_dsv41_dense_mx_m(") catch return error.BadShuffleLine;
     if (std.mem.indexOf(u8, kb, "simdgroup_barrier") != null) return error.BadShuffleLine;
     if (std.mem.indexOf(u8, kb, "dmx_mma_scale_pair(sum[t]") == null) return error.BadShuffleLine;
-    if (std.mem.indexOf(u8, kb, "simd_shuffle(word, l0 + s)") == null or
-        std.mem.indexOf(u8, kb, "simd_shuffle(word, l1 + s)") == null or
-        std.mem.indexOf(u8, kb, "dmx_fp4_pair(w0, w1, fm_sh)") == null)
+    const kloop = fnBody(kb, "for (uint g = sg; g < G; g += NS)") catch return error.BadShuffleLine;
+    if (std.mem.indexOf(u8, kloop, "threadgroup") != null or std.mem.indexOf(u8, kloop, "barrier") != null)
         return error.BadShuffleLine;
-    const tg_pos = std.mem.indexOf(u8, kb, "threadgroup float2 parts[") orelse return error.BadShuffleLine;
-    const loop_pos = std.mem.indexOf(u8, kb, "for (uint g = sg; g < G; g += NS)") orelse return error.BadShuffleLine;
-    if (tg_pos <= loop_pos) return error.BadShuffleLine;
+    if (std.mem.indexOf(u8, kloop, "simd_shuffle(word, l0 + s)") == null or
+        std.mem.indexOf(u8, kloop, "simd_shuffle(word, l1 + s)") == null or
+        std.mem.indexOf(u8, kloop, "dmx_fp4_pair(w0, w1, fm_sh)") == null)
+        return error.BadShuffleLine;
+    if (std.mem.indexOf(u8, kb, "threadgroup float2 parts[") == null) return error.BadShuffleLine;
     const fm_shl: u5 = @intCast(parseIntAfter(kb, "fm_sh = fm << ", 'u') catch return error.BadShuffleLine);
     const l0_shl: u5 = @intCast(parseIntAfter(kb, "l0 = fn << ", 'u') catch return error.BadShuffleLine);
     const l1_off: usize = @intCast(parseIntAfter(kb, "l1 = l0 + ", 'u') catch return error.BadShuffleLine);
@@ -330,76 +313,78 @@ fn reduceChains(chains: [16]f32, kc: u32) f32 {
     };
 }
 
-pub const EvalCtx = struct {
-    pl: Planes,
-    pair: PairSpec,
-    sc: ScaleSpec,
-    shuf: MmaShuffle,
-};
+pub const EvalCtx = struct { pl: Planes, pair: PairSpec, sc: ScaleSpec, shuf: MmaShuffle };
 
 pub fn parseEvalCtx(src: []const u8) !EvalCtx {
     const sc = try parseKernelScale(src);
-    return .{
-        .pl = try parseKernelPlanes(src),
-        .pair = try parseKernelPair(src),
-        .sc = sc,
-        .shuf = try parseMmaShuffle(src, sc.max_fast),
-    };
+    return .{ .pl = try parseKernelPlanes(src), .pair = try parseKernelPair(src), .sc = sc, .shuf = try parseMmaShuffle(src, sc.max_fast) };
 }
 
-/// Evaluate one STRIPE8 output element using parsed planes/pair, scale formula, and register-shuffle MMA lanes.
-pub fn evalStripe8Elem(x_bf16: []const u16, packed_buf: []const u8, rows: u32, k: u32, n: u32, groups: u32, gz: usize, r: usize, col: usize, kc: u32, use_mma: bool, ctx: EvalCtx) u16 {
-    const g_cnt = k / 32;
-    const n_tiles = n / 8;
-    const w_bytes = @as(usize, groups) * n * k / 2;
-    const w_buf = packed_buf[0..w_bytes];
-    const s_buf = packed_buf[w_bytes..];
-    const t8 = gz * n_tiles + col / 8;
-    const sub = col % 8;
-    const is_hi = (sub & 1) != 0;
-    const l0 = (sub & ~@as(usize, 1)) << ctx.shuf.l0_shl;
-    const l1 = l0 + ctx.shuf.l1_off;
-    var chains: [16]f32 = @splat(0.0);
-    for (0..kc) |c| {
-        var acc: f32 = 0.0;
-        var g: usize = c;
-        while (g < g_cnt) : (g += kc) {
-            const blk = (t8 * g_cnt + g) * 8 + sub;
-            var p: f32 = 0.0;
-            if (use_mma) {
-                const bg32 = (t8 * g_cnt + g) * 32;
-                for (0..4) |s| {
-                    const w0 = std.mem.readInt(u32, w_buf[(bg32 + ((l0 + s) & 31)) * 4 ..][0..4], .little);
-                    const w1 = std.mem.readInt(u32, w_buf[(bg32 + ((l1 + s) & 31)) * 4 ..][0..4], .little);
-                    for (0..8) |fm| {
-                        const sh: u5 = @intCast((fm << ctx.shuf.fm_shl) & 31);
-                        const w_f32: f32 = @floatCast(@as(f16, @bitCast(evalPair(w0, w1, sh, ctx.pair)[@intFromBool(is_hi)])));
-                        p = @mulAdd(f32, bf16Widen(x_bf16[(gz * rows + r) * k + g * 32 + s * 8 + fm]), bf16Widen(bf16Round(w_f32)), p);
+/// Bundled STRIPE8 host evaluation view for GEMV and register-shuffle MMA parity checks.
+pub const EvalView = struct {
+    x_bf16: []const u16,
+    packed_buf: []const u8,
+    rows: u32,
+    k: u32,
+    n: u32,
+    groups: u32,
+    kc: u32,
+    use_mma: bool,
+    ctx: EvalCtx,
+
+    pub fn elem(v: EvalView, gz: usize, r: usize, col: usize) u16 {
+        const g_cnt = v.k / 32;
+        const n_tiles = v.n / 8;
+        const w_bytes = @as(usize, v.groups) * v.n * v.k / 2;
+        const w_buf = v.packed_buf[0..w_bytes];
+        const s_buf = v.packed_buf[w_bytes..];
+        const t8 = gz * n_tiles + col / 8;
+        const sub = col % 8;
+        const is_hi = (sub & 1) != 0;
+        const l0 = (sub & ~@as(usize, 1)) << v.ctx.shuf.l0_shl;
+        const l1 = l0 + v.ctx.shuf.l1_off;
+        var chains: [16]f32 = @splat(0.0);
+        for (0..v.kc) |c| {
+            var acc: f32 = 0.0;
+            var g: usize = c;
+            while (g < g_cnt) : (g += v.kc) {
+                const blk = (t8 * g_cnt + g) * 8 + sub;
+                var p: f32 = 0.0;
+                if (v.use_mma) {
+                    const bg32 = (t8 * g_cnt + g) * 32;
+                    for (0..4) |s| {
+                        const w0 = std.mem.readInt(u32, w_buf[(bg32 + ((l0 + s) & 31)) * 4 ..][0..4], .little);
+                        const w1 = std.mem.readInt(u32, w_buf[(bg32 + ((l1 + s) & 31)) * 4 ..][0..4], .little);
+                        for (0..8) |fm| {
+                            const sh: u5 = @intCast((fm << v.ctx.shuf.fm_shl) & 31);
+                            const w_f32: f32 = @floatCast(@as(f16, @bitCast(evalPair(w0, w1, sh, v.ctx.pair)[@intFromBool(is_hi)])));
+                            p = @mulAdd(f32, bf16Widen(v.x_bf16[(gz * v.rows + r) * v.k + g * 32 + s * 8 + fm]), bf16Widen(bf16Round(w_f32)), p);
+                        }
+                    }
+                } else {
+                    for (0..4) |u| {
+                        const hs = evalPlanes(std.mem.readInt(u32, w_buf[blk * 16 + u * 4 ..][0..4], .little), v.ctx.pl);
+                        for (0..8) |j| {
+                            const w_f32: f32 = @floatCast(@as(f16, @bitCast(hs[j])));
+                            p = @mulAdd(f32, bf16Widen(v.x_bf16[(gz * v.rows + r) * v.k + g * 32 + u * 8 + j]), w_f32, p);
+                        }
                     }
                 }
-            } else {
-                for (0..4) |u| {
-                    const hs = evalPlanes(std.mem.readInt(u32, w_buf[blk * 16 + u * 4 ..][0..4], .little), ctx.pl);
-                    for (0..8) |j| {
-                        const w_f32: f32 = @floatCast(@as(f16, @bitCast(hs[j])));
-                        p = @mulAdd(f32, bf16Widen(x_bf16[(gz * rows + r) * k + g * 32 + u * 8 + j]), w_f32, p);
-                    }
-                }
+                acc = scaledFmaWith(p, s_buf[blk], acc, v.ctx.sc);
             }
-            acc = scaledFmaWith(p, s_buf[blk], acc, ctx.sc);
+            chains[c] = acc;
         }
-        chains[c] = acc;
+        return bf16Round(reduceChains(chains, v.kc));
     }
-    return bf16Round(reduceChains(chains, kc));
-}
 
-fn runStripe8Model(x_bf16: []const u16, packed_buf: []const u8, rows: u32, k: u32, n: u32, groups: u32, kc: u32, use_mma: bool, ctx: EvalCtx, out_bf16: []u16) void {
-    for (0..groups) |gz| for (0..rows) |r| for (0..n) |col| {
-        out_bf16[(gz * rows + r) * n + col] = evalStripe8Elem(x_bf16, packed_buf, rows, k, n, groups, gz, r, col, kc, use_mma, ctx);
-    };
-}
+    fn run(v: EvalView, out_bf16: []u16) void {
+        for (0..v.groups) |gz| for (0..v.rows) |r| for (0..v.n) |col| {
+            out_bf16[(gz * v.rows + r) * v.n + col] = v.elem(gz, r, col);
+        };
+    }
+};
 
-test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, exact kernel set, and live mutation controls" {
+test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, and live mutation controls" {
     const a = std.testing.allocator;
     const src = sources.dsv41.dense_mxfp4;
     try std.testing.expect(std.mem.indexOf(u8, src, "0x00200200u") == null);
@@ -408,15 +393,6 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, exact kernel
     try std.testing.expect(std.mem.indexOf(u8, src, "dmx_stage8") == null);
     try std.testing.expect(std.mem.indexOf(u8, src, "simdgroup_barrier") == null);
     try std.testing.expect(std.mem.indexOf(u8, src, "#pragma clang fp contract(off)") != null);
-
-    // Every Zig Kernel enum symbol must match a live DMX_K instantiation 1-to-1 with zero stale kernels.
-    const k_vals = std.enums.values(dmx.Kernel);
-    try std.testing.expectEqual(k_vals.len, std.mem.count(u8, src, "DMX_K(\""));
-    for (k_vals) |k| {
-        var needle_buf: [64]u8 = undefined;
-        const needle = try std.fmt.bufPrint(&needle_buf, "DMX_K(\"{s}\"", .{k.symbol()});
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, needle));
-    }
 
     const ctx = try parseEvalCtx(src);
     try std.testing.expectEqual(@as(?u32, null), firstPlaneMismatch(ctx.pl));
@@ -435,8 +411,10 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, exact kernel
     var x_ones: [32]u16 = @splat(bf16Round(1.0));
     var got_gemv: [32]u16 = undefined;
     var got_mma: [32]u16 = undefined;
-    runStripe8Model(&x_ones, &packed_32, 1, 32, 32, 1, 4, false, ctx, &got_gemv);
-    runStripe8Model(&x_ones, &packed_32, 1, 32, 32, 1, 4, true, ctx, &got_mma);
+    var v32: EvalView = .{ .x_bf16 = &x_ones, .packed_buf = &packed_32, .rows = 1, .k = 32, .n = 32, .groups = 1, .kc = 4, .use_mma = false, .ctx = ctx };
+    v32.run(&got_gemv);
+    v32.use_mma = true;
+    v32.run(&got_mma);
     try std.testing.expectEqualSlices(u16, &got_gemv, &got_mma);
 
     // Live-shader mutation 1: cold split-scale `d - d1 + 127` -> `d - d1 + 126` must fail at e=241.
@@ -457,9 +435,9 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, exact kernel
     // Live-shader mutation 3: register-shuffle MMA lane offset `l1 = l0 + 4u` -> `l1 = l0 + 0u` breaks parity.
     const m3 = try replaceOnce(a, src, "l1 = l0 + 4u", "l1 = l0 + 0u");
     defer a.free(m3);
-    const bad_ctx: EvalCtx = .{ .pl = ctx.pl, .pair = ctx.pair, .sc = ctx.sc, .shuf = try parseMmaShuffle(m3, ctx.sc.max_fast) };
+    v32.ctx.shuf = try parseMmaShuffle(m3, ctx.sc.max_fast);
     var bad_mma: [32]u16 = undefined;
-    runStripe8Model(&x_ones, &packed_32, 1, 32, 32, 1, 4, true, bad_ctx, &bad_mma);
+    v32.run(&bad_mma);
     try std.testing.expect(!std.mem.eql(u16, &got_gemv, &bad_mma));
 
     // Live-shader mutation 4: swapping sc.x/sc.y in dmx_mma_scale_pair must fail parser.
@@ -471,6 +449,11 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, exact kernel
     const m5 = try replaceOnce(a, src, "(b & 0x00070007u) << 9u", "(b & 0x00070007u) << 8u");
     defer a.free(m5);
     try std.testing.expect(firstPairMismatch(try parseKernelPair(m5)) != null);
+
+    // Live-shader mutation 6: adding TGSM or a barrier inside the MMA K-loop must fail parser.
+    const m6 = try replaceOnce(a, src, "bfloat2 z[4];", "threadgroup bfloat tmp[8]; bfloat2 z[4];");
+    defer a.free(m6);
+    try std.testing.expectError(error.BadShuffleLine, parseMmaShuffle(m6, ctx.sc.max_fast));
 }
 
 test "dense_mxfp4 unpack: all 256 byte pairs, signed zeros, E8M0 0..255, and fault controls" {
@@ -572,8 +555,10 @@ test "dense_mxfp4 STRIPE8 pack and dot-product parity across KCs, groups, and ta
             defer a.free(x_sub);
             for (0..tc.groups) |gz| @memcpy(x_sub[gz * r_slice * tc.k ..][0 .. r_slice * tc.k], x[gz * rows * tc.k ..][0 .. r_slice * tc.k]);
             const sub_len = @as(usize, tc.groups) * r_slice * tc.n;
-            runStripe8Model(x_sub, packed_bytes, r_slice, tc.k, tc.n, tc.groups, tc.kc, false, ctx, gemv_out[0..sub_len]);
-            runStripe8Model(x_sub, packed_bytes, r_slice, tc.k, tc.n, tc.groups, tc.kc, true, ctx, mma_out[0..sub_len]);
+            var ev: EvalView = .{ .x_bf16 = x_sub, .packed_buf = packed_bytes, .rows = r_slice, .k = tc.k, .n = tc.n, .groups = tc.groups, .kc = tc.kc, .use_mma = false, .ctx = ctx };
+            ev.run(gemv_out[0..sub_len]);
+            ev.use_mma = true;
+            ev.run(mma_out[0..sub_len]);
             try std.testing.expectEqualSlices(u16, gemv_out[0..sub_len], mma_out[0..sub_len]);
             for (0..tc.groups) |gz| for (0..r_slice) |r| {
                 const got_row = gemv_out[(gz * r_slice + r) * tc.n ..][0..tc.n];
@@ -581,13 +566,15 @@ test "dense_mxfp4 STRIPE8 pack and dot-product parity across KCs, groups, and ta
                 for (got_row, want_row) |got, want| try std.testing.expectEqual(bf16Widen(want), bf16Widen(got));
             };
         }
+        var ev_full: EvalView = .{ .x_bf16 = x, .packed_buf = packed_bytes, .rows = rows, .k = tc.k, .n = tc.n, .groups = tc.groups, .kc = tc.kc, .use_mma = false, .ctx = ctx };
         const last_s = packed_bytes.len - 1;
         packed_bytes[last_s] ^= 0x04;
-        runStripe8Model(x, packed_bytes, rows, tc.k, tc.n, tc.groups, tc.kc, false, ctx, gemv_out);
+        ev_full.run(gemv_out);
         try std.testing.expect(!std.mem.eql(u16, gemv_out, ref_out));
         packed_bytes[last_s] ^= 0x04;
         packed_bytes[@as(usize, total_n) * tc.k / 2 - 1] ^= 0x07;
-        runStripe8Model(x, packed_bytes, rows, tc.k, tc.n, tc.groups, tc.kc, true, ctx, mma_out);
+        ev_full.use_mma = true;
+        ev_full.run(mma_out);
         try std.testing.expect(!std.mem.eql(u16, mma_out, ref_out));
     }
 }

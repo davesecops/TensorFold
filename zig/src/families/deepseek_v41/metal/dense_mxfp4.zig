@@ -14,9 +14,9 @@ pub const Kernel = enum(u8) {
     g16_c8_r2,
     g16_c16_r1,
     g16_c16_r2,
-    m4_4,
-    m16_1,
-    m16_2,
+    m4_c32,
+    m16_c8,
+    m16_c16,
 
     pub fn symbol(k: Kernel) [:0]const u8 {
         return switch (k) {
@@ -26,9 +26,9 @@ pub const Kernel = enum(u8) {
             .g16_c8_r2 => "tf_dsv41_dense_mx_g16_c8_r2",
             .g16_c16_r1 => "tf_dsv41_dense_mx_g16_c16_r1",
             .g16_c16_r2 => "tf_dsv41_dense_mx_g16_c16_r2",
-            .m4_4 => "tf_dsv41_dense_mx_m4_4",
-            .m16_1 => "tf_dsv41_dense_mx_m16_1",
-            .m16_2 => "tf_dsv41_dense_mx_m16_2",
+            .m4_c32 => "tf_dsv41_dense_mx_m4_c32",
+            .m16_c8 => "tf_dsv41_dense_mx_m16_c8",
+            .m16_c16 => "tf_dsv41_dense_mx_m16_c16",
         };
     }
 };
@@ -65,12 +65,12 @@ pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Di
     }
     const grid_y = (rows + 7) / 8;
     if (kc == 4) {
-        return .{ .kernel = .m4_4, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = 128 };
+        return .{ .kernel = .m4_c32, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = 128 };
     }
     if (total_n < 1024) {
-        return .{ .kernel = .m16_1, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
+        return .{ .kernel = .m16_c8, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
     }
-    return .{ .kernel = .m16_2, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
+    return .{ .kernel = .m16_c16, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
 }
 
 pub fn PipelinesOf(comptime M: type) type {
