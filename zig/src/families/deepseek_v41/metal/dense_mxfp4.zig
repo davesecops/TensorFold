@@ -10,45 +10,25 @@ const Ref = weights.Ref;
 pub const Kernel = enum(u8) {
     g4_r1,
     g4_r2,
-    g4_r3,
-    g4_r4,
     g16_c8_r1,
     g16_c8_r2,
-    g16_c8_r3,
-    g16_c8_r4,
     g16_c16_r1,
     g16_c16_r2,
-    g16_c16_r3,
-    g16_c16_r4,
-    m4_c32_r8,
-    m4_c32_r16,
-    m16_c8_r8,
-    m16_c8_r16,
-    m16_c16_r8,
-    m16_c16_r16,
-    m16_c32_r8,
+    m4_4,
+    m16_1,
+    m16_2,
 
     pub fn symbol(k: Kernel) [:0]const u8 {
         return switch (k) {
             .g4_r1 => "tf_dsv41_dense_mx_g4_r1",
             .g4_r2 => "tf_dsv41_dense_mx_g4_r2",
-            .g4_r3 => "tf_dsv41_dense_mx_g4_r3",
-            .g4_r4 => "tf_dsv41_dense_mx_g4_r4",
             .g16_c8_r1 => "tf_dsv41_dense_mx_g16_c8_r1",
             .g16_c8_r2 => "tf_dsv41_dense_mx_g16_c8_r2",
-            .g16_c8_r3 => "tf_dsv41_dense_mx_g16_c8_r3",
-            .g16_c8_r4 => "tf_dsv41_dense_mx_g16_c8_r4",
             .g16_c16_r1 => "tf_dsv41_dense_mx_g16_c16_r1",
             .g16_c16_r2 => "tf_dsv41_dense_mx_g16_c16_r2",
-            .g16_c16_r3 => "tf_dsv41_dense_mx_g16_c16_r3",
-            .g16_c16_r4 => "tf_dsv41_dense_mx_g16_c16_r4",
-            .m4_c32_r8 => "tf_dsv41_dense_mx_m4_c32_r8",
-            .m4_c32_r16 => "tf_dsv41_dense_mx_m4_c32_r16",
-            .m16_c8_r8 => "tf_dsv41_dense_mx_m16_c8_r8",
-            .m16_c8_r16 => "tf_dsv41_dense_mx_m16_c8_r16",
-            .m16_c16_r8 => "tf_dsv41_dense_mx_m16_c16_r8",
-            .m16_c16_r16 => "tf_dsv41_dense_mx_m16_c16_r16",
-            .m16_c32_r8 => "tf_dsv41_dense_mx_m16_c32_r8",
+            .m4_4 => "tf_dsv41_dense_mx_m4_4",
+            .m16_1 => "tf_dsv41_dense_mx_m16_1",
+            .m16_2 => "tf_dsv41_dense_mx_m16_2",
         };
     }
 };
@@ -64,51 +44,33 @@ pub const Dispatch = struct {
     threads: u32,
 };
 
-/// Select exact base logical KC (4 if K < 2048 else 16) and regime kernel (GEMV for 1..4 16B-aligned X, MMA otherwise).
+/// Select exact base KC (4 if K < 2048 else 16): GEMV for 1..2 16B-aligned rows, register-shuffle MMA otherwise.
 pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Dispatch {
     if (groups == 0 or groups > 65535 or rows == 0 or rows > 16 or n == 0 or n % 32 != 0 or k == 0 or k % 32 != 0)
         return error.BadDenseMxShape;
     _ = try std.math.mul(u32, try std.math.mul(u32, k, n), groups);
     const total_n = @as(u64, n) * groups;
     const kc: u32 = if (k < 2048) 4 else 16;
-    if (rows <= 4 and x_align16) {
+    if (rows <= 2 and x_align16) {
         if (kc == 4) {
-            const kern: Kernel = switch (rows) {
-                1 => .g4_r1,
-                2 => .g4_r2,
-                3 => .g4_r3,
-                else => .g4_r4,
-            };
+            const kern: Kernel = if (rows == 1) .g4_r1 else .g4_r2;
             return .{ .kernel = kern, .kc = kc, .grid_x = n / 32, .grid_y = 1, .grid_z = groups, .threads = 64 };
         }
         if (total_n <= 1536) {
-            const kern: Kernel = switch (rows) {
-                1 => .g16_c8_r1,
-                2 => .g16_c8_r2,
-                3 => .g16_c8_r3,
-                else => .g16_c8_r4,
-            };
+            const kern: Kernel = if (rows == 1) .g16_c8_r1 else .g16_c8_r2;
             return .{ .kernel = kern, .kc = kc, .grid_x = n / 8, .grid_y = 1, .grid_z = groups, .threads = 128 };
         }
-        const kern: Kernel = switch (rows) {
-            1 => .g16_c16_r1,
-            2 => .g16_c16_r2,
-            3 => .g16_c16_r3,
-            else => .g16_c16_r4,
-        };
+        const kern: Kernel = if (rows == 1) .g16_c16_r1 else .g16_c16_r2;
         return .{ .kernel = kern, .kc = kc, .grid_x = n / 16, .grid_y = 1, .grid_z = groups, .threads = 128 };
     }
-    const wide_r = rows > 8;
+    const grid_y = (rows + 7) / 8;
     if (kc == 4) {
-        return .{ .kernel = if (wide_r) .m4_c32_r16 else .m4_c32_r8, .kc = kc, .grid_x = n / 32, .grid_y = 1, .grid_z = groups, .threads = 128 };
+        return .{ .kernel = .m4_4, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = 128 };
     }
-    if (total_n <= 1536) {
-        return .{ .kernel = if (wide_r) .m16_c8_r16 else .m16_c8_r8, .kc = kc, .grid_x = n / 8, .grid_y = 1, .grid_z = groups, .threads = 512 };
+    if (total_n < 1024) {
+        return .{ .kernel = .m16_1, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
     }
-    if (total_n <= 6144 or wide_r) {
-        return .{ .kernel = if (wide_r) .m16_c16_r16 else .m16_c16_r8, .kc = kc, .grid_x = n / 16, .grid_y = 1, .grid_z = groups, .threads = 512 };
-    }
-    return .{ .kernel = .m16_c32_r8, .kc = kc, .grid_x = n / 32, .grid_y = 1, .grid_z = groups, .threads = 256 };
+    return .{ .kernel = .m16_2, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
 }
 
 pub fn PipelinesOf(comptime M: type) type {

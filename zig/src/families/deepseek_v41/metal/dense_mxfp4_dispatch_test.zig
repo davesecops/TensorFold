@@ -5,34 +5,51 @@ const dmx = @import("dense_mxfp4.zig");
 const named = @import("dsv41").named_mxfp4;
 const mx_test = @import("dense_mxfp4_test.zig");
 
-test "dense_mxfp4 dispatch geometry: exact base KC (4 if K<2048 else 16) across all DeepSeek-V4.1 matrices" {
-    const shapes = [_]struct { k: u32, n: u32, g: u32, want_kc: u32, want_r1: dmx.Kernel, want_r8: dmx.Kernel, want_r16: dmx.Kernel }{
-        .{ .k = 5120, .n = 512, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r8 = .m16_c8_r8, .want_r16 = .m16_c8_r16 }, // wkv
-        .{ .k = 5120, .n = 1280, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r8 = .m16_c8_r8, .want_r16 = .m16_c8_r16 }, // wq_a
-        .{ .k = 5120, .n = 2304, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r8 = .m16_c16_r8, .want_r16 = .m16_c16_r16 }, // shared.w1/w3
-        .{ .k = 2304, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r8 = .m16_c16_r8, .want_r16 = .m16_c16_r16 }, // shared.w2
-        .{ .k = 8192, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r8 = .m16_c16_r8, .want_r16 = .m16_c16_r16 }, // wo_b
-        .{ .k = 1280, .n = 4096, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r8 = .m4_c32_r8, .want_r16 = .m4_c32_r16 }, // ix_wq_b
-        .{ .k = 4096, .n = 1024, .g = 8, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r8 = .m16_c32_r8, .want_r16 = .m16_c16_r16 }, // wo_a
-        .{ .k = 1280, .n = 32768, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r8 = .m4_c32_r8, .want_r16 = .m4_c32_r16 }, // wq_b
-        .{ .k = 6144, .n = 25600, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r8 = .m16_c32_r8, .want_r16 = .m16_c16_r16 }, // engram.wkv
+test "dense_mxfp4 dispatch geometry: r<=2 STRIPE8 GEMV and r>=3 Wave 2 NS/TN register-shuffle MMA across DSV4.1" {
+    const shapes = [_]struct {
+        k: u32,
+        n: u32,
+        g: u32,
+        want_kc: u32,
+        want_r1: dmx.Kernel,
+        want_r2: dmx.Kernel,
+        want_gemv_gx: u32,
+        want_gemv_t: u32,
+        want_mma: dmx.Kernel,
+        want_mma_gx: u32,
+        want_mma_t: u32,
+    }{
+        .{ .k = 5120, .n = 512, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r2 = .g16_c8_r2, .want_gemv_gx = 64, .want_gemv_t = 128, .want_mma = .m16_1, .want_mma_gx = 64, .want_mma_t = 512 }, // wkv
+        .{ .k = 5120, .n = 1280, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r2 = .g16_c8_r2, .want_gemv_gx = 160, .want_gemv_t = 128, .want_mma = .m16_2, .want_mma_gx = 80, .want_mma_t = 512 }, // wq_a
+        .{ .k = 5120, .n = 2304, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 144, .want_gemv_t = 128, .want_mma = .m16_2, .want_mma_gx = 144, .want_mma_t = 512 }, // shared.w1/w3
+        .{ .k = 2304, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 320, .want_gemv_t = 128, .want_mma = .m16_2, .want_mma_gx = 320, .want_mma_t = 512 }, // shared.w2
+        .{ .k = 8192, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 320, .want_gemv_t = 128, .want_mma = .m16_2, .want_mma_gx = 320, .want_mma_t = 512 }, // wo_b
+        .{ .k = 1280, .n = 4096, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r2 = .g4_r2, .want_gemv_gx = 128, .want_gemv_t = 64, .want_mma = .m4_4, .want_mma_gx = 128, .want_mma_t = 128 }, // ix_wq_b
+        .{ .k = 4096, .n = 1024, .g = 8, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 64, .want_gemv_t = 128, .want_mma = .m16_2, .want_mma_gx = 64, .want_mma_t = 512 }, // wo_a
+        .{ .k = 1280, .n = 32768, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r2 = .g4_r2, .want_gemv_gx = 1024, .want_gemv_t = 64, .want_mma = .m4_4, .want_mma_gx = 1024, .want_mma_t = 128 }, // wq_b
+        .{ .k = 6144, .n = 25600, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 1600, .want_gemv_t = 128, .want_mma = .m16_2, .want_mma_gx = 1600, .want_mma_t = 512 }, // engram.wkv
     };
     for (shapes) |s| {
-        const d1 = try dmx.planDispatch(1, s.k, s.n, s.g, true);
-        try std.testing.expectEqual(s.want_r1, d1.kernel);
-        try std.testing.expectEqual(s.want_kc, d1.kc);
-        try std.testing.expectEqual(@as(u32, s.g), d1.grid_z);
-        for (1..17) |r| {
+        for (1..17) |r_usize| {
+            const r: u32 = @intCast(r_usize);
             for ([_]bool{ true, false }) |align16| {
-                const dr = try dmx.planDispatch(@intCast(r), s.k, s.n, s.g, align16);
+                const dr = try dmx.planDispatch(r, s.k, s.n, s.g, align16);
                 // Logical KC must match Wave 2 base (4 if K<2048 else 16) across every row count and alignment.
                 try std.testing.expectEqual(s.want_kc, dr.kc);
-                try std.testing.expectEqual(@as(u32, s.g), dr.grid_z);
-                try std.testing.expect(dr.grid_x > 0 and dr.grid_y == 1 and dr.threads >= 64 and dr.threads <= 512);
+                try std.testing.expectEqual(s.g, dr.grid_z);
+                if (r <= 2 and align16) {
+                    try std.testing.expectEqual(if (r == 1) s.want_r1 else s.want_r2, dr.kernel);
+                    try std.testing.expectEqual(s.want_gemv_gx, dr.grid_x);
+                    try std.testing.expectEqual(@as(u32, 1), dr.grid_y);
+                    try std.testing.expectEqual(s.want_gemv_t, dr.threads);
+                } else {
+                    try std.testing.expectEqual(s.want_mma, dr.kernel);
+                    try std.testing.expectEqual(s.want_mma_gx, dr.grid_x);
+                    try std.testing.expectEqual((r + 7) / 8, dr.grid_y);
+                    try std.testing.expectEqual(s.want_mma_t, dr.threads);
+                }
             }
         }
-        try std.testing.expectEqual(s.want_r8, (try dmx.planDispatch(8, s.k, s.n, s.g, true)).kernel);
-        try std.testing.expectEqual(s.want_r16, (try dmx.planDispatch(16, s.k, s.n, s.g, true)).kernel);
     }
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(0, 5120, 512, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(17, 5120, 512, 1, true));
@@ -99,7 +116,7 @@ test "dense_mxfp4 base reduction parity: QA counterexamples match Wave 2 base or
         try dmx.packRaw(a, wc, ws, fx.k, total_n, packed_bytes);
 
         const base_kc: u32 = if (fx.k < 2048) 4 else 16;
-        for ([_]u32{ 1, 4, 5, 8, 9, 16 }) |rows| {
+        for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16 }) |rows| {
             const x = try a.alloc(u16, @as(usize, fx.groups) * rows * fx.k);
             defer a.free(x);
             @memset(x, 0);
@@ -109,7 +126,7 @@ test "dense_mxfp4 base reduction parity: QA counterexamples match Wave 2 base or
             for ([_]bool{ true, false }) |align16| {
                 const plan = try dmx.planDispatch(rows, fx.k, fx.n, fx.groups, align16);
                 try std.testing.expectEqual(base_kc, plan.kc);
-                const use_mma = rows > 4 or !align16;
+                const use_mma = rows > 2 or !align16;
                 const want_base = mx_test.evalStripe8Elem(x, packed_bytes, rows, fx.k, fx.n, fx.groups, fx.gz, rows - 1, fx.col, base_kc, true, ctx);
                 const got = mx_test.evalStripe8Elem(x, packed_bytes, rows, fx.k, fx.n, fx.groups, fx.gz, rows - 1, fx.col, plan.kc, use_mma, ctx);
                 try std.testing.expectEqual(@as(u16, 0x3b81), want_base);
@@ -220,8 +237,9 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
 
-    // Inject failure at every pipeline slot 0..18: every previously built pipeline must unwind to 0.
+    // Inject failure at every pipeline slot 0..total_pipes-1: every previously built pipeline must unwind to 0.
     const total_pipes = @typeInfo(dmx.Kernel).@"enum".field_names.len;
+    try std.testing.expectEqual(@as(usize, 9), total_pipes);
     for (0..total_pipes) |fail_idx| {
         FakeMetal.reset();
         FakeMetal.fail_pipe_at = fail_idx;
@@ -230,7 +248,7 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
         try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
     }
 
-    // Clean retry succeeds and encodes grouped wo_a (k=4096, n=1024, g=8) at r=1 (GEMV) and r=8 (MMA).
+    // Clean retry succeeds and encodes grouped wo_a (k=4096, n=1024, g=8) at r=1,2 (GEMV) and r=3,4,8,16 (MMA).
     FakeMetal.reset();
     const pipes = try FakePipes.load(.{});
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
@@ -254,19 +272,35 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
     try std.testing.expectEqual(FakeMetal.Size.of(128, 1, 1), FakeMetal.last.threads);
 
-    // 4-byte-only aligned X offset safely routes to bit-equal KC=16 MMA without violating uint4 alignment.
-    try pipes.encode(.{}, .{ .buf = x_buf, .off = 4 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 1, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_c32_r8", FakeMetal.last.pipeline);
-    try std.testing.expectEqual(@as(usize, x_buf.id + 4), FakeMetal.last.buffers[0]);
+    try pipes.encode(.{}, .{ .buf = x_buf, .off = 16 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 2, k, n, g);
+    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_g16_c16_r2", FakeMetal.last.pipeline);
+    try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
+    try std.testing.expectEqual(FakeMetal.Size.of(128, 1, 1), FakeMetal.last.threads);
 
-    try pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 8, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_c32_r8", FakeMetal.last.pipeline);
-    try std.testing.expectEqual(FakeMetal.Size.of(32, 1, 8), FakeMetal.last.groups);
-    try std.testing.expectEqual(FakeMetal.Size.of(256, 1, 1), FakeMetal.last.threads);
+    // 4-byte-only aligned X offset safely routes to bit-equal KC=16 register-shuffle MMA without uint4 misalignment.
+    try pipes.encode(.{}, .{ .buf = x_buf, .off = 4 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 1, k, n, g);
+    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_2", FakeMetal.last.pipeline);
+    try std.testing.expectEqual(@as(usize, x_buf.id + 4), FakeMetal.last.buffers[0]);
+    try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
+    try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
+
+    // r=3..8 route to Wave 2 NS=16, TN=2 register-shuffle MMA with grid_y=1; r=9..16 use grid_y=2.
+    for ([_]u32{ 3, 4, 5, 6, 7, 8 }) |rows| {
+        try pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, rows, k, n, g);
+        try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_2", FakeMetal.last.pipeline);
+        try std.testing.expectEqual([4]u32{ k, n, rows, 0 }, FakeMetal.last.args);
+        try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
+        try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
+    }
+
+    try pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 9, k, n, g);
+    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_2", FakeMetal.last.pipeline);
+    try std.testing.expectEqual(FakeMetal.Size.of(64, 2, 8), FakeMetal.last.groups);
+    try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
 
     try pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 16, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_c16_r16", FakeMetal.last.pipeline);
-    try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
+    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_2", FakeMetal.last.pipeline);
+    try std.testing.expectEqual(FakeMetal.Size.of(64, 2, 8), FakeMetal.last.groups);
     try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
 
     pipes.deinit();
