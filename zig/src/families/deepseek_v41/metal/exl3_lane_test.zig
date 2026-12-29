@@ -469,3 +469,7 @@ test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch se
         }
     }
 }
+
+test {
+    _ = @import("exl3_ozaki_moe_test.zig");
+}

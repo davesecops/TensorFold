@@ -44,6 +44,8 @@ pub const LoadOptions = struct {
     prefill_tensorops: Mode = .off,
     /// TF_EXL3_PREFILL_OZAKI: exact-rounded dense/shared EXL3 across rows = 1..N.
     prefill_ozaki: bool = false,
+    /// Optional `TF_EXL3_OZAKI_MOE_SMALL={0,1}` override (`null` inherits `prefill_ozaki`).
+    ozaki_moe_small: ?bool = null,
     /// TF_DSV41_EXL3_REGLEAN: the register-lean exact slot kernels on Apple10+ GPUs (default off).
     reglean: bool = false,
     /// TF_EXL3_FAST_DECODE: compensated-TwoSum mul1 SWAR 1-8-row decode; default on; =0 exact.
@@ -65,6 +67,8 @@ pub const Pipes = struct {
     tensorops_moe: ?x3_to_moe.Pipelines = null,
     ozaki: ?x3_oz.Pipelines = null,
     ozaki_moe: ?x3_oz_moe.Pipelines = null,
+    ozaki_moe_small: ?x3_oz_moe.small.Pipelines = null,
+    ozaki_moe_small_on: bool = false,
     fast_decode: ?x3_fd.Pipelines = null,
     /// the opt-in bit-exact tensor-unit lane with its copies and column norms; null leaves every launch as it was
     exact: ?exact_dense.Lane = null,
@@ -116,11 +120,8 @@ pub const Pipes = struct {
         else
             null;
         errdefer if (tom) |*tp| tp.deinit();
-        const use_oz = opts.prefill_ozaki and opts.prefill_tensorops == .off and device.tensorUnits();
-        var oz: ?x3_oz.Pipelines = if (use_oz) try x3_oz.Pipelines.load(device) else null;
-        errdefer if (oz) |*q| q.deinit();
-        var ozm: ?x3_oz_moe.Pipelines = if (use_oz) try x3_oz_moe.Pipelines.load(device) else null;
-        errdefer if (ozm) |*q| q.deinit();
+        var ozl = try x3_oz_lane.load(device, opts.prefill_ozaki, opts.prefill_tensorops == .off, opts.ozaki_moe_small);
+        errdefer ozl.deinit();
         if (fail_after_fast) return error.InjectedLoadFailure;
         var fd: ?x3_fd.Pipelines = null;
         if (opts.fast_decode) {
@@ -140,11 +141,22 @@ pub const Pipes = struct {
         const xl: ?exact_dense.Lane = if (opts.exact) try exact_dense.Lane.load(device, &rows) else null;
         if (opts.apple9_fast and !device.tensorUnits())
             std.log.info("dsv41 metal: EXL3 Apple9 fast path active (register MMA + h5 MCG MoE MMA + FMA fallback + grouped SGMM MoE)", .{});
-        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .a9_h5_moe = a9_h5, .tensorops = to, .tensorops_moe = tom, .ozaki = oz, .ozaki_moe = ozm, .fast_decode = fd, .exact = xl, .apple9_fast = opts.apple9_fast and !device.tensorUnits() };
+        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .a9_h5_moe = a9_h5, .tensorops = to, .tensorops_moe = tom, .ozaki = ozl.oz, .ozaki_moe = ozl.ozm, .ozaki_moe_small = ozl.ozms, .ozaki_moe_small_on = ozl.expose_moe_small, .fast_decode = fd, .exact = xl, .apple9_fast = opts.apple9_fast and !device.tensorUnits() };
+    }
+
+    pub fn ozakiSmall(p: *const Pipes) ?*const x3_oz.small.Pipelines {
+        return if (p.ozaki) |*o| &o.small_pipes else null;
+    }
+
+    pub fn ozakiMoeSmall(p: *const Pipes) ?*const x3_oz_moe.small.Pipelines {
+        if (!p.ozaki_moe_small_on) return null;
+        if (p.ozaki_moe_small) |*q| return q;
+        return if (p.ozaki_moe) |*o| &o.small_pipes else null;
     }
 
     pub fn deinit(p: *Pipes) void {
         if (p.exact) |*l| l.deinit();
+        if (p.ozaki_moe_small) |*q| q.deinit();
         if (p.ozaki_moe) |*q| q.deinit();
         if (p.ozaki) |*q| q.deinit();
         if (p.a9_h5_moe) |*q| q.deinit();
@@ -356,7 +368,7 @@ pub fn proj(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Ref
     if (p.tensorops) |*to| {
         if (try x3_to.encodeDense(to, e, m, view(in), view(out), .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 })) return;
     }
-    if (p.ozaki) |*oz| if (try x3_oz_lane.proj(oz, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.proj(if (p.ozaki) |*o| o else null, ozs, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
     // One narrow row benefits from the fused input rotation. Wider products amortize a separate rotation.
     if (p.apple9_fast) if (p.fast) |*fp| {
         if (rows >= 9 or (p.fast_decode != null and (rows > 1 or m.n >= x3_fd.narrow_max_n) and x3_fast.encode.apple9Eligible(fp, m, rows))) {
@@ -399,7 +411,7 @@ pub fn projWave(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out:
         };
         if (try x3_to.encodeDense(to, e, m, view(in), view(out), rs)) return;
     }
-    if (p.ozaki) |*oz| if (try x3_oz_lane.proj(oz, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.proj(if (p.ozaki) |*o| o else null, ozs, &p.proj, e, m, in, out, rows, f32_out, scratch, true)) return;
     if (p.fast_decode) |fd| {
         if (x3_fd.eligible(m, rows) and m.n % 128 == 0) {
             try x3_fd.encodeHybrid(&fd, &p.proj, e, m, view(in), view(out), view(scratch), rows, f32_out, false);
@@ -421,13 +433,13 @@ pub const Wave = struct { m: Matrix, in: Ref, out: Ref, f32_out: bool = false };
 /// A wave of one to eight projections: every sums launch back to back, one barrier, every rotate_out.
 pub fn projWaveBatch(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !void {
     if (rows == 0 or items.len == 0) return;
-    if (p.ozaki) |*oz| if (try x3_oz_lane.projWaveBatch(oz, &p.proj, e, items, rows, scratch, trail_barrier)) return;
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.projWaveBatch(ozs, &p.proj, e, items, rows, scratch, trail_barrier)) return;
     if (p.apple9_fast and p.fast_decode != null and rows > 1) if (p.fast) |*fp| {
         if (try x3_dec.apple9Wave(fp, &p.proj, e, items, rows, scratch, trail_barrier)) return;
     };
     if (p.fast_decode) |fd| {
         var fast = items.len <= 8;
-        for (items) |it| if (!x3_fd.eligible(it.m, rows) or it.m.n % 128 != 0 or (p.ozaki != null and x3_oz.small.eligible(it.m, rows))) {
+        for (items) |it| if (!x3_fd.eligible(it.m, rows) or it.m.n % 128 != 0 or (p.ozakiSmall() != null and x3_oz.small.eligible(it.m, rows))) {
             fast = false;
             break;
         };
@@ -451,7 +463,7 @@ pub fn walkWave(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, row
     var v: [x3_wave.max_items]x3_wave.Item = undefined;
     for (items, 0..) |it, i| {
         if (p.fast_decode != null and x3_fd.eligible(it.m, rows) and it.m.n % 128 == 0) return false;
-        if (p.ozaki != null and x3_oz.small.eligible(it.m, rows)) return false;
+        if (p.ozakiSmall() != null and x3_oz.small.eligible(it.m, rows)) return false;
         v[i] = .{ .m = it.m, .x = view(it.in), .y = view(it.out), .f32_out = it.f32_out };
     }
     return x3_wave.encode(&p.proj, e, v[0..items.len], rows, view(scratch), trail_barrier);
@@ -471,7 +483,7 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
             }
         }
     }
-    if (p.ozaki) |*oz| if (try x3_oz_lane.gateUp(oz, &p.gate_up, e, w1, w3, in, y, yq, rows, limit, scratch)) return;
+    if (p.ozakiSmall()) |ozs| if (try x3_oz_lane.gateUp(ozs, &p.gate_up, e, w1, w3, in, y, yq, rows, limit, scratch)) return;
     if (p.fast_decode) |fd| {
         if (x3_fd.eligible(w1, rows) and x3_fd.eligible(w3, rows) and w1.n % 128 == 0 and w1.n == w3.n) {
             try x3_fd.encodeGateUp(&fd, &p.gate_up, e, w1, w3, view(in), view(y), view(yq), rows, limit, view(scratch));
@@ -677,7 +689,7 @@ pub fn expertsFastPost(
 pub fn moeFastDecode(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32) !void {
     const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
     const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
-    const os = if (p.ozaki) |*oz| &oz.small_pipes else null;
+    const os = p.ozakiSmall();
     return x3_dec.moeFastDecodeWith(fd, os, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit);
 }
 /// The overlap schedule's pure gate: fast pipelines plus every shape and scratch constraint.
@@ -711,14 +723,14 @@ pub fn fastDecodeSharedSums(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, 
 
 /// One shared projection's fast-decode sums; the caller places the barrier for the wave.
 pub fn fastDecodeSums(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32) !void {
-    if (p.ozaki) |*oz| if (x3_oz.small.eligible(m, rows)) return x3_oz.small.encodeSums(&oz.small_pipes, e, m, view(in), sums, rows);
+    if (p.ozakiSmall()) |ozs| if (x3_oz.small.eligible(m, rows)) return x3_oz.small.encodeSums(ozs, e, m, view(in), sums, rows);
     const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
     if (p.apple9_fast and rows > 1) if (p.fast) |*fp| return x3_dec.sharedSums(fp, fd, e, m, view(in), sums, rows);
     try x3_fd.encodeSums(fd, e, m, view(in), sums, rows);
 }
 pub fn fastDecodeSumsStart(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32, slot: usize, allow_ozaki: bool) !u32 {
-    if (p.ozaki) |*oz| {
-        const ep = try x3_oz_lane.fastSumsStart(oz, e, m, in, sums, rows, slot, allow_ozaki);
+    if (p.ozakiSmall()) |ozs| {
+        const ep = try x3_oz_lane.fastSumsStart(ozs, e, m, in, sums, rows, slot, allow_ozaki);
         if (ep != 0) return ep;
     }
     const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
@@ -735,7 +747,7 @@ pub fn moeFastDecodeRest(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3:
 
 /// moeFastDecodeRest whose combine, given `hc`, also writes the hyper-connection post of its output.
 pub fn moeFastDecodeRestPost(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, hc: ?x3_fast.encode.HcPost) !void {
-    const os = if (p.ozaki) |*oz| &oz.small_pipes else null;
+    const os = p.ozakiSmall();
     errdefer if (os) |o| o.clearSharedEpochs();
     const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
     const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;

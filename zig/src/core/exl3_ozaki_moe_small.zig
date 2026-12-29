@@ -6,7 +6,19 @@ const x3 = @import("exl3_projection.zig");
 
 pub const View = x3.View;
 pub const max_slots_per_batch: u32 = 128;
-pub const plan_bytes: usize = 6224;
+pub const plan_bytes: usize = 10320;
+
+/// Pure-CPU twin of `tf_ozaki_wint_alu`: exact `mul1` weight scaled by `2^17` (`131072`).
+pub fn mul1WeightIntAlu(state: u16) i32 {
+    const x: u32 = @as(u32, state) *% 0x83DCD12D;
+    const bs: u32 = (x & 0x00FF00FF) + ((x >> 8) & 0x00FF00FF);
+    const hbits: u16 = @truncate((bs *% 0x00010001 +% 0x64000000) >> 16);
+    const hs: f16 = @bitCast(hbits);
+    const a: f16 = @bitCast(@as(u16, 0x1EEE));
+    const b: f16 = @bitCast(@as(u16, 0xC931));
+    const w: f16 = @mulAdd(f16, hs, a, b);
+    return @intFromFloat(@as(f32, @floatCast(w)) * 131072.0);
+}
 
 pub const HcPost = struct {
     res: View,
@@ -70,7 +82,7 @@ pub fn descriptorsWidth(desc: View, count: u32) WidthKind {
     var has6 = false;
     for (list[0..count]) |d| {
         if (d.halves == 5) has5 = true else if (d.halves == 6) has6 = true else return .unsupported;
-        if (d.codebook != 2 or d.suh_signs > 1 or d.svh_signs > 1) return .unsupported;
+        if (d.codebook != 2 or d.reserved != 0 or d.suh_signs > 1 or d.svh_signs > 1) return .unsupported;
         if (d.tile_k_stride % 2 != 0 or d.tile_n_stride % 2 != 0) return .unsupported;
         if ((d.trellis & 1) != 0 or (d.suh & 1) != 0 or (d.svh & 1) != 0) return .unsupported;
         if (d.has_bias != 0 and (d.bias & 1) != 0) return .unsupported;
@@ -144,7 +156,6 @@ pub const Pipelines = struct {
     combine: mtl.Pipeline,
     combpost: mtl.Pipeline,
     mul1_w_int: mtl.Buffer,
-    mul1_f16: mtl.Buffer,
     cum_fixup: mtl.Buffer,
 
     pub fn load(device: mtl.Device) !Pipelines {
@@ -181,10 +192,6 @@ pub const Pipelines = struct {
         p.mul1_w_int = try device.buffer(1024 * 4, mtl.ResourceOptions.shared);
         errdefer p.mul1_w_int.deinit();
         @memcpy(p.mul1_w_int.contents()[0 .. 1024 * 4], std.mem.sliceAsBytes(w_int[0..]));
-        p.mul1_f16 = try device.buffer(65536 * 2, mtl.ResourceOptions.shared);
-        errdefer p.mul1_f16.deinit();
-        const f16_dst = std.mem.bytesAsSlice(f16, @as([]align(2) u8, @alignCast(p.mul1_f16.contents()[0 .. 65536 * 2])));
-        for (0..65536) |st| f16_dst[st] = x3.format.mul1WeightF16(x3.format.mul1Sum(@intCast(st)));
         p.cum_fixup = try device.buffer(4, mtl.ResourceOptions.shared);
         errdefer p.cum_fixup.deinit();
         @memset(p.cum_fixup.contents()[0..4], 0);
@@ -193,12 +200,18 @@ pub const Pipelines = struct {
     }
 
     pub fn fixupSlots(p: *const Pipelines) u32 {
-        return std.mem.readInt(u32, p.cum_fixup.contents()[0..4], .little);
+        const ptr: *const u32 = @ptrCast(@alignCast(p.cum_fixup.contents()));
+        return @atomicLoad(u32, ptr, .monotonic);
     }
 
     pub fn deinit(p: *Pipelines) void {
+        const fixups = p.fixupSlots();
+        const st = @import("exl3_ozaki_moe.zig").stats();
+        if (st.small_hits > 0 or fixups > 0 or st.fallbacks > 0) std.log.info(
+            "dsv41 metal: ozaki_moe_small summary: small_hits={d} fixup_slots={d} b2_hits={d} fallbacks={d}",
+            .{ st.small_hits, fixups, st.hits, st.fallbacks },
+        );
         p.cum_fixup.deinit();
-        p.mul1_f16.deinit();
         p.mul1_w_int.deinit();
         for ([_]*mtl.Pipeline{
             &p.combpost, &p.combine, &p.swiglu_enc, &p.multi_h5, &p.multi_h6,
@@ -244,8 +257,14 @@ fn encodePass(
         e.dispatchGroups(.{ .width = args.n / 32, .height = total_slots }, .{ .width = 256 });
         return;
     }
-    if (wk == .h6 or wk == .mixed) {
-        e.setPipeline(p.r1_h6);
+    const Bkt = struct { want: WidthKind, r1: mtl.Pipeline, multi: mtl.Pipeline, r1_off: usize, m_off: usize };
+    const bkts = [_]Bkt{
+        .{ .want = .h6, .r1 = p.r1_h6, .multi = p.multi_h6, .r1_off = 0, .m_off = 32 },
+        .{ .want = .h5, .r1 = p.r1_h5, .multi = p.multi_h5, .r1_off = 16, .m_off = 48 },
+    };
+    for (bkts) |bk| {
+        if (wk != bk.want and wk != .mixed) continue;
+        e.setPipeline(bk.r1);
         bind(e, slot_buf, 0);
         bind(e, ex_buf, 1);
         bind(e, picks, 2);
@@ -254,39 +273,16 @@ fn encodePass(
         bind(e, plan_v, 5);
         bind(e, sums, 6);
         e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 0, .{ .width = 256 });
-        e.setPipeline(p.multi_h6);
+        e.dispatchIndirect(plan_v.buffer, plan_v.offset + bk.r1_off, .{ .width = 256 });
+        e.setPipeline(bk.multi);
         bind(e, slot_buf, 0);
         bind(e, ex_buf, 1);
         bind(e, desc0, 2);
         bind(e, desc1, 3);
         bind(e, plan_v, 4);
-        e.setBuffer(p.mul1_f16, 0, 5);
-        bind(e, sums, 6);
-        e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 32, .{ .width = 256 });
-    }
-    if (wk == .h5 or wk == .mixed) {
-        e.setPipeline(p.r1_h5);
-        bind(e, slot_buf, 0);
-        bind(e, ex_buf, 1);
-        bind(e, picks, 2);
-        bind(e, desc0, 3);
-        bind(e, desc1, 4);
-        bind(e, plan_v, 5);
-        bind(e, sums, 6);
-        e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 16, .{ .width = 256 });
-        e.setPipeline(p.multi_h5);
-        bind(e, slot_buf, 0);
-        bind(e, ex_buf, 1);
-        bind(e, desc0, 2);
-        bind(e, desc1, 3);
-        bind(e, plan_v, 4);
-        e.setBuffer(p.mul1_f16, 0, 5);
-        bind(e, sums, 6);
-        e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 48, .{ .width = 256 });
+        bind(e, sums, 5);
+        e.setValue(args, 6);
+        e.dispatchIndirect(plan_v.buffer, plan_v.offset + bk.m_off, .{ .width = 256 });
     }
 }
 
@@ -565,6 +561,7 @@ pub fn encodeRouted(
     while (chunk_rows > 1 and scratchLayout(chunk_rows, hidden, expert_width, topk).total > avail) chunk_rows /= 2;
     const need_sc = scratchLayout(chunk_rows, hidden, expert_width, topk).total;
     if (need_sc > avail) return error.ScratchTooSmall;
+    try x3.check(scratch, need_sc, 16);
     try x3.disjoint(in, in_b, scratch, need_sc);
     try x3.disjoint(out, out_b, scratch, need_sc);
     var r0: u32 = 0;
