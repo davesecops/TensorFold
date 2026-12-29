@@ -10,6 +10,8 @@ const g = pipelines.glue;
 const ex = pipelines.experts;
 const f = pipelines.fused;
 const lane = pipelines.exl3;
+const xe = @import("experts_exl3.zig");
+const diag = @import("exl3_routed_diag.zig");
 const gf = pipelines.gate_fast;
 const cv = ctx_.cv;
 const xx = lane.exact_dense;
@@ -24,22 +26,23 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
     // the routed combine writes mout and, in the same launch, glue's hc_post of it into j.out
     const hc: lane.HcPost = .{ .res = xv(j.res), .post = xv(j.post), .comb = xv(j.comb), .out = xv(j.out) };
 
-    if (p.ozaki_moe) |*om| {
+    if (p.ozakiMoeSmall()) |om_s| {
         const oml = lane.ozaki_moe_lane;
         if (oml.classify(m.experts, c.hidden, c.expert_width, sh.topk)) |kinds| {
-            if (p.exact == null) if (p.ozaki) |*oz| if (oml.decodeOverlapLayoutOk(m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
+            diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundOzakiSmall(R, kinds.gu, kinds.dn), p.apple9_fast, true);
+            if (p.exact == null) if (p.ozakiSmall()) |oz_s| if (oml.decodeOverlapLayoutOk(m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
                 const sv = try oml.decodeSharedViews(m.m.shared[0], m.m.shared[1], R, c.hidden, c.expert_width, sh.topk, s.x3);
                 try g.mv(&x.p.glue, e, s.hn2, w.gate_w, s.logits, R, c.hidden, sh.experts, true);
                 ex.use(e, w.backing());
-                errdefer oz.small_pipes.clearSharedEpochs();
+                errdefer oz_s.clearSharedEpochs();
                 _ = try lane.fastDecodeSumsStart(p, e, m.m.shared[0], s.hq2, sv.sg, R, 0, true);
                 _ = try lane.fastDecodeSumsStart(p, e, m.m.shared[2], s.hq2, sv.su, R, 1, true);
                 e.barrier();
                 if (fin) |mx| f.mixFinish(&x.p.fused, e, mx, R);
                 g.route(sh.route, e, rt, R, sh.topk, c.routed_scale);
-                try oml.decodeSharedSwiglu(&oz.small_pipes, e, m.m.shared[0], m.m.shared[2], s.hq2, sv.sg, sv.su, s.sact, s.sactq, R, c.swiglu_limit);
+                try oml.decodeSharedSwiglu(oz_s, e, m.m.shared[0], m.m.shared[2], s.hq2, sv.sg, sv.su, s.sact, s.sactq, R, c.swiglu_limit);
                 e.barrier();
-                try oml.decodeRestPostKinds(&oz.small_pipes, &om.small_pipes, e, m.m.shared[0], m.m.shared[2], m.m.shared[1], m.experts, s.hq2, s.picks, s.wts, s.sact, s.sactq, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc, kinds);
+                try oml.decodeRestPostKinds(oz_s, om_s, e, m.m.shared[0], m.m.shared[2], m.m.shared[1], m.experts, s.hq2, s.picks, s.wts, s.sact, s.sactq, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc, kinds);
                 return;
             };
             try g.mv(&x.p.glue, e, s.hn2, w.gate_w, s.logits, R, c.hidden, sh.experts, true);
@@ -49,7 +52,7 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
             e.barrier();
             try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
             ex.use(e, w.backing());
-            try oml.decodeSequentialPost(&om.small_pipes, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
+            try oml.decodeSequentialPost(om_s, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
             return;
         }
     }
@@ -63,8 +66,10 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 .x_stride = c.hidden,
                 .bf16_w = 1,
             };
-            if (lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
-                const oz_gu = p.ozaki != null and lane.x3_oz.small.eligible(m.m.shared[0], R) and lane.x3_oz.small.eligible(m.m.shared[2], R);
+            const avail = s.x3.buf.length() -| s.x3.off;
+            const use_a9_h5 = p.a9_h5_moe != null and xe.a9H5Eligible(m.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128);
+            if (!use_a9_h5 and lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
+                const oz_gu = p.ozakiSmall() != null and lane.x3_oz.small.eligible(m.m.shared[0], R) and lane.x3_oz.small.eligible(m.m.shared[2], R);
                 // Wave 1: layer mixSums (already encoded) + gate + shared w1/w3 rotate (Apple9) or w1 sums.
                 const sv = try lane.fastDecodeSharedViews(m.m.shared[0], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk);
                 const a9_shared = !oz_gu and p.apple9_fast and lane.fastDecodeSharedApple9(p, m.m.shared[0], m.m.shared[2], R);
@@ -87,14 +92,17 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 }
                 e.barrier();
 
-                lane.moeFastDecodeRestPost(p, e, m.m.shared[0], m.m.shared[2], m.m.shared[1], m.experts, s.hq2, s.picks, s.wts, s.sact, s.sactq, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc) catch |err| switch (err) {
+                if (lane.moeFastDecodeRestPost(p, e, m.m.shared[0], m.m.shared[2], m.m.shared[1], m.experts, s.hq2, s.picks, s.wts, s.sact, s.sactq, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc)) {
+                    diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundFastDecode(R, c.hidden, c.expert_width, sh.topk, m.experts.h5_mcg), p.apple9_fast, false);
+                } else |err| switch (err) {
                     error.ScratchTooSmall, error.UnsupportedExl3FastDecode => {
                         try lane.gateUp(p, e, m.m.shared[0], m.m.shared[2], s.hq2, s.sact, s.sactq, R, c.swiglu_limit, s.x3);
                         try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
+                        diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundExpertsFast(fp.prefer_moe128, fp.apple9 != null, m.experts.h5_mcg, m.experts.no_mul1, R, c.hidden, c.expert_width, sh.topk, avail), p.apple9_fast, false);
                         try lane.expertsFastPost(fp, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
                     },
                     else => return err,
-                };
+                }
             } else {
                 gf.encode(&x.p.gate_fast, e, cv(gf.Ref, s.hn2), cv(gf.Ref, w.gate_w), cv(gf.Ref, s.logits), gate_args);
                 try xx.gateUp(p, e, m.m.shared[0], m.m.shared[2], s.hq2, s.sact, s.sactq, R, c.swiglu_limit, s.x3);
@@ -103,6 +111,12 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 e.barrier();
                 try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
                 ex.use(e, w.backing());
+                if (use_a9_h5) {
+                    diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundA9H5(R), p.apple9_fast, false);
+                    try xe.encodeA9H5Routed(&p.a9_h5_moe.?, e, m.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                    return;
+                }
+                diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundExpertsFast(fp.prefer_moe128, fp.apple9 != null, m.experts.h5_mcg, m.experts.no_mul1, R, c.hidden, c.expert_width, sh.topk, avail), p.apple9_fast, false);
                 try lane.expertsFastPost(fp, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
             }
             return;
@@ -120,6 +134,7 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
     ex.use(e, w.backing());
     ex.plan(&x.p.experts, e, route, call);
     e.barrier();
+    diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundExact(p.experts.lean), p.apple9_fast, false);
     try lane.experts(p, e, s.hq2, m.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
     moe.join(x, e, sh, j, call);
@@ -137,6 +152,34 @@ pub fn encodeHybrid(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
     const p = if (x.p.x3) |*q| q else return error.Exl3PipelinesMissing;
     const rt = @import("non_bos_guard.zig").decode(x, w);
     const hc: lane.HcPost = .{ .res = xv(j.res), .post = xv(j.post), .comb = xv(j.comb), .out = xv(j.out) };
+
+    // Hoist Arm C (h5/h6 mul1 small-row Ozaki) above p.fast/canFastExperts so TF_EXL3_FAST=0 and r=1..21 work.
+    if (p.ozakiMoeSmall()) |om_s| {
+        const oml = lane.ozaki_moe_lane;
+        if (oml.classify(r.experts, c.hidden, c.expert_width, sh.topk)) |kinds| {
+            diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundOzakiSmall(R, kinds.gu, kinds.dn), p.apple9_fast, true);
+            const gate_args: gf.Args = .{ .rows = R, .k = c.hidden, .n = sh.experts, .x_stride = c.hidden, .bf16_w = 1 };
+            gf.encodeNoBarrier(&x.p.gate_fast, e, cv(gf.Ref, s.hn2), cv(gf.Ref, w.gate_w), cv(gf.Ref, s.logits), gate_args);
+            try moe.sharedUp(x, e, w, s.hq2);
+            ex.use(e, w.backing());
+            e.barrier();
+            if (fin) |mx| f.mixFinish(&x.p.fused, e, mx, R);
+            g.route(sh.route, e, rt, R, sh.topk, c.routed_scale);
+            f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * c.expert_width, c.swiglu_limit);
+            e.barrier();
+            const avail = s.x3.buf.length() -| s.x3.off;
+            if (s.x3.off % 16 == 0 and oml.hybridOverlapEligible(R, c.hidden, c.expert_width, sh.topk, avail)) {
+                try oml.decodeHybridStart(om_s, e, s.hq2, r.experts, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk, kinds);
+                try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+                oml.decodeHybridFinish(om_s, e, r.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc, kinds);
+            } else {
+                try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+                e.barrier();
+                try oml.decodeSequentialPost(om_s, e, s.hq2, r.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
+            }
+            return;
+        }
+    }
 
     if (p.fast) |*fp| {
         if (lane.canFastExperts(r.experts, c.hidden, c.expert_width, sh.topk, R)) {
@@ -159,12 +202,22 @@ pub fn encodeHybrid(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
             f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * c.expert_width, c.swiglu_limit);
             e.barrier();
 
-            // Wave 3+: overlap native FP8 shared w2 directly beside EXL3 routed gate+up (with #11679 + #11986 rot_combpost).
+            // Wave 3+: Arm A (Apple9 h5 MCG MMA) or Arm B (conventional walk).
+            const avail = s.x3.buf.length() -| s.x3.off;
+            if (p.a9_h5_moe) |*a9| if (xe.a9H5Eligible(r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundA9H5(R), p.apple9_fast, false);
+                const hp = try xe.hybridA9H5Start(a9, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk);
+                try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+                xe.hybridA9H5Finish(a9, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                return;
+            };
             const x3_dec = @import("exl3_decode_lane.zig");
             if (try x3_dec.hybridRoutedStart(fp, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk)) |hp| {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundHybridRouted(hp, c.hidden, c.expert_width, r.experts.h5_mcg), p.apple9_fast, false);
                 try x.proj(e, s.sactq, w.shared[1], s.sout, false);
                 x3_dec.hybridRoutedFinish(fp, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
             } else {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundExpertsFast(fp.prefer_moe128, fp.apple9 != null, r.experts.h5_mcg, r.experts.no_mul1, R, c.hidden, c.expert_width, sh.topk, avail), p.apple9_fast, false);
                 try x.proj(e, s.sactq, w.shared[1], s.sout, false);
                 e.barrier();
                 try lane.expertsFastPost(fp, e, s.hq2, r.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
@@ -187,6 +240,7 @@ pub fn encodeHybrid(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
     ex.plan(&x.p.experts, e, route, call);
     try x.proj(e, s.sactq, w.shared[1], s.sout, false);
     e.barrier();
+    diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundExact(p.experts.lean), p.apple9_fast, false);
     try lane.experts(p, e, s.hq2, r.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     moe.join(x, e, sh, j, call);
 }
@@ -287,13 +341,31 @@ pub fn encodeHybridFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weig
     const p = if (x.p.x3) |*q| q else return error.Exl3PipelinesMissing;
     const hc: lane.HcPost = .{ .res = xv(j.res), .post = xv(j.post), .comb = xv(j.comb), .out = xv(j.out) };
 
+    if (p.ozakiMoeSmall()) |om_s| {
+        const oml = lane.ozaki_moe_lane;
+        if (oml.classify(r.experts, c.hidden, c.expert_width, sh.topk)) |kinds| {
+            ex.use(e, w.backing());
+            diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundOzakiSmall(R, kinds.gu, kinds.dn), p.apple9_fast, true);
+            try oml.decodeSequentialPost(om_s, e, s.hq2, r.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
+            return;
+        }
+    }
+
     if (p.fast) |*fp| {
         if (lane.canFastExperts(r.experts, c.hidden, c.expert_width, sh.topk, R)) {
             ex.use(e, w.backing());
+            const avail = s.x3.buf.length() -| s.x3.off;
+            if (p.a9_h5_moe) |*a9| if (xe.a9H5Eligible(r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundA9H5(R), p.apple9_fast, false);
+                try xe.encodeA9H5Routed(a9, e, r.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                return;
+            };
             const x3_dec = @import("exl3_decode_lane.zig");
             if (try x3_dec.hybridRoutedStart(fp, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk)) |hp| {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundHybridRouted(hp, c.hidden, c.expert_width, r.experts.h5_mcg), p.apple9_fast, false);
                 x3_dec.hybridRoutedFinish(fp, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
             } else {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundExpertsFast(fp.prefer_moe128, fp.apple9 != null, r.experts.h5_mcg, r.experts.no_mul1, R, c.hidden, c.expert_width, sh.topk, avail), p.apple9_fast, false);
                 try lane.expertsFastPost(fp, e, s.hq2, r.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
             }
             return;
@@ -306,6 +378,7 @@ pub fn encodeHybridFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weig
     ex.use(e, w.backing());
     ex.plan(&x.p.experts, e, route, call);
     e.barrier();
+    diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundExact(p.experts.lean), p.apple9_fast, false);
     try lane.experts(p, e, s.hq2, r.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     moe.join(x, e, sh, j, call);
 }

@@ -122,6 +122,8 @@ pub const Pipelines = struct {
         prefill_tensorops: Mode = .off,
         /// TF_EXL3_PREFILL_OZAKI: exact-rounded dense/shared EXL3 across rows = 1..N (default 1 when TensorOps=0).
         prefill_ozaki: bool = false,
+        /// Optional TF_EXL3_OZAKI_MOE_SMALL={0,1} override (null follows prefill_ozaki).
+        ozaki_moe_small: ?bool = null,
         /// TF_DSV41_EXL3_REGLEAN: the register-lean exact EXL3 slot kernels on Apple10+ GPUs.
         exl3_reglean: bool = false,
         /// TF_EXL3_FAST_DECODE: compensated-TwoSum mul1 SWAR 1-8-row decode; default on; =0 exact.
@@ -239,7 +241,7 @@ pub const Pipelines = struct {
         else
             null;
         errdefer if (p.lbf11) |*lb| lb.deinit();
-        p.x3 = if (c.format == .exl3 or opts.load_x3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .prefill_ozaki = opts.prefill_ozaki, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode, .exact = opts.exl3_exact, .apple9_fast = opts.apple9_fast }) else null;
+        p.x3 = if (c.format == .exl3 or opts.load_x3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .prefill_ozaki = opts.prefill_ozaki, .ozaki_moe_small = opts.ozaki_moe_small, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode, .exact = opts.exl3_exact, .apple9_fast = opts.apple9_fast }) else null;
         return p;
     }
 

@@ -52,19 +52,26 @@ inline uint tf_rows_tiles(uint b) { return b < 2u ? 2u : 1u; }
     c0 += uint(bj == 0u); c1 += uint(bj == 1u); c2 += uint(bj == 2u); c3 += uint(bj == 3u);
     mine += uint(bj == b && j < tid);
   }
-  const uint cnt[4] = { c0, c1, c2, c3 };
-  const uint off[4] = { 0u, c0, c0 + c1, c0 + c1 + c2 };
+  const uint off0 = 0u, off1 = c0, off2 = c0 + c1, off3 = c0 + c1 + c2;
   if (tid == 0u) {
+    _Pragma("clang loop unroll(full)")
     for (uint k = 0u; k < 4u; ++k) {
-      const uint t16 = 16u * tf_rows_tiles(k), live = uint(cnt[k] > 0u);
-      plans[0].ind[k][0] = live * (a.dn_n / t16); plans[0].ind[k][1] = cnt[k];
-      plans[0].ind[k][2] = live; plans[0].ind[k][3] = off[k];
-      plans[1].ind[k][0] = live * (a.gu_n / t16); plans[1].ind[k][1] = 2u * cnt[k];
-      plans[1].ind[k][2] = live; plans[1].ind[k][3] = 2u * off[k];
+      const uint ck = k == 0u ? c0 : (k == 1u ? c1 : (k == 2u ? c2 : c3));
+      const uint ok = k == 0u ? off0 : (k == 1u ? off1 : (k == 2u ? off2 : off3));
+      const uint live = uint(ck > 0u), t16 = 16u * tf_rows_tiles(k);
+      plans[0].ind[k][0] = live * (a.dn_n / t16);
+      plans[0].ind[k][1] = ck;
+      plans[0].ind[k][2] = live;
+      plans[0].ind[k][3] = ok;
+      plans[1].ind[k][0] = live * (a.gu_n / t16);
+      plans[1].ind[k][1] = 2u * ck;
+      plans[1].ind[k][2] = live;
+      plans[1].ind[k][3] = 2u * ok;
     }
   }
   if (!lead) return;
-  const uint at = off[b] + mine, s = a.slots;
+  const uint base_off = b == 0u ? off0 : (b == 1u ? off1 : (b == 2u ? off2 : off3));
+  const uint at = base_off + mine, s = a.slots;
   const uint r1 = count > 1u ? n1 : 0u, r2 = count > 2u ? n2 : 0u, r3 = count > 3u ? n3 : 0u;
   plans[0].jobs[at] = TfMoeJob{ ex, count, { tid, r1, r2, r3 } };
   plans[1].jobs[2u * at] = TfMoeJob{ ex, count, { tid, r1, r2, r3 } };
@@ -72,13 +79,19 @@ inline uint tf_rows_tiles(uint b) { return b < 2u ? 2u : 1u; }
                                                                    count > 2u ? r2 + s : 0u, count > 3u ? r3 + s : 0u } };
 }
 
+// MCG decode: half(h0)+half(h1) == half(float(h0)+float(h1)) for all 65,536 states (32,448 match unrounded FP32).
 template <uint J>
-inline float tf_rows_weight(uint c0, uint c1) { return float(tf_fast_mcg(tf_fast_state_h<5, J>(c0, c1))); }
+inline float tf_rows_weight(uint c0, uint c1) {
+  const uint mul = TF_FAST_CTL == 1 ? 0xCBAC1FEEu : 0xCBAC1FEDu;
+  const uint x = ((uint(tf_fast_state_h<5, J>(c0, c1)) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  const half2 h = as_type<half2>(x);
+  return float(h.x + h.y);
+}
 
 // R rows of one expert over T 16-column tiles: a K block's weights decode once, then each row runs its own chains.
 template <uint R, uint T, bool Aligned4>
 inline void tf_exl3_fast_rows_loop(const device half* x, const device uchar* base_n, ulong ks, ulong ns, uint k_dim,
-                                   const thread uint (&rows)[4], uint b0, uint b1, TfFastWalk walk,
+                                   uint4 rows, uint b0, uint b1, TfFastWalk walk,
                                    uint lane, uint sg, threadgroup float* red_buf) {
   const device uchar* ptr = base_n + ulong(b0) * ks;
   const device half* xptr[R];
@@ -218,11 +231,11 @@ inline void tf_exl3_fast_rows_loop(const device half* x, const device uchar* bas
     uint sg [[simdgroup_index_in_threadgroup]], \
     uint3 tg [[threadgroup_position_in_grid]]) { \
   threadgroup float red_buf[(R) * 8u * (T) * 16u]; \
-  const TfMoeJob job = plan->jobs[plan->ind[(R) - 1u][3] + tg.y]; \
-  const TfExl3FastExpert desc = descriptors[job.expert]; \
+  const device TfMoeJob* job = plan->jobs + plan->ind[(R) - 1u][3] + tg.y; \
+  const TfExl3FastExpert desc = descriptors[job->expert]; \
   const uint nb = tg.x * (T) * 16u; \
   TF_ROWS_WALK \
-  const uint jr[4] = { job.rows[0], job.rows[1], job.rows[2], job.rows[3] }; \
+  const uint4 jr = uint4(job->rows[0], job->rows[1], job->rows[2], job->rows[3]); \
   if (aligned4) tf_exl3_fast_rows_loop<R, T, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, jr, \
                                                     b0, b1, walk, lane, sg, red_buf); \
   else tf_exl3_fast_rows_loop<R, T, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, jr, \
@@ -232,7 +245,7 @@ inline void tf_exl3_fast_rows_loop(const device half* x, const device uchar* bas
     float s = 0.0f; \
     const uint wlim = TF_FAST_CTL == 2 ? 7u : 8u; \
     for (uint w = 0u; w < wlim; ++w) s += red_buf[(sg * 8u + w) * (T) * 16u + lane]; \
-    sums[ulong(jr[sg]) * a.n + nb + lane] = s; \
+    sums[ulong(job->rows[sg]) * a.n + nb + lane] = s; \
   } \
 }
 

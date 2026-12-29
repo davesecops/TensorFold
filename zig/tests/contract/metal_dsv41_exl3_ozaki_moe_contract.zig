@@ -23,10 +23,15 @@ fn view(r: rig_.Ref) ex.View {
     return .{ .buffer = r.buf, .offset = r.off };
 }
 
+fn isSmallKind(kind: sup.Kind) bool {
+    return kind == .sm_full or kind == .sm_combpost;
+}
+
 pub const MoeOp = struct {
     a: std.mem.Allocator,
     rig: rig_.Rig,
-    om: xm.Pipelines,
+    om: ?xm.Pipelines = null,
+    sm_only: ?xms.Pipelines = null,
     silu_lut: []const f32,
     lane: ex.Pipelines,
     v: Variant,
@@ -62,23 +67,37 @@ pub const MoeOp = struct {
             if (srcs.b2) |q| a.free(q);
             if (srcs.sm) |q| a.free(q);
         }
-        const om = if (srcs.b2 != null)
-            try xm.Pipelines.loadSources(device, srcs.b2.?, srcs.sm.?)
-        else
-            try xm.Pipelines.load(device);
+        var om: ?xm.Pipelines = null;
+        var sm_only: ?xms.Pipelines = null;
+        if (isSmallKind(v.kind) and !device.tensorUnits()) {
+            sm_only = if (srcs.sm != null)
+                try xms.Pipelines.loadSource(device, srcs.sm.?)
+            else
+                try xms.Pipelines.load(device);
+        } else {
+            om = if (srcs.b2 != null)
+                try xm.Pipelines.loadSources(device, srcs.b2.?, srcs.sm.?)
+            else
+                try xm.Pipelines.load(device);
+        }
         errdefer {
-            var tmp = om;
-            tmp.deinit();
+            if (sm_only) |*s| s.deinit();
+            if (om) |*o| o.deinit();
         }
         return .{
             .a = a,
             .rig = .{ .a = a, .device = device, .queue = queue },
             .om = om,
+            .sm_only = sm_only,
             .silu_lut = silu_lut,
             .lane = try ex.Pipelines.load(device),
             .v = v,
             .name = name,
         };
+    }
+
+    fn smallPipes(p: *const MoeOp) *const xms.Pipelines {
+        return if (p.sm_only) |*s| s else &p.om.?.small_pipes;
     }
 
     fn freeHost(p: *MoeOp) void {
@@ -104,7 +123,8 @@ pub const MoeOp = struct {
         p.up.free(p.a);
         p.down.free(p.a);
         p.lane.deinit();
-        p.om.deinit();
+        if (p.sm_only) |*s| s.deinit();
+        if (p.om) |*o| o.deinit();
         p.rig.deinit();
     }
 
@@ -199,10 +219,11 @@ pub const MoeOp = struct {
         }
         switch (p.v.kind) {
             .b2_proj => {
-                if (!try xm.encodePlan(&p.om, pass.e, view(p.picks), rows, n_topk, n_exp)) return error.OutOfMemory;
-                if (!try xm.encodeRotEnc(&p.om, pass.e, view(p.x), view(p.gate.desc_ref), 0, n_topk, k, k)) return error.OutOfMemory;
-                if (!try xm.encodeGemms(&p.om, pass.e, view(p.x), view(p.gate.desc_ref), n_exp, pairs, k, n, n_topk, 0, 0, pairs)) return error.OutOfMemory;
-                const sums = xm.sumsView(&p.om);
+                const om = &p.om.?;
+                if (!try xm.encodePlan(om, pass.e, view(p.picks), rows, n_topk, n_exp)) return error.OutOfMemory;
+                if (!try xm.encodeRotEnc(om, pass.e, view(p.x), view(p.gate.desc_ref), 0, n_topk, k, k)) return error.OutOfMemory;
+                if (!try xm.encodeGemms(om, pass.e, view(p.x), view(p.gate.desc_ref), n_exp, pairs, k, n, n_topk, 0, 0, pairs)) return error.OutOfMemory;
+                const sums = xm.sumsView(om);
                 const dummy = view(p.x);
                 pass.e.setPipeline(p.lane.rotate_out);
                 pass.e.setBuffer(sums.buffer, sums.offset, 0);
@@ -217,21 +238,22 @@ pub const MoeOp = struct {
                 pass.e.barrier();
             },
             .b2_full => {
-                if (!try xm.encodePlan(&p.om, pass.e, view(p.picks), rows, n_topk, n_exp)) return error.OutOfMemory;
-                if (!try xm.encodeRotEnc(&p.om, pass.e, view(p.x), view(p.gate.desc_ref), 0, n_topk, k, k)) return error.OutOfMemory;
-                if (!try xm.encodeGemms(&p.om, pass.e, view(p.x), view(p.gate.desc_ref), n_exp, pairs, k, n, n_topk, 0, 0, 2 * pairs)) return error.OutOfMemory;
-                if (!try xm.encodeRotEnc(&p.om, pass.e, view(p.x), view(p.up.desc_ref), 0, n_topk, k, k)) return error.OutOfMemory;
-                if (!try xm.encodeGemms(&p.om, pass.e, view(p.x), view(p.up.desc_ref), n_exp, pairs, k, n, n_topk, 0, pairs, 2 * pairs)) return error.OutOfMemory;
-                if (!try xm.encodeActRotEnc(&p.om, pass.e, view(p.gate.desc_ref), view(p.up.desc_ref), view(p.down.desc_ref), view(p.picks), view(p.wts), pairs, n, n_exp, 10.0)) return error.OutOfMemory;
-                if (!try xm.encodeGemms(&p.om, pass.e, null, view(p.down.desc_ref), n_exp, pairs, n, k, 1, 1, 0, pairs)) return error.OutOfMemory;
-                if (!try xm.encodeRotCombine(&p.om, pass.e, view(p.down.desc_ref), view(p.picks), view(p.ones), view(p.picks), view(p.y), rows, k, n_topk, n_exp)) return error.OutOfMemory;
+                const om = &p.om.?;
+                if (!try xm.encodePlan(om, pass.e, view(p.picks), rows, n_topk, n_exp)) return error.OutOfMemory;
+                if (!try xm.encodeRotEnc(om, pass.e, view(p.x), view(p.gate.desc_ref), 0, n_topk, k, k)) return error.OutOfMemory;
+                if (!try xm.encodeGemms(om, pass.e, view(p.x), view(p.gate.desc_ref), n_exp, pairs, k, n, n_topk, 0, 0, 2 * pairs)) return error.OutOfMemory;
+                if (!try xm.encodeRotEnc(om, pass.e, view(p.x), view(p.up.desc_ref), 0, n_topk, k, k)) return error.OutOfMemory;
+                if (!try xm.encodeGemms(om, pass.e, view(p.x), view(p.up.desc_ref), n_exp, pairs, k, n, n_topk, 0, pairs, 2 * pairs)) return error.OutOfMemory;
+                if (!try xm.encodeActRotEnc(om, pass.e, view(p.gate.desc_ref), view(p.up.desc_ref), view(p.down.desc_ref), view(p.picks), view(p.wts), pairs, n, n_exp, 10.0)) return error.OutOfMemory;
+                if (!try xm.encodeGemms(om, pass.e, null, view(p.down.desc_ref), n_exp, pairs, n, k, 1, 1, 0, pairs)) return error.OutOfMemory;
+                if (!try xm.encodeRotCombine(om, pass.e, view(p.down.desc_ref), view(p.picks), view(p.ones), view(p.picks), view(p.y), rows, k, n_topk, n_exp)) return error.OutOfMemory;
             },
             .sm_full => {
-                try xms.encodeRouted(&p.om.small_pipes, pass.e, view(p.x), view(p.picks), view(p.wts), view(p.gate.desc_ref), view(p.up.desc_ref), view(p.down.desc_ref), null, view(p.y), view(p.scratch), rows, k, n, n_topk, n_exp, 10.0, false, null);
+                try xms.encodeRouted(p.smallPipes(), pass.e, view(p.x), view(p.picks), view(p.wts), view(p.gate.desc_ref), view(p.up.desc_ref), view(p.down.desc_ref), null, view(p.y), view(p.scratch), rows, k, n, n_topk, n_exp, 10.0, false, null);
             },
             .sm_combpost => {
                 const hc: xms.HcPost = .{ .res = view(p.hc_res), .post = view(p.hc_post), .comb = view(p.hc_comb), .out = view(p.hc_out) };
-                try xms.encodeRouted(&p.om.small_pipes, pass.e, view(p.x), view(p.picks), view(p.wts), view(p.gate.desc_ref), view(p.up.desc_ref), view(p.down.desc_ref), view(p.shared), view(p.y), view(p.scratch), rows, k, n, n_topk, n_exp, 10.0, true, hc);
+                try xms.encodeRouted(p.smallPipes(), pass.e, view(p.x), view(p.picks), view(p.wts), view(p.gate.desc_ref), view(p.up.desc_ref), view(p.down.desc_ref), view(p.shared), view(p.y), view(p.scratch), rows, k, n, n_topk, n_exp, 10.0, true, hc);
             },
         }
         try p.rig.finish(pass);
@@ -474,22 +496,23 @@ pub const Suite = struct {
         const s = try a.create(Suite);
         s.* = .{ .a = a, .items = .empty };
         errdefer s.destroy();
-        if (!device.tensorUnits()) return s;
+        const has_tu = device.tensorUnits();
         var any = false;
-        for (ops) |op| if (wanted(only, op.name)) {
+        for (ops) |op| if ((has_tu or isSmallKind(op.v.kind)) and wanted(only, op.name)) {
             any = true;
             break;
         };
         if (!any) return s;
         s.silu_lut = try sup.buildGpuSiluLut(a, device, queue);
         for (ops) |op| {
-            if (!wanted(only, op.name)) continue;
+            if ((!has_tu and !isSmallKind(op.v.kind)) or !wanted(only, op.name)) continue;
+            try s.items.ensureUnusedCapacity(a, 1);
+            try kernels.ensureUnusedCapacity(a, 1);
             const p = try a.create(MoeOp);
             errdefer a.destroy(p);
             p.* = try MoeOp.init(a, device, queue, op.v, op.name, s.silu_lut);
-            errdefer p.deinit();
-            try s.items.append(a, p);
-            try kernels.append(a, p.kernel());
+            s.items.appendAssumeCapacity(p);
+            kernels.appendAssumeCapacity(p.kernel());
         }
         return s;
     }

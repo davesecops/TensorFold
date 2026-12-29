@@ -1,4 +1,4 @@
-// Pure Metal 3.2 exact int64/int96 small-row & decode routed MoE (h5/h6 mul1): plan, rot_enc, r1_32, multi_16.
+// Pure Metal 3.2 exact int64/int96 small-row & decode routed MoE (h5/h6 mul1): plan, rot_enc, r1_32.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -19,15 +19,16 @@ static_assert(sizeof(TfOzMoeExpert) == 72, "TfOzMoeExpert ABI mismatch");
 struct TfOzMoeSmallJob {
   uint expert;
   uint count;
-  uint slots[4];
+  uint slots[8];
 };
+static_assert(sizeof(TfOzMoeSmallJob) == 40, "TfOzMoeSmallJob ABI mismatch");
 
 struct TfOzMoeSmallPlan {
   uint ind[4][4];
   uint off[4];
   TfOzMoeSmallJob jobs[256];
 };
-static_assert(sizeof(TfOzMoeSmallPlan) == 6224, "TfOzMoeSmallPlan ABI mismatch");
+static_assert(sizeof(TfOzMoeSmallPlan) == 10320, "TfOzMoeSmallPlan ABI mismatch");
 
 struct TfOzMoeSmallArgs {
   uint k, n, rows, topk, experts, fused_gu, direct, pad;
@@ -55,8 +56,8 @@ inline TfOzMsWalk tf_ozms_walk_init(uint lane) {
 }
 
 template <bool Aligned4>
-inline void tf_ozms_load2(const device uchar* ptr, TfOzMsWalk w, thread uint& p0, thread uint& p1) {
-  if constexpr (Aligned4) {
+[[clang::always_inline]] inline void tf_ozms_load2(const device uchar* ptr, TfOzMsWalk w, thread uint& p0, thread uint& p1) {
+  if (Aligned4) {
     const device uint* q = reinterpret_cast<const device uint*>(ptr);
     p0 = q[w.w0];
     p1 = q[w.w1];
@@ -67,17 +68,17 @@ inline void tf_ozms_load2(const device uchar* ptr, TfOzMsWalk w, thread uint& p0
   }
 }
 
-inline void tf_ozms_funnel(uint w0, uint w1, TfOzMsWalk walk, thread uint& c0, thread uint& c1) {
+[[clang::always_inline]] inline void tf_ozms_funnel(uint w0, uint w1, TfOzMsWalk walk, thread uint& c0, thread uint& c1) {
   c0 = (w0 << walk.bit) | ((w1 >> walk.shift) & walk.mask);
   c1 = w1 << walk.bit;
 }
 
 template <uint H, uint J>
-inline ushort tf_ozms_state(uint c0, uint c1) {
+[[clang::always_inline]] inline ushort tf_ozms_state(uint c0, uint c1) {
   constexpr uint bit = (H == 5u) ? ((J * 5u + (J & 1u)) >> 1u) : ((H >> 1u) * J);
-  if constexpr (bit <= 16u) return ushort((c0 >> (16u - bit)) & 0xFFFFu);
-  else if constexpr (bit <= 31u) return ushort(((c0 << (bit - 16u)) | (c1 >> (48u - bit))) & 0xFFFFu);
-  else return ushort((c1 >> (48u - bit)) & 0xFFFFu);
+  if (bit <= 16u) return ushort((c0 >> (16u - bit)) & 0xFFFFu);
+  if (bit <= 31u) return ushort(((c0 << (bit - 16u)) | (c1 >> (48u - bit))) & 0xFFFFu);
+  return ushort((c1 >> (48u - bit)) & 0xFFFFu);
 }
 
 inline long tf_ozms_shuf_long(long v, ushort mask) {
@@ -91,14 +92,14 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
   return (ex_id < experts) ? d0[ex_id] : d1[ex_id - experts];
 }
 
-// Coalescing planner for up to 256 slots into 4 buckets: 0=h6_r1, 1=h5_r1, 2=h6_multi, 3=h5_multi.
+// Coalescing planner (up to 8 slots/job) into 4 buckets: 0=h6_r1, 1=h5_r1, 2=h6_multi, 3=h5_multi.
 [[kernel, max_total_threads_per_threadgroup(32)]] void tf_oz_moe_s_plan(
     const device uint* picks [[buffer(0)]], const device TfOzMoeExpert* desc0 [[buffer(1)]],
     const device TfOzMoeExpert* desc1 [[buffer(2)]], device TfOzMoeSmallPlan* plan [[buffer(3)]],
     constant TfOzMoeSmallArgs& a [[buffer(4)]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint ex_arr[256];
   threadgroup uchar cnt_arr[256];
-  threadgroup ushort sl_arr[256][4];
+  threadgroup ushort sl_arr[256][8];
   threadgroup uchar bkt_arr[256];
   threadgroup ushort open_job[1024];
   threadgroup ushort bcnt[4];
@@ -122,7 +123,7 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
       found = open_job[ex];
     } else {
       for (uint j = 0u; j < nj; ++j) {
-        if (ex_arr[j] == ex && cnt_arr[j] < 4u) { found = j; break; }
+        if (ex_arr[j] == ex && cnt_arr[j] < 8u) { found = j; break; }
       }
     }
     if (found == 0xFFFFu) {
@@ -135,7 +136,7 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
       const uint c = cnt_arr[found];
       sl_arr[found][c] = ushort(s);
       cnt_arr[found] = uchar(c + 1u);
-      if (hashed && c + 1u == 4u) open_job[ex] = 0xFFFFu;
+      if (hashed && c + 1u == 8u) open_job[ex] = 0xFFFFu;
     }
   }
   for (uint b = 0u; b < 4u; ++b) bcnt[b] = 0u;
@@ -147,10 +148,10 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
     bcnt[b] += 1u;
   }
   uint acc = 0u;
+  const uint gx = a.n / 32u;
   for (uint b = 0u; b < 4u; ++b) {
     boff[b] = ushort(acc);
     plan->off[b] = acc;
-    const uint gx = (b < 2u) ? (a.n / 32u) : (a.n / 16u);
     const uint c = bcnt[b];
     plan->ind[b][0] = c > 0u ? gx : 0u;
     plan->ind[b][1] = c;
@@ -158,18 +159,17 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
     plan->ind[b][3] = 0u;
     acc += c;
   }
-  uint cur[4] = { boff[0], boff[1], boff[2], boff[3] };
   for (uint j = 0u; j < nj; ++j) {
-    const uint dst = cur[bkt_arr[j]]++;
+    const uint dst = boff[bkt_arr[j]]++;
     const uint c = cnt_arr[j];
     plan->jobs[dst].expert = ex_arr[j];
     plan->jobs[dst].count = c;
     TF_OZMS_UNROLL
-    for (uint r = 0u; r < 4u; ++r) plan->jobs[dst].slots[r] = (r < c) ? uint(sl_arr[j][r]) : 0u;
+    for (uint r = 0u; r < 8u; ++r) plan->jobs[dst].slots[r] = (r < c) ? uint(sl_arr[j][r]) : 0u;
   }
 }
 
-// Register-only 640-thread (20 SG) rotate_in + 30-bit int32 encode (or half xr union on lossy/non-finite).
+// 640-thread (20 SG) pre-store-vote rotate_in + 30-bit int32 encode (or half xr union on lossy/non-finite).
 [[kernel, max_total_threads_per_threadgroup(640)]] void tf_oz_moe_s_rot_enc(
     const device ushort* x [[buffer(0)]], const device uint* picks [[buffer(1)]],
     const device TfOzMoeExpert* desc0 [[buffer(2)]], const device TfOzMoeExpert* desc1 [[buffer(3)]],
@@ -240,7 +240,6 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
   }
   const int exr = tf_ozaki_ceil_log2_pos(amax);
   const float sv = exp2(float(30 - exr));
-  device int* dst_i = reinterpret_cast<device int*>(dst_base);
   bool lane_lossy = false;
   for (uint it = 0u; it < 2u; ++it) {
     const uint base = (sg + it * 20u) * 128u;
@@ -249,7 +248,6 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
         const float sc = float(hreg[it][q]) * sv;
         const bool lc = trunc(sc) != sc;
         lane_lossy = lane_lossy || lc;
-        dst_i[base + lane + 32u * q] = int(round(sc));
       }
     }
   }
@@ -268,37 +266,52 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
       ex_buf[slot] = kTfOzMsNoEx;
       atomic_fetch_add_explicit(&cum_fixup[0], 1u, memory_order_relaxed);
     }
-  } else if (tid == 0u) {
-    ex_buf[slot] = exr;
+  } else {
+    device int* dst_i = reinterpret_cast<device int*>(dst_base);
+    for (uint it = 0u; it < 2u; ++it) {
+      const uint base = (sg + it * 20u) * 128u;
+      if (base < k) {
+        for (uint q = 0u; q < 4u; ++q) dst_i[base + lane + 32u * q] = int(round(float(hreg[it][q]) * sv));
+      }
+    }
+    if (tid == 0u) ex_buf[slot] = exr;
   }
 }
 
-// Winning r=1 / singleton kernel: 32-col, W=8 (256 thr), 1-chain long2, xbase precomputed, u2, wint_fm.
+// Winning r=1 / singleton kernel: 32-col, W=8 (256 thr), 1-chain long2, xbase precomputed, u2, inline ALU step.
 template <uint H, bool Aligned4>
-inline void tf_ozms_r1_loop(const device int* xbase, const device uchar* pA, const device uchar* pB,
-                            ulong ks, uint b0, uint b1, TfOzMsWalk walk, thread long2& s, thread long2& t) {
-  auto blk = [&](uint bb) {
-    uint pa0, pa1, pb0, pb1, c0, c1, d0, d1;
-    tf_ozms_load2<Aligned4>(pA, walk, pa0, pa1);
-    tf_ozms_load2<Aligned4>(pB, walk, pb0, pb1);
-    pA += ks; pB += ks;
-    tf_ozms_funnel(pa0, pa1, walk, c0, c1);
-    tf_ozms_funnel(pb0, pb1, walk, d0, d1);
-    const device int* xr = xbase + (bb << 4u);
-    const int2 xa = *reinterpret_cast<const device int2*>(xr);
-    const int2 xb = *reinterpret_cast<const device int2*>(xr + 8u);
-    s += long(xa.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 0u>(c0, c1), tf_ozms_state<H, 4u>(c0, c1)));
-    s += long(xa.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 1u>(c0, c1), tf_ozms_state<H, 5u>(c0, c1)));
-    s += long(xb.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 2u>(c0, c1), tf_ozms_state<H, 6u>(c0, c1)));
-    s += long(xb.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 3u>(c0, c1), tf_ozms_state<H, 7u>(c0, c1)));
-    t += long(xa.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 0u>(d0, d1), tf_ozms_state<H, 4u>(d0, d1)));
-    t += long(xa.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 1u>(d0, d1), tf_ozms_state<H, 5u>(d0, d1)));
-    t += long(xb.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 2u>(d0, d1), tf_ozms_state<H, 6u>(d0, d1)));
-    t += long(xb.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 3u>(d0, d1), tf_ozms_state<H, 7u>(d0, d1)));
-  };
+[[clang::always_inline]] inline void tf_ozms_r1_step(
+    const device int* xbase, thread const device uchar*& pA, thread const device uchar*& pB,
+    ulong ks, uint bb, TfOzMsWalk walk, thread long2& s, thread long2& t) {
+  uint pa0, pa1, pb0, pb1, c0, c1, d0, d1;
+  tf_ozms_load2<Aligned4>(pA, walk, pa0, pa1);
+  tf_ozms_load2<Aligned4>(pB, walk, pb0, pb1);
+  pA += ks; pB += ks;
+  tf_ozms_funnel(pa0, pa1, walk, c0, c1);
+  tf_ozms_funnel(pb0, pb1, walk, d0, d1);
+  const device int* xr = xbase + (bb << 4u);
+  const int2 xa = *reinterpret_cast<const device int2*>(xr);
+  const int2 xb = *reinterpret_cast<const device int2*>(xr + 8u);
+  s += long(xa.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 0u>(c0, c1), tf_ozms_state<H, 4u>(c0, c1)));
+  s += long(xa.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 1u>(c0, c1), tf_ozms_state<H, 5u>(c0, c1)));
+  s += long(xb.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 2u>(c0, c1), tf_ozms_state<H, 6u>(c0, c1)));
+  s += long(xb.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 3u>(c0, c1), tf_ozms_state<H, 7u>(c0, c1)));
+  t += long(xa.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 0u>(d0, d1), tf_ozms_state<H, 4u>(d0, d1)));
+  t += long(xa.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 1u>(d0, d1), tf_ozms_state<H, 5u>(d0, d1)));
+  t += long(xb.x) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 2u>(d0, d1), tf_ozms_state<H, 6u>(d0, d1)));
+  t += long(xb.y) * long2(tf_ozaki_wint_alu(tf_ozms_state<H, 3u>(d0, d1), tf_ozms_state<H, 7u>(d0, d1)));
+}
+
+template <uint H, bool Aligned4>
+[[clang::always_inline]] inline void tf_ozms_r1_loop(
+    const device int* xbase, const device uchar* pA, const device uchar* pB,
+    ulong ks, uint b0, uint b1, TfOzMsWalk walk, thread long2& s, thread long2& t) {
   uint bb = b0;
-  for (; bb + 1u < b1; bb += 2u) { blk(bb); blk(bb + 1u); }
-  if (bb < b1) blk(bb);
+  for (; bb + 1u < b1; bb += 2u) {
+    tf_ozms_r1_step<H, Aligned4>(xbase, pA, pB, ks, bb, walk, s, t);
+    tf_ozms_r1_step<H, Aligned4>(xbase, pA, pB, ks, bb + 1u, walk, s, t);
+  }
+  if (bb < b1) tf_ozms_r1_step<H, Aligned4>(xbase, pA, pB, ks, bb, walk, s, t);
 }
 
 template <uint H, uint BKT>
@@ -354,89 +367,6 @@ inline void tf_ozms_r1_impl(const device uchar* slot_buf, const device int* ex_b
   }
 }
 
-// Winning multi-row kernel: 16-col, W=8 (256 thr), 1-chain long2, xbase[R], u2, branchless R=2/3/4, 128KB hlut.
-template <uint H, uint R, bool Aligned4>
-inline void tf_ozms_multi_loop(const device uchar* slot_buf, const device int* ex_buf,
-                               thread const TfOzMoeExpert& desc, thread const TfOzMoeSmallJob& job,
-                               const device half* mul1_f16, device float* sums, constant TfOzMoeSmallArgs& a,
-                               threadgroup long* red_buf, uint lane, uint sg, uint nb) {
-  constexpr uint W = 8u;
-  const uint blocks = a.k >> 4u;
-  const uint b0 = (blocks * sg) / W, b1 = (blocks * (sg + 1u)) / W, xoff = 2u * (lane & 3u);
-  const TfOzMsWalk walk = tf_ozms_walk_init<H>(lane);
-  const device uchar* ptr = desc.trellis + ulong(nb >> 4u) * desc.tile_n_stride + ulong(b0) * desc.tile_k_stride;
-  long2 acc[R];
-  TF_OZMS_UNROLL for (uint r = 0u; r < R; ++r) acc[r] = 0L;
-  const device int* xbase[R];
-  TF_OZMS_UNROLL for (uint r = 0u; r < R; ++r)
-    xbase[r] = reinterpret_cast<const device int*>(slot_buf) + ulong(job.slots[r]) * a.k + xoff;
-  auto step = [&](uint bb) {
-    uint p0, p1, c0, c1;
-    tf_ozms_load2<Aligned4>(ptr, walk, p0, p1);
-    ptr += desc.tile_k_stride;
-    tf_ozms_funnel(p0, p1, walk, c0, c1);
-    const int2 w01 = tf_ozaki_wint_hlut(tf_ozms_state<H, 0u>(c0, c1), tf_ozms_state<H, 4u>(c0, c1), mul1_f16);
-    const int2 w23 = tf_ozaki_wint_hlut(tf_ozms_state<H, 1u>(c0, c1), tf_ozms_state<H, 5u>(c0, c1), mul1_f16);
-    const int2 w45 = tf_ozaki_wint_hlut(tf_ozms_state<H, 2u>(c0, c1), tf_ozms_state<H, 6u>(c0, c1), mul1_f16);
-    const int2 w67 = tf_ozaki_wint_hlut(tf_ozms_state<H, 3u>(c0, c1), tf_ozms_state<H, 7u>(c0, c1), mul1_f16);
-    const uint kb = bb << 4u;
-    TF_OZMS_UNROLL for (uint r = 0u; r < R; ++r) {
-      const device int* xr = xbase[r] + kb;
-      const int2 xa = *reinterpret_cast<const device int2*>(xr);
-      const int2 xb = *reinterpret_cast<const device int2*>(xr + 8u);
-      acc[r] += long(xa.x) * long2(w01);
-      acc[r] += long(xa.y) * long2(w23);
-      acc[r] += long(xb.x) * long2(w45);
-      acc[r] += long(xb.y) * long2(w67);
-    }
-  };
-  uint bb = b0;
-  for (; bb + 1u < b1; bb += 2u) { step(bb); step(bb + 1u); }
-  if (bb < b1) step(bb);
-  TF_OZMS_UNROLL for (uint r = 0u; r < R; ++r) {
-    long2 s = acc[r];
-    s.x += tf_ozms_shuf_long(s.x, ushort(1u)); s.y += tf_ozms_shuf_long(s.y, ushort(1u));
-    s.x += tf_ozms_shuf_long(s.x, ushort(2u)); s.y += tf_ozms_shuf_long(s.y, ushort(2u));
-    if ((lane & 3u) == 0u) {
-      red_buf[(r * W + sg) * 16u + (lane >> 2u)] = s.x;
-      red_buf[(r * W + sg) * 16u + (lane >> 2u) + 8u] = s.y;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < R && lane < 16u) {
-    const uint slot = job.slots[sg];
-    const int exr = ex_buf[slot];
-    if (exr != kTfOzMsNoEx) {
-      long tot = 0L;
-      for (uint w = 0u; w < W; ++w) tot += red_buf[(sg * W + w) * 16u + lane];
-      sums[ulong(slot) * a.n + nb + lane] = ldexp(float(tot), exr - 47);
-    }
-  }
-}
-
-template <uint H, uint BKT>
-inline void tf_ozms_multi_impl(const device uchar* slot_buf, const device int* ex_buf,
-                               const device TfOzMoeExpert* desc0, const device TfOzMoeExpert* desc1,
-                               const device TfOzMoeSmallPlan* plan, const device half* mul1_f16,
-                               device float* sums, constant TfOzMoeSmallArgs& a,
-                               threadgroup long* red_buf, uint lane, uint sg, uint3 tg) {
-  const TfOzMoeSmallJob job = plan->jobs[plan->off[BKT] + tg.y];
-  const TfOzMoeExpert desc = tf_ozms_desc(desc0, desc1, job.expert, a.experts);
-  const uint nb = tg.x * 16u;
-  const bool aligned4 = ((reinterpret_cast<ulong>(desc.trellis) & 3ul) == 0ul) &&
-                        ((desc.tile_k_stride & 3ul) == 0ul) && ((desc.tile_n_stride & 3ul) == 0ul);
-  if (job.count == 2u) {
-    if (aligned4) tf_ozms_multi_loop<H, 2u, true>(slot_buf, ex_buf, desc, job, mul1_f16, sums, a, red_buf, lane, sg, nb);
-    else tf_ozms_multi_loop<H, 2u, false>(slot_buf, ex_buf, desc, job, mul1_f16, sums, a, red_buf, lane, sg, nb);
-  } else if (job.count == 3u) {
-    if (aligned4) tf_ozms_multi_loop<H, 3u, true>(slot_buf, ex_buf, desc, job, mul1_f16, sums, a, red_buf, lane, sg, nb);
-    else tf_ozms_multi_loop<H, 3u, false>(slot_buf, ex_buf, desc, job, mul1_f16, sums, a, red_buf, lane, sg, nb);
-  } else {
-    if (aligned4) tf_ozms_multi_loop<H, 4u, true>(slot_buf, ex_buf, desc, job, mul1_f16, sums, a, red_buf, lane, sg, nb);
-    else tf_ozms_multi_loop<H, 4u, false>(slot_buf, ex_buf, desc, job, mul1_f16, sums, a, red_buf, lane, sg, nb);
-  }
-}
-
 #define TF_OZMS_R1_KERNEL(NAME, H, BKT)                                                                            \
   [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                                    \
       const device uchar* slot_buf [[buffer(0)]], const device int* ex_buf [[buffer(1)]],                          \
@@ -451,18 +381,3 @@ inline void tf_ozms_multi_impl(const device uchar* slot_buf, const device int* e
 TF_OZMS_R1_KERNEL(tf_oz_moe_s_r1_h6, 6u, 0u)
 TF_OZMS_R1_KERNEL(tf_oz_moe_s_r1_h5, 5u, 1u)
 #undef TF_OZMS_R1_KERNEL
-
-#define TF_OZMS_MULTI_KERNEL(NAME, H, BKT)                                                                         \
-  [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                                    \
-      const device uchar* slot_buf [[buffer(0)]], const device int* ex_buf [[buffer(1)]],                          \
-      const device TfOzMoeExpert* desc0 [[buffer(2)]], const device TfOzMoeExpert* desc1 [[buffer(3)]],            \
-      const device TfOzMoeSmallPlan* plan [[buffer(4)]], const device half* mul1_f16 [[buffer(5)]],                \
-      device float* sums [[buffer(6)]], constant TfOzMoeSmallArgs& a [[buffer(7)]],                                \
-      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],                         \
-      uint3 tg [[threadgroup_position_in_grid]]) {                                                                 \
-    threadgroup long red_buf[4 * 8 * 16];                                                                          \
-    tf_ozms_multi_impl<H, BKT>(slot_buf, ex_buf, desc0, desc1, plan, mul1_f16, sums, a, red_buf, lane, sg, tg);    \
-  }
-TF_OZMS_MULTI_KERNEL(tf_oz_moe_s_multi_h6, 6u, 2u)
-TF_OZMS_MULTI_KERNEL(tf_oz_moe_s_multi_h5, 5u, 3u)
-#undef TF_OZMS_MULTI_KERNEL

@@ -6,7 +6,19 @@ const x3 = @import("exl3_projection.zig");
 
 pub const View = x3.View;
 pub const max_slots_per_batch: u32 = 128;
-pub const plan_bytes: usize = 6224;
+pub const plan_bytes: usize = 10320;
+
+/// Pure-CPU twin of `tf_ozaki_wint_alu`: exact `mul1` weight scaled by `2^17` (`131072`).
+pub fn mul1WeightIntAlu(state: u16) i32 {
+    const x: u32 = @as(u32, state) *% 0x83DCD12D;
+    const bs: u32 = (x & 0x00FF00FF) + ((x >> 8) & 0x00FF00FF);
+    const hbits: u16 = @truncate((bs *% 0x00010001 +% 0x64000000) >> 16);
+    const hs: f16 = @bitCast(hbits);
+    const a: f16 = @bitCast(@as(u16, 0x1EEE));
+    const b: f16 = @bitCast(@as(u16, 0xC931));
+    const w: f16 = @mulAdd(f16, hs, a, b);
+    return @intFromFloat(@as(f32, @floatCast(w)) * 131072.0);
+}
 
 pub const HcPost = struct {
     res: View,
@@ -16,40 +28,9 @@ pub const HcPost = struct {
 };
 
 pub const WidthKind = enum { h6, h5, mixed, unsupported };
-
-const SmallArgs = extern struct {
-    k: u32,
-    n: u32,
-    rows: u32,
-    topk: u32,
-    experts: u32,
-    fused_gu: u32,
-    direct: u32,
-    pad: u32 = 0,
-    x_stride: u64,
-};
-
-const SwigluArgs = extern struct {
-    k_in: u32,
-    n_mid: u32,
-    slots: u32,
-    experts: u32,
-    limit: f32,
-    pad: u32 = 0,
-};
-
-const CombineArgs = extern struct {
-    k_mid: u32,
-    n_out: u32,
-    rows: u32,
-    topk: u32,
-    experts: u32,
-    per_group: u32,
-    write_bf16: u32,
-    has_shared: u32,
-    y_stride: u64,
-    shared_stride: u64,
-};
+const SmallArgs = extern struct { k: u32, n: u32, rows: u32, topk: u32, experts: u32, fused_gu: u32, direct: u32, pad: u32 = 0, x_stride: u64 };
+const SwigluArgs = extern struct { k_in: u32, n_mid: u32, slots: u32, experts: u32, limit: f32, pad: u32 = 0 };
+const CombineArgs = extern struct { k_mid: u32, n_out: u32, rows: u32, topk: u32, experts: u32, per_group: u32, write_bf16: u32, has_shared: u32, y_stride: u64, shared_stride: u64 };
 
 comptime {
     if (@sizeOf(SmallArgs) != 40 or @sizeOf(SwigluArgs) != 24 or @sizeOf(CombineArgs) != 48)
@@ -70,7 +51,7 @@ pub fn descriptorsWidth(desc: View, count: u32) WidthKind {
     var has6 = false;
     for (list[0..count]) |d| {
         if (d.halves == 5) has5 = true else if (d.halves == 6) has6 = true else return .unsupported;
-        if (d.codebook != 2 or d.suh_signs > 1 or d.svh_signs > 1) return .unsupported;
+        if (d.codebook != 2 or d.reserved != 0 or d.suh_signs > 1 or d.svh_signs > 1) return .unsupported;
         if (d.tile_k_stride % 2 != 0 or d.tile_n_stride % 2 != 0) return .unsupported;
         if ((d.trellis & 1) != 0 or (d.suh & 1) != 0 or (d.svh & 1) != 0) return .unsupported;
         if (d.has_bias != 0 and (d.bias & 1) != 0) return .unsupported;
@@ -132,6 +113,21 @@ pub fn scratchLayout(rows: u32, hidden: u32, expert_width: u32, topk: u32) Scrat
     };
 }
 
+/// Per-instance counter block in `cum_fixup` (GPU writes `fixups` at 0; host atomically counts `small_hits` at 8).
+pub const CounterSlot = extern struct {
+    fixups: u32 = 0,
+    pad: u32 = 0,
+    small_hits: u64 = 0,
+    pub fn readFixups(c: *const CounterSlot) u32 {
+        return @atomicLoad(u32, &c.fixups, .monotonic);
+    }
+    pub fn readSmallHits(c: *const CounterSlot) u64 {
+        return @atomicLoad(u64, &c.small_hits, .monotonic);
+    }
+    pub fn noteSmallHit(c: *CounterSlot) void {
+        _ = @atomicRmw(u64, &c.small_hits, .Add, 1, .monotonic);
+    }
+};
 pub const Pipelines = struct {
     lib: mtl.Library,
     plan: mtl.Pipeline,
@@ -144,7 +140,6 @@ pub const Pipelines = struct {
     combine: mtl.Pipeline,
     combpost: mtl.Pipeline,
     mul1_w_int: mtl.Buffer,
-    mul1_f16: mtl.Buffer,
     cum_fixup: mtl.Buffer,
 
     pub fn load(device: mtl.Device) !Pipelines {
@@ -181,24 +176,40 @@ pub const Pipelines = struct {
         p.mul1_w_int = try device.buffer(1024 * 4, mtl.ResourceOptions.shared);
         errdefer p.mul1_w_int.deinit();
         @memcpy(p.mul1_w_int.contents()[0 .. 1024 * 4], std.mem.sliceAsBytes(w_int[0..]));
-        p.mul1_f16 = try device.buffer(65536 * 2, mtl.ResourceOptions.shared);
-        errdefer p.mul1_f16.deinit();
-        const f16_dst = std.mem.bytesAsSlice(f16, @as([]align(2) u8, @alignCast(p.mul1_f16.contents()[0 .. 65536 * 2])));
-        for (0..65536) |st| f16_dst[st] = x3.format.mul1WeightF16(x3.format.mul1Sum(@intCast(st)));
-        p.cum_fixup = try device.buffer(4, mtl.ResourceOptions.shared);
+        p.cum_fixup = try device.buffer(@sizeOf(CounterSlot), mtl.ResourceOptions.shared);
         errdefer p.cum_fixup.deinit();
-        @memset(p.cum_fixup.contents()[0..4], 0);
+        @memset(p.cum_fixup.contents()[0..@sizeOf(CounterSlot)], 0);
         p.lib = lib;
         return p;
     }
 
+    fn counters(p: *const Pipelines) *CounterSlot {
+        return @ptrCast(@alignCast(p.cum_fixup.contents()));
+    }
+
     pub fn fixupSlots(p: *const Pipelines) u32 {
-        return std.mem.readInt(u32, p.cum_fixup.contents()[0..4], .little);
+        return p.counters().readFixups();
+    }
+
+    pub fn instanceSmallHits(p: *const Pipelines) u64 {
+        return p.counters().readSmallHits();
+    }
+
+    pub fn noteSmallHit(p: *const Pipelines) void {
+        p.counters().noteSmallHit();
     }
 
     pub fn deinit(p: *Pipelines) void {
+        const fixups = p.fixupSlots();
+        const inst_hits = p.instanceSmallHits();
+        if (inst_hits > 0 or fixups > 0) {
+            const st = @import("exl3_ozaki_moe.zig").stats();
+            std.log.info(
+                "dsv41 metal: ozaki_moe_small summary: inst_small_hits={d} inst_fixup_slots={d} (proc_small_hits={d} proc_b2_hits={d} proc_fallbacks={d})",
+                .{ inst_hits, fixups, st.small_hits, st.hits, st.fallbacks },
+            );
+        }
         p.cum_fixup.deinit();
-        p.mul1_f16.deinit();
         p.mul1_w_int.deinit();
         for ([_]*mtl.Pipeline{
             &p.combpost, &p.combine, &p.swiglu_enc, &p.multi_h5, &p.multi_h6,
@@ -244,8 +255,14 @@ fn encodePass(
         e.dispatchGroups(.{ .width = args.n / 32, .height = total_slots }, .{ .width = 256 });
         return;
     }
-    if (wk == .h6 or wk == .mixed) {
-        e.setPipeline(p.r1_h6);
+    const Bkt = struct { want: WidthKind, r1: mtl.Pipeline, multi: mtl.Pipeline, r1_off: usize, m_off: usize };
+    const bkts = [_]Bkt{
+        .{ .want = .h6, .r1 = p.r1_h6, .multi = p.multi_h6, .r1_off = 0, .m_off = 32 },
+        .{ .want = .h5, .r1 = p.r1_h5, .multi = p.multi_h5, .r1_off = 16, .m_off = 48 },
+    };
+    for (bkts) |bk| {
+        if (wk != bk.want and wk != .mixed) continue;
+        e.setPipeline(bk.r1);
         bind(e, slot_buf, 0);
         bind(e, ex_buf, 1);
         bind(e, picks, 2);
@@ -254,39 +271,16 @@ fn encodePass(
         bind(e, plan_v, 5);
         bind(e, sums, 6);
         e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 0, .{ .width = 256 });
-        e.setPipeline(p.multi_h6);
+        e.dispatchIndirect(plan_v.buffer, plan_v.offset + bk.r1_off, .{ .width = 256 });
+        e.setPipeline(bk.multi);
         bind(e, slot_buf, 0);
         bind(e, ex_buf, 1);
         bind(e, desc0, 2);
         bind(e, desc1, 3);
         bind(e, plan_v, 4);
-        e.setBuffer(p.mul1_f16, 0, 5);
-        bind(e, sums, 6);
-        e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 32, .{ .width = 256 });
-    }
-    if (wk == .h5 or wk == .mixed) {
-        e.setPipeline(p.r1_h5);
-        bind(e, slot_buf, 0);
-        bind(e, ex_buf, 1);
-        bind(e, picks, 2);
-        bind(e, desc0, 3);
-        bind(e, desc1, 4);
-        bind(e, plan_v, 5);
-        bind(e, sums, 6);
-        e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 16, .{ .width = 256 });
-        e.setPipeline(p.multi_h5);
-        bind(e, slot_buf, 0);
-        bind(e, ex_buf, 1);
-        bind(e, desc0, 2);
-        bind(e, desc1, 3);
-        bind(e, plan_v, 4);
-        e.setBuffer(p.mul1_f16, 0, 5);
-        bind(e, sums, 6);
-        e.setValue(args, 7);
-        e.dispatchIndirect(plan_v.buffer, plan_v.offset + 48, .{ .width = 256 });
+        bind(e, sums, 5);
+        e.setValue(args, 6);
+        e.dispatchIndirect(plan_v.buffer, plan_v.offset + bk.m_off, .{ .width = 256 });
     }
 }
 
@@ -565,6 +559,7 @@ pub fn encodeRouted(
     while (chunk_rows > 1 and scratchLayout(chunk_rows, hidden, expert_width, topk).total > avail) chunk_rows /= 2;
     const need_sc = scratchLayout(chunk_rows, hidden, expert_width, topk).total;
     if (need_sc > avail) return error.ScratchTooSmall;
+    try x3.check(scratch, need_sc, 16);
     try x3.disjoint(in, in_b, scratch, need_sc);
     try x3.disjoint(out, out_b, scratch, need_sc);
     var r0: u32 = 0;

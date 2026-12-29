@@ -14,8 +14,10 @@ pub const n_topk: u32 = 2;
 
 const kept_mul1 = "0x83DCD12Du";
 const planted_mul1 = "0x83DCD12Eu";
-const kept_hlut = "return int2(float2(half2(hl[sa], hl[sb])) * 131072.0f);";
-const planted_hlut = "return int2(float2(half2(hl[sa], hl[sb])) * 131072.0f) ^ int2(16, 0);";
+const kept_sm_m32 = "s[r] += long(xa.x) * long2(aw01);";
+const planted_sm_m32 = "s[r] += long(xa.x ^ 16) * long2(aw01);";
+const kept_sm_m16 = "acc[r] += long(xa.x) * long2(w01);";
+const planted_sm_m16 = "acc[r] += long(xa.x ^ 16) * long2(w01);";
 const kept_b2_guard = "const bool lossy_coord = (trunc(s) != s) || (raw_min_exact > 30);";
 const planted_b2_guard = "const bool lossy_coord = false;";
 const kept_b2_fixup = "if (ex[row] != 0x7fffffff) continue;";
@@ -146,8 +148,10 @@ pub fn buildMoeSources(a: std.mem.Allocator, v: Variant) !struct { b2: ?[]u8, sm
             ozm = m_m.?;
         },
         .sm_hlut => {
-            m_i = try replaceOne(a, int8, kept_hlut, planted_hlut);
-            int8 = m_i.?;
+            const s1 = try replaceOne(a, ozs, kept_sm_m32, planted_sm_m32);
+            defer a.free(s1);
+            m_s = try replaceOne(a, s1, kept_sm_m16, planted_sm_m16);
+            ozs = m_s.?;
         },
         .sm_lossy_guard => {
             m_s = try replaceAny(a, ozs, kept_sm_guard, planted_sm_guard);

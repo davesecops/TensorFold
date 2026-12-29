@@ -34,8 +34,9 @@ fn toSmallHc(hc: ?x3_fast.encode.HcPost) ?x3_oz_moe_small.HcPost {
 
 pub const Kinds = struct { gu: x3_oz_moe_small.WidthKind, dn: x3_oz_moe_small.WidthKind };
 
-/// Single-pass width classification and shape check for routed h5/h6 mul1 experts.
+/// Single-pass width classification and shape check for routed h5/h6 mul1 experts (1-cycle skip on h5 MCG).
 pub fn classify(t: xe.Tables, hidden: u32, expert_width: u32, topk: u32) ?Kinds {
+    if (t.h5_mcg or t.no_mul1) return null;
     if (t.count == 0 or t.count > x3_oz_moe.max_experts or topk == 0 or topk > 8) return null;
     if (hidden == 0 or hidden > 5120 or hidden % 128 != 0) return null;
     if (expert_width == 0 or expert_width > 5120 or expert_width % 128 != 0) return null;
@@ -215,6 +216,70 @@ pub fn decodeRestPostKinds(
     const hc_v = toSmallHc(hc);
     x3_oz_moe_small.encodeStageCombine(om_small, e, view(picks), down_v, view(sout), view(out), view(scratch), rows, hidden, expert_width, topk, t.count, true, hc_v);
     e.barrier();
+    om_small.noteSmallHit();
+    x3_oz_moe.noteSmallHit();
+}
+
+/// True when routed h5/h6 mul1 small-row Ozaki fits inside `scratch_avail` in one batch for hybrid Wave 3 overlap.
+pub fn hybridOverlapEligible(rows: u32, hidden: u32, expert_width: u32, topk: u32, scratch_avail: usize) bool {
+    if (rows == 0 or topk == 0 or topk > 8) return false;
+    if (hidden == 0 or hidden > 5120 or hidden % 128 != 0) return false;
+    if (expert_width == 0 or expert_width > 5120 or expert_width % 128 != 0) return false;
+    if (@as(usize, rows) * topk > x3_oz_moe_small.max_slots_per_batch) return false;
+    return x3_oz_moe_small.scratchLayout(rows, hidden, expert_width, topk).total <= scratch_avail;
+}
+
+/// Wave 3 start for hybrid mode: queues routed Ozaki plan + rot_enc with no barrier so native shared w2 overlaps it.
+pub fn decodeHybridStart(
+    om_small: *const x3_oz_moe_small.Pipelines,
+    e: mtl.ComputeEncoder,
+    in: Ref,
+    t: xe.Tables,
+    picks: Ref,
+    scratch: Ref,
+    rows: u32,
+    hidden: u32,
+    expert_width: u32,
+    topk: u32,
+    kinds: Kinds,
+) !void {
+    const avail = scratch.buf.length() -| scratch.off;
+    if (scratch.off % 16 != 0 or !hybridOverlapEligible(rows, hidden, expert_width, topk, avail))
+        return error.ScratchTooSmall;
+    x3_oz_moe_small.encodeStagePrep(om_small, e, view(in), view(picks), viewXe(t.gate), viewXe(t.up), viewXe(t.down), view(scratch), rows, hidden, expert_width, topk, t.count, kinds.gu, kinds.dn);
+}
+
+/// Waves 4-7 for hybrid mode after Wave 3 (closes Wave 3 with barrier): Gate+Up -> SwiGLU+enc -> Down -> combpost.
+pub fn decodeHybridFinish(
+    om_small: *const x3_oz_moe_small.Pipelines,
+    e: mtl.ComputeEncoder,
+    t: xe.Tables,
+    picks: Ref,
+    wts: Ref,
+    sout: Ref,
+    out: Ref,
+    scratch: Ref,
+    rows: u32,
+    hidden: u32,
+    expert_width: u32,
+    topk: u32,
+    limit: f32,
+    hc: ?x3_fast.encode.HcPost,
+    kinds: Kinds,
+) void {
+    const gate_v = viewXe(t.gate);
+    const up_v = viewXe(t.up);
+    const down_v = viewXe(t.down);
+    e.barrier();
+    x3_oz_moe_small.encodeStageGateUp(om_small, e, view(picks), gate_v, up_v, view(scratch), rows, hidden, expert_width, topk, t.count, kinds.gu);
+    e.barrier();
+    x3_oz_moe_small.encodeStageSwigluEnc(om_small, e, view(picks), view(wts), gate_v, up_v, down_v, view(scratch), rows, hidden, expert_width, topk, t.count, limit);
+    e.barrier();
+    x3_oz_moe_small.encodeStageDown(om_small, e, view(picks), down_v, view(scratch), rows, hidden, expert_width, topk, t.count, kinds.dn);
+    e.barrier();
+    x3_oz_moe_small.encodeStageCombine(om_small, e, view(picks), down_v, view(sout), view(out), view(scratch), rows, hidden, expert_width, topk, t.count, true, toSmallHc(hc));
+    e.barrier();
+    om_small.noteSmallHit();
     x3_oz_moe.noteSmallHit();
 }
 
@@ -257,6 +322,7 @@ pub fn decodeSequentialPost(
         true,
         toSmallHc(hc),
     );
+    om_small.noteSmallHit();
     x3_oz_moe.noteSmallHit();
 }
 
@@ -331,16 +397,19 @@ pub fn promptEncode(
                 // B2 OOM fallback: zero-extra-VRAM exact int64/int96 path for remaining rows (no plain FMA).
                 x3_oz_moe.noteFallback();
                 try x3_oz_moe_small.encodeRouted(&om.small_pipes, e, view(in_c), view(pk_c), view(wt_c), gate, up, down, null, view(yr_c), view(scratch), rem, hidden, expert_width, topk, t.count, limit, false, null);
+                om.small_pipes.noteSmallHit();
                 x3_oz_moe.noteSmallHit();
                 return true;
             }
             try x3_oz_moe_small.encodeRouted(&om.small_pipes, e, view(in_c), view(pk_c), view(wt_c), gate, up, down, null, view(yr_c), view(scratch), take, hidden, expert_width, topk, t.count, limit, false, null);
+            om.small_pipes.noteSmallHit();
             x3_oz_moe.noteSmallHit();
             r0 += take;
         }
         return true;
     }
     try x3_oz_moe_small.encodeRouted(&om.small_pipes, e, view(in), view(picks), view(wts), gate, up, down, null, view(yr), view(scratch), rows, hidden, expert_width, topk, t.count, limit, false, null);
+    om.small_pipes.noteSmallHit();
     x3_oz_moe.noteSmallHit();
     return true;
 }

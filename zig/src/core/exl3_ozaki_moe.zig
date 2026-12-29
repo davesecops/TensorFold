@@ -21,20 +21,26 @@ const a_b2_bytes: usize = 3 * rot_rows * @as(usize, max_k) * 2;
 const row_sum_bytes: usize = rot_rows * @sizeOf(i64);
 const sums_bytes: usize = @max(2 * @as(usize, max_expert_width), @as(usize, max_width)) * @as(usize, max_slots) * 4;
 
-/// Cumulative Ozaki MoE dispatch counters for TF_DSV41_PROMPT_PROF.
+/// Cumulative Ozaki MoE dispatch counters for TF_DSV41_PROMPT_PROF and teardown summaries (atomic).
 pub const Stats = struct { hits: u64 = 0, small_hits: u64 = 0, fallbacks: u64 = 0 };
-var stats_state: Stats = .{};
+var stat_hits: std.atomic.Value(u64) = .init(0);
+var stat_small_hits: std.atomic.Value(u64) = .init(0);
+var stat_fallbacks: std.atomic.Value(u64) = .init(0);
 pub fn stats() Stats {
-    return stats_state;
+    return .{
+        .hits = stat_hits.load(.monotonic),
+        .small_hits = stat_small_hits.load(.monotonic),
+        .fallbacks = stat_fallbacks.load(.monotonic),
+    };
 }
 pub fn noteHit() void {
-    stats_state.hits +%= 1;
+    _ = stat_hits.fetchAdd(1, .monotonic);
 }
 pub fn noteSmallHit() void {
-    stats_state.small_hits +%= 1;
+    _ = stat_small_hits.fetchAdd(1, .monotonic);
 }
 pub fn noteFallback() void {
-    stats_state.fallbacks +%= 1;
+    _ = stat_fallbacks.fetchAdd(1, .monotonic);
 }
 
 pub const Tile = extern struct { expert_id: u32, slot_start: u32, tile_rows: u32, x_rot_tile_idx: u32 };
