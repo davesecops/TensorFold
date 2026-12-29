@@ -79,6 +79,11 @@ fn restoreRun(dst: []u8, src: []const u8) void {
     @memset(dst[src.len..], 0);
 }
 
+/// Invalidate every region's companion NVFP4 shadow cache after out-of-band BF16 pool restoration.
+pub fn invalidateSlotFp4(slot: *const kv.Slot) void {
+    for (slot.regions) |*r| kv.invalidateFp4(r);
+}
+
 /// Zeroes what a state of up to `high` positions may have written: a reused slot reads as a new one.
 pub fn clear(c: *const Config, slot: *const kv.Slot, high: u64) void {
     var buf: [4 * 64]Run = undefined;
@@ -190,6 +195,7 @@ pub const Store = struct {
             restoreRun((if (hr.len > er.len) hr else er).bytes(), e.bytes[at..][0..er.len]);
             at += er.len;
         }
+        invalidateSlotFp4(slot);
         @memcpy(ring, e.taps);
         if (cap) |dc| {
             if (e.l40) |saved| @memcpy(dc.l40_ring, saved) else @memset(dc.l40_ring, 0);

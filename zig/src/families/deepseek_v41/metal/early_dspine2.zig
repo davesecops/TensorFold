@@ -1,12 +1,9 @@
 //! Behind-the-verify speculative chaining for DeepSeek-V4.1 `DSpine2-b8` on Metal.
-//! Queues GPU verify picks + dynamic `aux_hidden_fusion` + `union_l32_l36_dyn` + `swa_commit_dyn`
-//! + full 3-stage `DSpine2-b8` draft pass directly behind Target verify CB4 on the same Metal queue,
-//! eliminating the CPU-GPU seam stall (`seam: ~10.7 ms -> ~4.3 ms`) while preserving 0-ULP target parity
-//! and exact undo rollback on any mismatch or drain.
 
 const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
+const kv = @import("kv.zig");
 const pipelines = @import("pipelines.zig");
 const picks_ = @import("early_picks.zig");
 const dspine2 = @import("dspine2.zig");
@@ -26,8 +23,7 @@ pub fn fitsTables(start: u64, win_len: usize, block: u32, positions: usize) bool
 pub const CollectDecision = enum {
     /// Speculative picks, bonus token, and sampling parameters all matched: land run & reuse drafts.
     use_chain,
-    /// Accepted length `acc + 1 == m` matched (committed SWA/prev_h/sparse are exact), but bonus token
-    /// or sampling parameters differed: land run and re-run `proposeOne` without re-ingesting.
+    /// Accepted length matched, but bonus token or sampling params differed: land run and re-propose.
     keep_commit_repropose,
     /// Accepted length differed (`acc + 1 != m`): restore undo snapshot, re-ingest `m` rows, and re-run `proposeOne`.
     rollback_reingest_repropose,
@@ -91,10 +87,7 @@ pub const Stats = struct {
 
 const Arm = struct { slot: u32, start: u64, rows: u32 };
 
-/// CPU undo snapshot of the tiny DSpine2 per-slot state touched by a single-slot chain:
-///   - `n` rows of `own_swa_rings[0..num_stages-1]` at `start .. start + n` (<= 3 * 16 * 512 * 2 = 48 KiB)
-///   - `anchor_prev_hidden[slot]` (10 KiB)
-///   - `anchor_sparse_slots[slot]` (3 KiB)
+/// CPU undo snapshot of per-slot DSpine2 SWA rows, anchor_prev_hidden, and anchor_sparse_slots.
 pub const Undo = struct {
     a: std.mem.Allocator,
     stages: u32,
@@ -321,8 +314,7 @@ pub const Early = struct {
         const cb = x.queue.commandBuffer();
         const ce = cb.compute(.concurrent);
 
-        // Overlap `picks.encodeRows` concurrently with `aux_hidden_fusion` (no barrier between them!),
-        // then overlap `union_l32_l36_dyn` + 3x Own-SWA commit concurrently with Entry Fusion!
+        // Overlap `picks.encodeRows` concurrently with `aux_hidden_fusion`, then overlap commit tail with Entry Fusion.
         e.picks.encodeRows(
             ce,
             .{ .buf = logits, .off = logits_off },
@@ -358,10 +350,14 @@ pub const Early = struct {
             return;
         };
 
-        // Target CB4 just ran `syncKvFp4` on L20 (`global_kv_layer`); check pure host metadata (no GPU stall!)
+        // Target CB4 just ran `syncKvFp4` on L20 (`global_kv_layer`); check exact generation metadata (no GPU stall).
         const glob_fp4: ?mtl.Buffer = if (x.p.attn.nvfp4 != null and glob_region.pool_off == 0) blk: {
             const fc = glob_region.fp4 orelse break :blk null;
-            break :blk if (fc.last_end == g.start + n and fc.valid_rows > 0) fc.buf else null;
+            const ratio = x.c.compressRatio(dc.global_kv_layer);
+            if (ratio == 0) break :blk null;
+            const end_pos = g.start + n;
+            const need_rows: u32 = @min(@as(u32, @intCast(end_pos)) / ratio, fc.rows);
+            break :blk if (kv.fp4ReadyForRead(fc, need_rows, end_pos) and fc.last_p0 == g.start and fc.last_end == end_pos) fc.buf else null;
         } else null;
 
         x.encodeOneWithTail(ce, glob_pool, glob_fp4, .{
@@ -511,100 +507,6 @@ pub const Early = struct {
     }
 };
 
-test "early_dspine2: fitsTables bounds and Undo save/restore exact bit-identity" {
-    const t = std.testing;
-    try t.expect(fitsTables(0, 8, 8, 16));
-    try t.expect(!fitsTables(1, 8, 8, 16));
-    try t.expect(!fitsTables(std.math.maxInt(u64) - 2, 8, 8, 4096));
-
-    const a = t.allocator;
-    var u = try Undo.init(a, 2, 4, 6, 4, 8);
-    defer u.deinit();
-
-    var r0: [2 * 8 * 4]u16 = @splat(0);
-    var r1: [2 * 8 * 4]u16 = @splat(0);
-    for (&r0, 0..) |*v, i| v.* = @intCast(100 + i);
-    for (&r1, 0..) |*v, i| v.* = @intCast(500 + i);
-    var ph = [_]u16{ 11, 22, 33, 44, 55, 66 };
-    var sp = [_]i32{ 7, 9, -1, 13 };
-
-    const orig_r0 = r0;
-    const orig_r1 = r1;
-    const orig_ph = ph;
-    const orig_sp = sp;
-
-    const c_rings = [_][]const u16{ &r0, &r1 };
-    u.saveSlices(&c_rings, &ph, &sp, 1, 6, 4); // wraps around window=8 (rows 6, 7, 0, 1)
-
-    // Mutate all touched state
-    @memset(r0[8 * 4 ..], 0xDEAD);
-    @memset(r1[8 * 4 ..], 0xBEEF);
-    @memset(&ph, 0xCAFE);
-    @memset(&sp, -99);
-
-    const m_rings = [_][]u16{ &r0, &r1 };
-    u.restoreSlices(&m_rings, &ph, &sp, 1, 6, 4);
-
-    // Every wrapped row [6, 7, 0, 1] of slot 1 + prev_h + sparse restored identically
-    for ([_]usize{ 6, 7, 0, 1 }) |wr| {
-        const off = (8 + wr) * 4;
-        try t.expectEqualSlices(u16, orig_r0[off..][0..4], r0[off..][0..4]);
-        try t.expectEqualSlices(u16, orig_r1[off..][0..4], r1[off..][0..4]);
-    }
-    // Slot 0 was untouched by slot 1's save/restore
-    try t.expectEqualSlices(u16, orig_r0[0 .. 8 * 4], r0[0 .. 8 * 4]);
-    try t.expectEqualSlices(u16, orig_r1[0 .. 8 * 4], r1[0 .. 8 * 4]);
-    try t.expectEqualSlices(u16, &orig_ph, &ph);
-    try t.expectEqualSlices(i32, &orig_sp, &sp);
-}
-
-test "early_dspine2: state-machine collect/drain/prefix/params transitions and negative controls" {
-    const t = std.testing;
-    // Prefix checks
-    try t.expect(isZeroBasedPrefix(&.{0}, 8));
-    try t.expect(isZeroBasedPrefix(&.{ 0, 1, 2, 3 }, 8));
-    try t.expect(!isZeroBasedPrefix(&.{}, 8));
-    try t.expect(!isZeroBasedPrefix(&.{ 0, 1, 2, 3, 4 }, 4)); // exceeds ch.rows
-    try t.expect(!isZeroBasedPrefix(&.{ 1, 2 }, 8)); // non-zero start
-    try t.expect(!isZeroBasedPrefix(&.{ 0, 2 }, 8)); // gap
-
-    const greedy_ask: iface.Ask = .{
-        .slot = 0,
-        .start = 104,
-        .anchor = 777,
-        .params = .{ .sampled = false, .temperature = 0.0, .seed = 999, .pos0 = 0 },
-    };
-    // Exact greedy hit (ignores seed/pos0 differences when both greedy)
-    try t.expectEqual(CollectDecision.use_chain, decideCollect(3, 777, 4, false, 123, 0.0, greedy_ask));
-    // Bonus mismatch with exact acc + 1 == m keeps committed SWA state and only re-proposes
-    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(3, 778, 4, false, 123, 0.0, greedy_ask));
-    // Partial/zero accept mismatch triggers full rollback + re-ingest + re-propose
-    try t.expectEqual(CollectDecision.rollback_reingest_repropose, decideCollect(2, 777, 4, false, 123, 0.0, greedy_ask));
-    try t.expectEqual(CollectDecision.rollback_reingest_repropose, decideCollect(5, 777, 4, false, 123, 0.0, greedy_ask));
-    try t.expectEqual(CollectDecision.rollback_reingest_repropose, decideCollect(0, 777, 2, false, 123, 0.0, greedy_ask));
-
-    // Sampled parameter matching & negative controls
-    const samp_ask: iface.Ask = .{
-        .slot = 0,
-        .start = 200,
-        .anchor = 42,
-        .params = .{ .sampled = true, .temperature = 0.7, .seed = 0xCAFE, .pos0 = 201 },
-    };
-    try t.expectEqual(CollectDecision.use_chain, decideCollect(0, 42, 1, true, 0xCAFE, 0.7, samp_ask));
-    // Mismatched sampled flag -> keep_commit_repropose
-    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, false, 0xCAFE, 0.7, samp_ask));
-    // Mismatched seed -> keep_commit_repropose
-    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, true, 0xBEEF, 0.7, samp_ask));
-    // Mismatched temperature -> keep_commit_repropose
-    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, true, 0xCAFE, 0.8, samp_ask));
-    // Mismatched pos0 (must equal ask.start + 1) -> keep_commit_repropose
-    var bad_pos0 = samp_ask;
-    bad_pos0.params.pos0 = 200;
-    try t.expectEqual(CollectDecision.keep_commit_repropose, decideCollect(0, 42, 1, true, 0xCAFE, 0.7, bad_pos0));
-
-    // Drain transitions
-    try t.expectEqual(DrainDecision.restore_undo, decideDrain(3, null));
-    try t.expectEqual(DrainDecision.keep_commit, decideDrain(3, 4));
-    try t.expectEqual(DrainDecision.rollback_reingest, decideDrain(2, 4));
-    try t.expectEqual(DrainDecision.rollback_reingest, decideDrain(4, 2));
+test {
+    _ = @import("early_dspine2_test.zig");
 }

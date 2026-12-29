@@ -111,13 +111,16 @@ pub fn forwardRows(c: *const host.config.Config) u32 {
     return forwardRowsFor(c, false);
 }
 
-/// Effective DSpine2 autoregressive tail slots: explicit `TF_DSV41_DRAFT_DEPTH` always wins;
-/// otherwise cap at `forward_rows - 1` so an 8-row EXL3 / hybrid-EXL3 verify window never wastes
-/// an unreachable 8th autoregressive tail step (`1 anchor + 7 drafts = 8 verify rows`).
+/// Effective DSpine2 tail slots: explicit `TF_DSV41_DRAFT_DEPTH` wins, else cap at `forward_rows - 1`.
 pub fn effectiveTailSlots(block_size: u32, forward_rows: u32, env_cap: ?usize) u32 {
     if (env_cap) |cap| return @intCast(@max(1, @min(cap, block_size)));
     if (forward_rows <= 1) return @max(1, block_size);
     return @max(1, @min(block_size, forward_rows - 1));
+}
+
+/// Unwired target memory estimate including optional NVFP4 Split-K `parts` buffer (`16,908,288` B when active).
+pub fn unwiredTargetBytes(pool_bytes: u64, scratch: u64, rope: u64, decode: u64, slots: u64, nvfp4_parts: u64) u64 {
+    return pool_bytes +| scratch +| rope +| decode +| slots +| nvfp4_parts;
 }
 
 /// Whether `serve` advertises kept states: an EXL3 pack keeps them but runs no speculative warm pass, nor its cut.
@@ -193,8 +196,8 @@ pub const Metal = struct {
         const res = m.parts.resident orelse return;
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(m.a);
-        for (m.t.slots) |*s| for (s.kv.regions) |r| if (r.fp4) |f| bufs.append(m.a, f.buf) catch {};
-        if (m.parts.env.p.attn.nvfp4) |*np| bufs.append(m.a, np.parts) catch {};
+        for (m.t.slots) |*s| for (s.kv.regions) |r| if (r.fp4) |f| bufs.append(m.a, f.buf) catch return;
+        if (m.parts.env.p.attn.nvfp4) |*np| bufs.append(m.a, np.parts) catch return;
         if (bufs.items.len > 0) m.fp4_joined = res.tryAddNow(bufs.items);
     }
 
@@ -357,7 +360,8 @@ pub const Metal = struct {
             }
             if (s.kv.taps) |b| slots += @as(u64, b.length());
         }
-        const target_bytes = pool_bytes +| scratch +| rope +| decode +| slots;
+        const nvfp4_parts: u64 = if (m.parts.env.p.attn.nvfp4) |*np| @as(u64, np.parts.length()) else 0;
+        const target_bytes = unwiredTargetBytes(pool_bytes, scratch, rope, decode, slots, nvfp4_parts);
         const counted = if (wired > 0) wired else target_bytes;
         const total = counted +| engram_bytes +| m.opt.cache_bytes +| (2 << 30);
         const ceiling: u64 = if (m.parts.resident) |r| (r.held.limit orelse 230 << 30) else 230 << 30;
@@ -443,4 +447,13 @@ test "serve: effectiveTailSlots auto-caps EXL3/hybrid to forward_rows - 1 while 
     try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 64));
     // Defensive forward_rows <= 1 fallback
     try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 1, null));
+}
+
+test "serve: unwiredTargetBytes accounts for 16,908,288 B NVFP4 parts buffer when active" {
+    const parts = pipelines.attn.nvfp4PartsBytes();
+    try std.testing.expectEqual(@as(usize, 16_908_288), parts);
+    const base = unwiredTargetBytes(1000, 2000, 3000, 4000, 5000, 0);
+    try std.testing.expectEqual(@as(u64, 15_000), base);
+    const with_nvfp4 = unwiredTargetBytes(1000, 2000, 3000, 4000, 5000, parts);
+    try std.testing.expectEqual(@as(u64, 15_000 + 16_908_288), with_nvfp4);
 }

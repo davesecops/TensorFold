@@ -107,7 +107,7 @@ pub const Tree = struct {
     /// The shadows leave the weights' residency owner, then go.
     pub fn deinit(tr: *Tree, t: *Target) void {
         for (tr.shadows.items) |*sh| {
-            var buf: [5 * 64 + 1]mtl.Buffer = undefined;
+            var buf: [max_slot_buffers]mtl.Buffer = undefined;
             if (sh.joined) for (buffers(&sh.kv, &buf)) |b| t.opt.resident.?.remove(b);
             sh.kv.deinit();
         }
@@ -281,12 +281,12 @@ pub const Tree = struct {
             if (ok) return @intCast(j);
         };
         if (tr.shadows.items.len == none) return error.TooManySlots;
-        var st = try kv.Slot.init(t.a, t.env.device, t.env.c, t.opt.limit);
+        var st = try kv.Slot.initOwned(t.a, t.env.device, t.env.c, t.opt.limit, t.pbufs == null);
         errdefer st.deinit();
         try tr.shadows.append(t.a, .{ .kv = st });
         const sh = &tr.shadows.items[tr.shadows.items.len - 1];
         // beside the target's own buffers in the weights' residency owner, which refuses past its load limit
-        var buf: [5 * 64 + 1]mtl.Buffer = undefined;
+        var buf: [max_slot_buffers]mtl.Buffer = undefined;
         if (t.joined) sh.joined = t.opt.resident.?.tryAddNow(buffers(&sh.kv, &buf));
         return @intCast(tr.shadows.items.len - 1);
     }
@@ -396,8 +396,10 @@ fn tapBytes(c: *const Config) usize {
     return c.dspark_targets.len * @as(usize, c.hidden) * 2;
 }
 
-/// A slot state's buffers (its regions' and taps), in `out`.
-fn buffers(st: *const kv.Slot, out: *[5 * 64 + 1]mtl.Buffer) []const mtl.Buffer {
+pub const max_slot_buffers = 6 * 64 + 1;
+
+/// A slot state's buffers (its regions', optional NVFP4 shadows, and taps), in `out`.
+pub fn slotBuffers(st: *const kv.Slot, out: *[max_slot_buffers]mtl.Buffer) []const mtl.Buffer {
     var n: usize = 0;
     for (st.regions) |r| {
         out[n] = r.window;
@@ -406,12 +408,20 @@ fn buffers(st: *const kv.Slot, out: *[5 * 64 + 1]mtl.Buffer) []const mtl.Buffer 
             out[n] = b;
             n += 1;
         };
+        if (r.fp4) |fc| {
+            out[n] = fc.buf;
+            n += 1;
+        }
     }
     if (st.taps) |b| {
         out[n] = b;
         n += 1;
     }
     return out[0..n];
+}
+
+fn buffers(st: *const kv.Slot, out: *[max_slot_buffers]mtl.Buffer) []const mtl.Buffer {
+    return slotBuffers(st, out);
 }
 
 /// Positions [from, to) of `src` into `dst`: window rows (all when `whole`), pool and key rows they reach, carries.
@@ -433,6 +443,7 @@ pub fn copyRows(c: *const Config, dst: *const kv.Slot, src: *const kv.Slot, from
             @memcpy(kv.poolBytes(&d, hi * row)[lo * row ..], kv.poolBytes(&s, hi * row)[lo * row ..]);
             const kb = kv.index_key_bytes;
             @memcpy(kv.keysBytes(&d, hi * kb)[lo * kb ..], kv.keysBytes(&s, hi * kb)[lo * kb ..]);
+            kv.invalidateFp4(&d);
         }
         if (d.carry) |dc| @memcpy(dc.contents()[0..dc.length()], s.carry.?.contents()[0..dc.length()]);
     }
