@@ -220,7 +220,8 @@ fn parseMmaShuffle(src: []const u8, max_fast: u8) !MmaShuffle {
     const body = fnBody(src, "inline void dmx_mma_scale_acc(") catch return error.BadShuffleLine;
     if ((parseIntAfter(body, "simd_all(sc_b <= ", 'u') catch return error.BadShuffleLine) != max_fast)
         return error.BadShuffleLine;
-    if (std.mem.indexOf(u8, body, "dmx_fast_scale(s0)") == null or std.mem.indexOf(u8, body, "dmx_fast_scale(s1)") == null)
+    if (std.mem.indexOf(u8, body, "f0 = dmx_fast_scale(s0)") == null or
+        std.mem.indexOf(u8, body, "f1 = dmx_fast_scale(s1)") == null)
         return error.BadShuffleLine;
     if (std.mem.indexOf(u8, body, "thread_elements()[0], f0, acc[rt][j][0]") == null or
         std.mem.indexOf(u8, body, "thread_elements()[1], f1, acc[rt][j][1]") == null)
@@ -437,6 +438,18 @@ test "dense_mxfp4 source: register-only bit-plane unpack, single-source scale, a
     var bad_mma: [32]u16 = undefined;
     runStripe8Model(&x_ones, &packed_32, 1, 32, 32, 1, 4, true, bad_ctx, &bad_mma);
     try std.testing.expect(!std.mem.eql(u16, &got_gemv, &bad_mma));
+
+    // Live-shader mutation 4 (QA R2 P3): swapping f0/f1 scale bindings must fail parser.
+    const m4 = try std.mem.replaceOwned(
+        u8,
+        a,
+        src,
+        "f0 = dmx_fast_scale(s0), f1 = dmx_fast_scale(s1)",
+        "f0 = dmx_fast_scale(s1), f1 = dmx_fast_scale(s0)",
+    );
+    defer a.free(m4);
+    try std.testing.expect(!std.mem.eql(u8, src, m4));
+    try std.testing.expectError(error.BadShuffleLine, parseMmaShuffle(m4, sc_spec.max_fast));
 }
 
 test "dense_mxfp4 unpack: all 256 byte pairs, signed zeros, E8M0 0..255, and fault controls" {
