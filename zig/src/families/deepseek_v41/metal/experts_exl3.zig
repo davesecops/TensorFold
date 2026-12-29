@@ -374,26 +374,24 @@ fn descSlice(r: Ref, count: u32) ?[]const exl3.ExpertDescriptor {
     return ptr[0..count];
 }
 
-/// Exact non-zero digest of a full-table descriptor profile across all gate/up/down experts.
+/// Exact non-zero Wyhash digest of a full-table descriptor profile across all gate/up/down experts.
 pub fn profileDigest(p: TableProfile) u64 {
-    var h: u64 = (@as(u64, @backingInt(p.codebook)) << 56) | (@as(u64, p.halves_mask) << 40) |
-        (@as(u64, @intFromBool(p.h5_mcg)) << 39) | (@as(u64, @intFromBool(p.no_mul1)) << 38) | p.inst3_count;
-    h ^= (@as(u64, p.mcg_count) << 32) | p.mul1_count;
-    h *%= 0x9E37_79B9_7F4A_7C15;
-    h ^= h >> 30;
-    h *%= 0xBF58_476D_1CE4_E5B9;
-    h ^= h >> 27;
-    h *%= 0x94D0_49BB_1331_11EB;
-    h ^= h >> 31;
+    const words = [6]u32{
+        @backingInt(p.codebook),
+        p.halves_mask,
+        @as(u32, @intFromBool(p.h5_mcg)) | (@as(u32, @intFromBool(p.no_mul1)) << 1),
+        p.inst3_count,
+        p.mcg_count,
+        p.mul1_count,
+    };
+    const h = std.hash.Wyhash.hash(0x9E37_79B9_7F4A_7C15, std.mem.sliceAsBytes(&words));
     return if (h == 0) 1 else h;
 }
 
 /// Stable table identity across descriptor buffers, offsets, and expert count.
 pub fn tableIdentity(t: Tables) u64 {
-    var h: u64 = (@intFromPtr(t.gate.buf.id) ^ t.gate.off) *% 0x9E37_79B9_7F4A_7C15;
-    h ^= (@intFromPtr(t.up.buf.id) ^ t.up.off) *% 0xBF58_476D_1CE4_E5B9;
-    h ^= (@intFromPtr(t.down.buf.id) ^ t.down.off ^ t.count) *% 0x94D0_49BB_1331_11EB;
-    h ^= h >> 30;
+    const words = [7]u64{ @intFromPtr(t.gate.buf.id), t.gate.off, @intFromPtr(t.up.buf.id), t.up.off, @intFromPtr(t.down.buf.id), t.down.off, t.count };
+    const h = std.hash.Wyhash.hash(0xBF58_476D_1CE4_E5B9, std.mem.sliceAsBytes(&words));
     return if (h == 0) 2 else h;
 }
 

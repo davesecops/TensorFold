@@ -446,6 +446,35 @@ test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch se
         try std.testing.expectEqual(@as(u32, 1), p2.inst3_count);
         try std.testing.expectEqual(@as(?xe.TableProfile, null), diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x15, 0x05, d2, &g_desc, &u_desc, &d_desc));
     }
+    // QA R3 P3 repro (E=384): (mcg,mul1,inst3) (1,1150,1) -> (1,1149,2) where 1150^1 == 1149^2 == 1151.
+    for ([_]bool{ false, true }) |use_precomputed| {
+        var f_cache: diag.DispatchLogCache = .{};
+        var u_cache: diag.DispatchLogCache = .{};
+        const h5_mul1: x3.ExpertDescriptor = .{ .trellis = 0, .suh = 0, .svh = 0, .bias = 0, .tile_k_stride = 0, .tile_n_stride = 0, .halves = 5, .codebook = 2, .suh_signs = 0, .svh_signs = 0, .has_bias = 0, .reserved = 0 };
+        var gate_384: [384]x3.ExpertDescriptor = @splat(h5_mul1);
+        const up_384: [384]x3.ExpertDescriptor = @splat(h5_mul1);
+        const dn_384: [384]x3.ExpertDescriptor = @splat(h5_mul1);
+        gate_384[0].codebook = 1; // h5 MCG
+        gate_384[1].halves = 4; // h4 mul1
+        gate_384[2].halves = 4;
+        gate_384[2].codebook = 0; // h4 inst3
+        const dg1 = if (use_precomputed) xe.profileDigest(xe.inspectDescriptors(&gate_384, &up_384, &dn_384)) else 0;
+        const q1 = diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x35, 0x05, dg1, &gate_384, &up_384, &dn_384).?;
+        try std.testing.expectEqual(xe.CodebookKind.mixed, q1.codebook);
+        try std.testing.expectEqual(@as(u32, 1), q1.mcg_count);
+        try std.testing.expectEqual(@as(u32, 1150), q1.mul1_count);
+        try std.testing.expectEqual(@as(u32, 1), q1.inst3_count);
+        try std.testing.expectEqual(@as(?xe.TableProfile, null), diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x35, 0x05, dg1, &gate_384, &up_384, &dn_384));
+        gate_384[1].codebook = 0; // h4 mul1 -> h4 inst3: (1,1150,1) -> (1,1149,2)
+        const dg2 = if (use_precomputed) xe.profileDigest(xe.inspectDescriptors(&gate_384, &up_384, &dn_384)) else 0;
+        if (use_precomputed) try std.testing.expect(dg1 != dg2);
+        const q2 = diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x35, 0x05, dg2, &gate_384, &up_384, &dn_384).?;
+        try std.testing.expectEqual(xe.CodebookKind.mixed, q2.codebook);
+        try std.testing.expectEqual(@as(u32, 1), q2.mcg_count);
+        try std.testing.expectEqual(@as(u32, 1149), q2.mul1_count);
+        try std.testing.expectEqual(@as(u32, 2), q2.inst3_count);
+        try std.testing.expectEqual(@as(?xe.TableProfile, null), diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x35, 0x05, dg2, &gate_384, &up_384, &dn_384));
+    }
     // Scratch layout and eligibility refusals for edge/invalid shapes and non-contiguous descriptors.
     try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(0, 5120, 2304, 6));
     try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(19, 5120, 2304, 6));
