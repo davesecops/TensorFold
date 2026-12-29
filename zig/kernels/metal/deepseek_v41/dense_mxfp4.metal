@@ -66,6 +66,34 @@ inline float2 dmx_red16(const threadgroup float2* p, uint stride) {
   return dmx_red8(p, stride) + dmx_red8(p + 8u * stride, stride);
 }
 
+// Broadcast per-column E8M0 scales across MMA lanes and accumulate into FP32 tile registers.
+template <uint RT, uint NJ>
+__attribute__((always_inline)) inline void dmx_mma_scale_acc(
+    thread float (&acc)[RT][NJ][2], const thread simdgroup_matrix<float, 8, 8> (&p)[RT][NJ],
+    uchar sc_b, uint fn) {
+  const bool fast = simd_all(sc_b <= 240u);
+  _Pragma("clang loop unroll(full)")
+  for (uint j = 0u; j < NJ; ++j) {
+    const uchar s0 = uchar(simd_shuffle(uint(sc_b), 8u * j + fn));
+    const uchar s1 = uchar(simd_shuffle(uint(sc_b), 8u * j + fn + 1u));
+    if (fast) {
+      const float f0 = as_type<float>((uint(s0) + 14u) << 23u);
+      const float f1 = as_type<float>((uint(s1) + 14u) << 23u);
+      _Pragma("clang loop unroll(full)")
+      for (uint rt = 0u; rt < RT; ++rt) {
+        acc[rt][j][0] = fma(p[rt][j].thread_elements()[0], f0, acc[rt][j][0]);
+        acc[rt][j][1] = fma(p[rt][j].thread_elements()[1], f1, acc[rt][j][1]);
+      }
+    } else {
+      _Pragma("clang loop unroll(full)")
+      for (uint rt = 0u; rt < RT; ++rt) {
+        acc[rt][j][0] = dmx_scaled_fma(p[rt][j].thread_elements()[0], s0, acc[rt][j][0]);
+        acc[rt][j][1] = dmx_scaled_fma(p[rt][j].thread_elements()[1], s1, acc[rt][j][1]);
+      }
+    }
+  }
+}
+
 // Zero-TGSM register-only GEMV (KC=8, 2 SGs = 16 cols/TG, 2 cols/lane, 128-bit uint4 STRIPE8 loads).
 template <uint RP>
 [[kernel, max_total_threads_per_threadgroup(64)]] void tf_dsv41_dense_mx_g8(
@@ -216,7 +244,7 @@ template <uint RP>
   }
 }
 
-// Bit-equal MMA (KC=16, 16 SGs = 512T, NT=8 cols/TG, 9 KiB bank-free TGSM) matching g16 bit-for-bit.
+// Bit-equal MMA (KC=16, 16 SGs = 512T, NT=8 cols/TG, 9 KiB read-bank-free TGSM) matching g16.
 template <uint RT>
 [[kernel, max_total_threads_per_threadgroup(512)]] void tf_dsv41_dense_mx_m16_c8(
     const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]],
@@ -236,9 +264,9 @@ template <uint RT>
   const device bfloat* xr[RT];
   _Pragma("clang loop unroll(full)")
   for (uint rt = 0u; rt < RT; ++rt) xr[rt] = X + ulong(tile.z * a.z + min(rt * 8u + fm, a.z - 1u)) * ulong(a.x) + fn;
-  float acc[RT][2];
+  float acc[RT][1][2];
   _Pragma("clang loop unroll(full)")
-  for (uint rt = 0u; rt < RT; ++rt) acc[rt][0] = 0.0f, acc[rt][1] = 0.0f;
+  for (uint rt = 0u; rt < RT; ++rt) acc[rt][0][0] = 0.0f, acc[rt][0][1] = 0.0f;
   if (sg < G) {
     const ulong g_base = ulong(t8) * ulong(G);
     uint word = Wu[(g_base + sg) * 32ul + lane];
@@ -253,9 +281,9 @@ template <uint RT>
         sc_bn = (lane < 8u) ? S[(g_base + gn) * 8ul + lane] : 127u;
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
-      simdgroup_matrix<float, 8, 8> p[RT];
+      simdgroup_matrix<float, 8, 8> p[RT][1];
       _Pragma("clang loop unroll(full)")
-      for (uint rt = 0u; rt < RT; ++rt) p[rt] = simdgroup_matrix<float, 8, 8>(0.0f);
+      for (uint rt = 0u; rt < RT; ++rt) p[rt][0] = simdgroup_matrix<float, 8, 8>(0.0f);
       _Pragma("clang loop unroll(full)")
       for (uint s = 0u; s < 4u; ++s) {
         simdgroup_matrix<bfloat, 8, 8> wb;
@@ -266,26 +294,10 @@ template <uint RT>
           simdgroup_matrix<bfloat, 8, 8> xa;
           xa.thread_elements()[0] = x2.x;
           xa.thread_elements()[1] = x2.y;
-          simdgroup_multiply_accumulate(p[rt], xa, wb, p[rt]);
+          simdgroup_multiply_accumulate(p[rt][0], xa, wb, p[rt][0]);
         }
       }
-      const uchar s0 = uchar(simd_shuffle(uint(sc_b), fn));
-      const uchar s1 = uchar(simd_shuffle(uint(sc_b), fn + 1u));
-      if (simd_all(sc_b <= 240u)) {
-        const float f0 = as_type<float>((uint(s0) + 14u) << 23u);
-        const float f1 = as_type<float>((uint(s1) + 14u) << 23u);
-        _Pragma("clang loop unroll(full)")
-        for (uint rt = 0u; rt < RT; ++rt) {
-          acc[rt][0] = fma(p[rt].thread_elements()[0], f0, acc[rt][0]);
-          acc[rt][1] = fma(p[rt].thread_elements()[1], f1, acc[rt][1]);
-        }
-      } else {
-        _Pragma("clang loop unroll(full)")
-        for (uint rt = 0u; rt < RT; ++rt) {
-          acc[rt][0] = dmx_scaled_fma(p[rt].thread_elements()[0], s0, acc[rt][0]);
-          acc[rt][1] = dmx_scaled_fma(p[rt].thread_elements()[1], s1, acc[rt][1]);
-        }
-      }
+      dmx_mma_scale_acc<RT, 1>(acc, p, sc_b, fn);
       if (gn < G) simdgroup_barrier(mem_flags::mem_threadgroup);
       word = word_n;
       sc_b = sc_bn;
@@ -296,8 +308,8 @@ template <uint RT>
   _Pragma("clang loop unroll(full)")
   for (uint rt = 0u; rt < RT; ++rt) {
     const uint r = rt * 8u + fm;
-    red[(sg * (RT * 8u) + r) * 8u + fn] = acc[rt][0];
-    red[(sg * (RT * 8u) + r) * 8u + fn + 1u] = acc[rt][1];
+    red[(sg * (RT * 8u) + r) * 8u + fn] = acc[rt][0][0];
+    red[(sg * (RT * 8u) + r) * 8u + fn + 1u] = acc[rt][0][1];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < RT * 32u) {
@@ -310,7 +322,7 @@ template <uint RT>
   }
 }
 
-// Bit-equal MMA (KC=8, 8 SGs = 256T, NT=16 cols/TG, 9 KiB bank-free TGSM) matching g8 bit-for-bit.
+// Bit-equal MMA (KC=8, 8 SGs = 256T, NT=16 cols/TG, 9 KiB read-bank-free TGSM) matching g8.
 template <uint RT>
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dense_mx_m8_c16(
     const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]],
@@ -373,27 +385,7 @@ template <uint RT>
           simdgroup_multiply_accumulate(p[rt][1], xa, wb1, p[rt][1]);
         }
       }
-      const bool fast = simd_all(sc_b <= 240u);
-      _Pragma("clang loop unroll(full)")
-      for (uint j = 0u; j < 2u; ++j) {
-        const uchar s0 = uchar(simd_shuffle(uint(sc_b), 8u * j + fn));
-        const uchar s1 = uchar(simd_shuffle(uint(sc_b), 8u * j + fn + 1u));
-        if (fast) {
-          const float f0 = as_type<float>((uint(s0) + 14u) << 23u);
-          const float f1 = as_type<float>((uint(s1) + 14u) << 23u);
-          _Pragma("clang loop unroll(full)")
-          for (uint rt = 0u; rt < RT; ++rt) {
-            acc[rt][j][0] = fma(p[rt][j].thread_elements()[0], f0, acc[rt][j][0]);
-            acc[rt][j][1] = fma(p[rt][j].thread_elements()[1], f1, acc[rt][j][1]);
-          }
-        } else {
-          _Pragma("clang loop unroll(full)")
-          for (uint rt = 0u; rt < RT; ++rt) {
-            acc[rt][j][0] = dmx_scaled_fma(p[rt][j].thread_elements()[0], s0, acc[rt][j][0]);
-            acc[rt][j][1] = dmx_scaled_fma(p[rt][j].thread_elements()[1], s1, acc[rt][j][1]);
-          }
-        }
-      }
+      dmx_mma_scale_acc<RT, 2>(acc, p, sc_b, fn);
       if (gn < G) simdgroup_barrier(mem_flags::mem_threadgroup);
       q = qn;
       sc_b = sc_bn;
@@ -421,7 +413,7 @@ template <uint RT>
   }
 }
 
-// Bit-equal MMA (KC=8, 8 SGs = 256T, NT=32 cols/TG, 10 KiB bank-free TGSM, uint4 W) for wide-N wo_a/wq_b.
+// Bit-equal MMA (KC=8, 8 SGs = 256T, NT=32 cols/TG, 10 KiB read-bank-free TGSM, uint4 W) for wide-N wo_a/wq_b.
 template <uint RT>
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_dense_mx_m8_c32(
     const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]],
@@ -486,27 +478,7 @@ template <uint RT>
         }
         if (h == 0u || gn < G) simdgroup_barrier(mem_flags::mem_threadgroup);
       }
-      const bool fast = simd_all(sc_b <= 240u);
-      _Pragma("clang loop unroll(full)")
-      for (uint j = 0u; j < 4u; ++j) {
-        const uchar s0 = uchar(simd_shuffle(uint(sc_b), 8u * j + fn));
-        const uchar s1 = uchar(simd_shuffle(uint(sc_b), 8u * j + fn + 1u));
-        if (fast) {
-          const float f0 = as_type<float>((uint(s0) + 14u) << 23u);
-          const float f1 = as_type<float>((uint(s1) + 14u) << 23u);
-          _Pragma("clang loop unroll(full)")
-          for (uint rt = 0u; rt < RT; ++rt) {
-            acc[rt][j][0] = fma(p[rt][j].thread_elements()[0], f0, acc[rt][j][0]);
-            acc[rt][j][1] = fma(p[rt][j].thread_elements()[1], f1, acc[rt][j][1]);
-          }
-        } else {
-          _Pragma("clang loop unroll(full)")
-          for (uint rt = 0u; rt < RT; ++rt) {
-            acc[rt][j][0] = dmx_scaled_fma(p[rt][j].thread_elements()[0], s0, acc[rt][j][0]);
-            acc[rt][j][1] = dmx_scaled_fma(p[rt][j].thread_elements()[1], s1, acc[rt][j][1]);
-          }
-        }
-      }
+      dmx_mma_scale_acc<RT, 4>(acc, p, sc_b, fn);
       q = qn;
       sc_b = sc_bn;
     }

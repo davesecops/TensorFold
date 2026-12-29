@@ -55,11 +55,7 @@ pub const Dispatch = struct {
 };
 
 /// Select row-invariant KC (8 or 16) and regime kernel (GEMV for 1..4 rows when X is 16B-aligned, MMA otherwise).
-pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32) !Dispatch {
-    return planDispatchAligned(rows, k, n, groups, true);
-}
-
-pub fn planDispatchAligned(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Dispatch {
+pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Dispatch {
     if (groups == 0 or groups > 65535 or rows == 0 or rows > 16 or n == 0 or n % 32 != 0 or k == 0 or k % 32 != 0)
         return error.BadDenseMxShape;
     _ = try std.math.mul(u32, try std.math.mul(u32, k, n), groups);
@@ -122,12 +118,12 @@ pub fn PipelinesOf(comptime M: type) type {
 
         /// For grouped wo_a the scales start after *all* groups' codes.
         pub fn encode(p: @This(), e: M.ComputeEncoder, x: BufRef, view: BufRef, y: BufRef, rows: u32, k: u32, n: u32, groups: u32) !void {
-            const plan = try planDispatchAligned(rows, k, n, groups, (x.off % 16) == 0);
+            const plan = try planDispatch(rows, k, n, groups, (x.off % 16) == 0);
             const count = try std.math.mul(u32, try std.math.mul(u32, k, n), groups);
             try shape.span(x.off, x.buf.length(), @as(usize, groups) * rows * k * 2, 4);
             try shape.span(view.off, view.buf.length(), @as(usize, count / 32) * 17, 16);
             try shape.span(y.off, y.buf.length(), @as(usize, groups) * rows * n * 2, 4);
-            e.setPipeline(p.pipes[@intFromEnum(plan.kernel)]);
+            e.setPipeline(p.pipes[@backingInt(plan.kernel)]);
             e.setBuffer(x.buf, x.off, 0);
             e.setBuffer(view.buf, view.off, 1);
             e.setBuffer(view.buf, view.off + count / 2, 2);

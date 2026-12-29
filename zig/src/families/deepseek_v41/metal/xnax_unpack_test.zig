@@ -215,25 +215,111 @@ test "xnax unpack: the kernel runs the shift-only lines, its fallback and nan pa
     try std.testing.expect(std.mem.indexOf(u8, dsrc, "const float2 p = xdec_fp4_pair((v >> (8u * b)) & 0xFFu);") != null);
 }
 
-fn evalXdecPlanes(w: u32) [8]u16 {
-    const even = ((w & 0x07070707) << 1) | ((w & 0x08080808) << 4);
-    const odd = ((w & 0x70707070) >> 3) | (w & 0x80808080);
-    const a = (even & 0x00ff00ff) << 8;
-    const b = (odd & 0x00ff00ff) << 8;
-    const c = even & 0xff00ff00;
-    const d = odd & 0xff00ff00;
-    return .{
-        @truncate(a),       @truncate(b),       @truncate(c),       @truncate(d),
-        @truncate(a >> 16), @truncate(b >> 16), @truncate(c >> 16), @truncate(d >> 16),
+const PlaneTerm = struct { mag: u32, mag_by: i8, sign: u32, sign_by: i8 };
+const PlaneOut = struct { odd: bool, mask: u32, shl: u5 };
+const XdecPlanes = struct { even: PlaneTerm, odd: PlaneTerm, out: [4]PlaneOut };
+
+fn parseXdecTerm(t: []const u8) !struct { mask: u32, by: i8 } {
+    const at = (std.mem.indexOf(u8, t, "w & 0x") orelse return error.BadUnpackLine) + 6;
+    const end = std.mem.indexOfScalarPos(u8, t, at, 'u') orelse return error.BadUnpackLine;
+    const mask = try std.fmt.parseInt(u32, t[at..end], 16);
+    const rest = t[end + 1 ..];
+    for ([_][]const u8{ ") << ", ") >> " }, [_]i8{ 1, -1 }) |op, sign| if (std.mem.startsWith(u8, rest, op)) {
+        const n = rest[op.len..];
+        const stop = std.mem.indexOfScalar(u8, n, 'u') orelse return error.BadUnpackLine;
+        return .{ .mask = mask, .by = sign * try std.fmt.parseInt(i8, n[0..stop], 10) };
     };
+    if (!std.mem.startsWith(u8, rest, ")")) return error.BadUnpackLine;
+    return .{ .mask = mask, .by = 0 };
 }
 
-test "xdec bit-plane unpack: all 16-bit patterns in either half of a word match xdec_fp4_pair bit for bit" {
+fn parseXdecPlanes(src: []const u8) !XdecPlanes {
+    const start = std.mem.indexOf(u8, src, "inline void xdec_planes(") orelse return error.BadUnpackLine;
+    const stop = std.mem.indexOfScalarPos(u8, src, start, '}') orelse return error.BadUnpackLine;
+    const body = src[start .. stop + 1];
+    var even_odd: [2]PlaneTerm = undefined;
+    for (&even_odd, [_][]const u8{ "const uint even", "const uint odd" }) |*dst, head| {
+        if (std.mem.count(u8, body, head) != 1) return error.BadUnpackLine;
+        const at = std.mem.indexOf(u8, body, head).? + head.len;
+        const eq = std.mem.indexOfPos(u8, body, at, "= ") orelse return error.BadUnpackLine;
+        const end = std.mem.indexOfScalarPos(u8, body, eq, ';') orelse return error.BadUnpackLine;
+        var parts = std.mem.splitSequence(u8, body[eq + 2 .. end], " | ");
+        const m = try parseXdecTerm(parts.next() orelse return error.BadUnpackLine);
+        const s = try parseXdecTerm(parts.next() orelse return error.BadUnpackLine);
+        if (parts.next() != null) return error.BadUnpackLine;
+        dst.* = .{ .mag = m.mask, .mag_by = m.by, .sign = s.mask, .sign_by = s.by };
+    }
+    var out: [4]PlaneOut = undefined;
+    for (&out, [_][]const u8{ "a = as_type<half2>(", "b = as_type<half2>(", "c = as_type<half2>(", "d = as_type<half2>(" }) |*dst, head| {
+        if (std.mem.count(u8, body, head) != 1) return error.BadUnpackLine;
+        const at = std.mem.indexOf(u8, body, head).? + head.len;
+        const end = std.mem.indexOfPos(u8, body, at, ");") orelse return error.BadUnpackLine;
+        const expr = body[at..end];
+        const is_odd = if (std.mem.indexOf(u8, expr, "odd") != null) true else if (std.mem.indexOf(u8, expr, "even") != null) false else return error.BadUnpackLine;
+        const mx = (std.mem.indexOf(u8, expr, "& 0x") orelse return error.BadUnpackLine) + 4;
+        const me = std.mem.indexOfScalarPos(u8, expr, mx, 'u') orelse return error.BadUnpackLine;
+        const mask = try std.fmt.parseInt(u32, expr[mx..me], 16);
+        var shl: u5 = 0;
+        if (std.mem.indexOf(u8, expr[me + 1 ..], "<< ")) |pos| {
+            const num = expr[me + 1 + pos + 3 ..];
+            const ne = std.mem.indexOfScalar(u8, num, 'u') orelse return error.BadUnpackLine;
+            shl = try std.fmt.parseInt(u5, num[0..ne], 10);
+        }
+        dst.* = .{ .odd = is_odd, .mask = mask, .shl = shl };
+    }
+    return .{ .even = even_odd[0], .odd = even_odd[1], .out = out };
+}
+
+fn evalXdecPlanes(w: u32, pl: XdecPlanes) [8]u16 {
+    const even = shifted(w & pl.even.mag, pl.even.mag_by) | shifted(w & pl.even.sign, pl.even.sign_by);
+    const odd = shifted(w & pl.odd.mag, pl.odd.mag_by) | shifted(w & pl.odd.sign, pl.odd.sign_by);
+    var out: [8]u16 = undefined;
+    for (pl.out, 0..) |ex, i| {
+        const h = ((if (ex.odd) odd else even) & ex.mask) << ex.shl;
+        out[i] = @truncate(h);
+        out[4 + i] = @truncate(h >> 16);
+    }
+    return out;
+}
+
+fn xdecFirstMismatch(pl: XdecPlanes) ?Case {
+    for (0..256) |s| for (0..16) |n| for (0..16) |p| {
+        const c: Case = .{ .scode = @intCast(s), .nibble = @intCast(n), .pos = @intCast(p) };
+        const raw = planted(c.nibble, c.pos);
+        for (raw) |v| if (!std.mem.eql(u16, &halves(v, null), &evalXdecPlanes(v, pl))) return c;
+        if (c.scode <= 240) {
+            const sc: f32 = @bitCast((@as(u32, c.scode) + 14) << 23);
+            for (raw) |v| for (halves(v, null), evalXdecPlanes(v, pl)) |h0, h1| {
+                if (bf16(widen(h0) * sc) != bf16(widen(h1) * sc)) return c;
+            };
+        }
+    };
+    return null;
+}
+
+test "xdec bit-plane unpack: parsed source matches xdec_fp4_pair across all patterns, scales, and negative controls" {
+    const pl = try parseXdecPlanes(sources.dsv41.xdec);
+    try std.testing.expectEqual(@as(?Case, null), xdecFirstMismatch(pl));
     for (0..1 << 16) |i| {
         const u: u32 = @intCast(i);
         for ([_]u32{ u | ((u ^ 0x5A3C) << 16), (u << 16) | (u ^ 0xC3A5) }) |v|
-            try std.testing.expectEqualSlices(u16, &halves(v, null), &evalXdecPlanes(v));
+            try std.testing.expectEqualSlices(u16, &halves(v, null), &evalXdecPlanes(v, pl));
     }
+    for ([_]i8{ -1, 1 }) |d| {
+        var bad = pl;
+        bad.even.mag_by += d;
+        try std.testing.expect(xdecFirstMismatch(bad) != null);
+        bad = pl;
+        bad.odd.mag_by += d;
+        try std.testing.expect(xdecFirstMismatch(bad) != null);
+        bad = pl;
+        bad.even.sign_by += d;
+        try std.testing.expect(xdecFirstMismatch(bad) != null);
+    }
+    var swapped = pl;
+    std.mem.swap(PlaneOut, &swapped.out[1], &swapped.out[2]);
+    try std.testing.expect(xdecFirstMismatch(swapped) != null);
+    try std.testing.expectError(error.BadUnpackLine, parseXdecPlanes("inline void xdec_planes(uint w) {}"));
 }
 
 test "xnax unpack: all 16 nibbles at all 16 positions and all 256 scale codes give the same f16 and bf16 bits" {

@@ -1,12 +1,16 @@
-//! CPU-only bit-exact E2M1 bit-plane, E8M0 scale, STRIPE8 layout, dot-product parity, and dispatch tests.
+//! CPU-only bit-exact E2M1 bit-plane, E8M0 scale, STRIPE8 layout, and dot-product parity tests.
 const std = @import("std");
 const sources = @import("kernel_sources");
 const dmx = @import("dense_mxfp4.zig");
 const named = @import("dsv41").named_mxfp4;
 
+test {
+    _ = @import("dense_mxfp4_dispatch_test.zig");
+}
+
 /// Independent OCP MXFP4 E2M1 lookup table (codes 0..15, code 8 = -0.0).
 const e2m1_ref = [16]f64{
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 };
 
@@ -122,17 +126,54 @@ fn bf16Widen(v: u16) f32 {
     return @bitCast(@as(u32, v) << 16);
 }
 
-fn scaledFma(p: f32, e: u8, acc: f32) f32 {
-    if (e <= 240) {
-        const sc: f32 = @bitCast((@as(u32, e) + 14) << 23);
+const ScaleSpec = struct { max_fast: u8, fold_exp: u8, nan_code: u8 };
+
+fn parseUintAfter(src: []const u8, needle: []const u8) !u8 {
+    const at = (std.mem.indexOf(u8, src, needle) orelse return error.BadScaleLine) + needle.len;
+    const end = std.mem.indexOfScalarPos(u8, src, at, 'u') orelse return error.BadScaleLine;
+    return try std.fmt.parseInt(u8, src[at..end], 10);
+}
+
+fn parseKernelScale(src: []const u8) !ScaleSpec {
+    const start = std.mem.indexOf(u8, src, "inline float dmx_scaled_fma(") orelse return error.BadScaleLine;
+    const stop = std.mem.indexOfScalarPos(u8, src, start, '}') orelse return error.BadScaleLine;
+    const body = src[start .. stop + 1];
+    if (std.mem.indexOf(u8, body, "16384.0f") == null) return error.BadScaleLine;
+    return .{
+        .max_fast = try parseUintAfter(body, "if (e <= "),
+        .fold_exp = try parseUintAfter(body, "(uint(e) + "),
+        .nan_code = try parseUintAfter(body, "if (e == "),
+    };
+}
+
+fn scaledFmaWith(p: f32, e: u8, acc: f32, spec: ScaleSpec) f32 {
+    if (e <= spec.max_fast) {
+        const sc: f32 = @bitCast((@as(u32, e) + spec.fold_exp) << 23);
         return @mulAdd(f32, p, sc, acc);
     }
-    if (e == 255) return std.math.nan(f32);
+    if (e == spec.nan_code) return std.math.nan(f32);
     const d: i32 = @as(i32, e) - 127;
     const d1 = @divTrunc(d, 2);
     const f1: f32 = 16384.0 * @as(f32, @bitCast(@as(u32, @intCast(d1 + 127)) << 23));
     const f2: f32 = @bitCast(@as(u32, @intCast(d - d1 + 127)) << 23);
     return @mulAdd(f32, p * f1, f2, acc);
+}
+
+fn firstScaleMismatch(pl: Planes, spec: ScaleSpec) ?u16 {
+    for (0..16) |nibble| {
+        const h_bits = evalPlanes(@intCast(nibble), pl)[0];
+        const h_f32: f32 = @floatCast(@as(f16, @bitCast(h_bits)));
+        for (0..255) |sc_i| {
+            const sc: u8 = @intCast(sc_i);
+            const want: f32 = @floatCast(std.math.scalbn(e2m1_ref[nibble], @as(i32, sc) - 127));
+            const got = scaledFmaWith(h_f32, sc, if (nibble == 8) -0.0 else 0.0, spec);
+            if (@as(u32, @bitCast(want)) != @as(u32, @bitCast(got))) return @intCast((sc_i << 4) | nibble);
+            if ((nibble == 0 or nibble == 8) and @as(u32, @bitCast(scaledFmaWith(h_f32, sc, 0.0, spec))) != 0)
+                return @intCast((sc_i << 4) | nibble);
+        }
+        if (!std.math.isNan(scaledFmaWith(h_f32, 255, 0.0, spec))) return 0xFFFF;
+    }
+    return null;
 }
 
 fn firstPlaneMismatch(pl: Planes) ?u32 {
@@ -172,6 +213,7 @@ fn runStripe8Model(
     const w_buf = packed_buf[0..w_bytes];
     const s_buf = packed_buf[w_bytes..];
     const pl = parseKernelPlanes(sources.dsv41.dense_mxfp4) catch unreachable;
+    const sc_spec = parseKernelScale(sources.dsv41.dense_mxfp4) catch unreachable;
     for (0..groups) |gz| {
         for (0..rows) |r| {
             for (0..n_tiles) |n8| {
@@ -198,7 +240,7 @@ fn runStripe8Model(
                                     p = @mulAdd(f32, xv, wv, p);
                                 }
                             }
-                            acc = scaledFma(p, sc, acc);
+                            acc = scaledFmaWith(p, sc, acc, sc_spec);
                         }
                         chains[c] = acc;
                     }
@@ -209,7 +251,7 @@ fn runStripe8Model(
                         (((chains[0] + chains[1]) + (chains[2] + chains[3])) +
                             ((chains[4] + chains[5]) + (chains[6] + chains[7]))) +
                             (((chains[8] + chains[9]) + (chains[10] + chains[11])) +
-                            ((chains[12] + chains[13]) + (chains[14] + chains[15])));
+                                ((chains[12] + chains[13]) + (chains[14] + chains[15])));
                     out_bf16[(gz * rows + r) * n + n8 * 8 + sub] = bf16Round(sum);
                 }
             }
@@ -229,7 +271,9 @@ test "dense_mxfp4 source: register-only bit-plane unpack with zero LUT, zero mag
 
 test "dense_mxfp4 unpack: all 256 byte pairs, signed zeros, and all E8M0 scales 0..255 are bit-exact" {
     const pl = try parseKernelPlanes(sources.dsv41.dense_mxfp4);
+    const sc_spec = try parseKernelScale(sources.dsv41.dense_mxfp4);
     try std.testing.expectEqual(@as(?u32, null), firstPlaneMismatch(pl));
+    try std.testing.expectEqual(@as(?u16, null), firstScaleMismatch(pl, sc_spec));
 
     // Check every E2M1 code 0..15 against independent OCP table at every E8M0 scale 0..254 and NaN at 255.
     for (0..16) |nibble| {
@@ -248,28 +292,12 @@ test "dense_mxfp4 unpack: all 256 byte pairs, signed zeros, and all E8M0 scales 
         // Unscaled (x 2^14) value must match OCP E2M1 reference bit-for-bit, including -0.0.
         const want_unscaled: f32 = @floatCast(e2m1_ref[nibble]);
         try std.testing.expectEqual(@as(u32, @bitCast(want_unscaled)), @as(u32, @bitCast(h_f32 * 16384.0)));
-        for (0..255) |sc_i| {
-            const sc: u8 = @intCast(sc_i);
-            const exp_val = std.math.scalbn(e2m1_ref[nibble], @as(i32, sc) - 127);
-            const want: f32 = @floatCast(exp_val);
-            if (nibble == 0 or nibble == 8) {
-                // With acc=-0.0, IEEE-754 fma(x, +scale, -0.0) preserves the sign of x (proving -0.0 and no 0*Inf NaN).
-                const got_signed = scaledFma(h_f32, sc, if (nibble == 8) -0.0 else 0.0);
-                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got_signed)));
-                // With acc=+0.0, both +0.0 and -0.0 stay finite +0.0 (never NaN at extreme scales 241..254).
-                const got_pos = scaledFma(h_f32, sc, 0.0);
-                try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(got_pos)));
-            } else {
-                const got = scaledFma(h_f32, sc, 0.0);
-                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
-            }
-        }
-        try std.testing.expect(std.math.isNan(scaledFma(h_f32, 255, 0.0)));
     }
 }
 
-test "dense_mxfp4 unpack negative controls: planted shift, mask, or plane swaps must fail" {
+test "dense_mxfp4 unpack negative controls: planted shift, mask, plane swap, or scale fold fault must fail" {
     const pl = try parseKernelPlanes(sources.dsv41.dense_mxfp4);
+    const sc_spec = try parseKernelScale(sources.dsv41.dense_mxfp4);
     for ([_]i8{ -1, 1 }) |delta| {
         var bad = pl;
         bad.even.mag_by += delta;
@@ -288,15 +316,25 @@ test "dense_mxfp4 unpack negative controls: planted shift, mask, or plane swaps 
     narrow.odd.mag &= 0x30303030;
     try std.testing.expect(firstPlaneMismatch(narrow) != null);
     try std.testing.expectError(error.BadUnpackLine, parseKernelPlanes("inline void dmx_fp4_planes4(uint w) {}"));
+
+    // Scale negative controls: wrong fold exponent or fast-path cap past 240 (0*Inf NaN at e=241) must fail.
+    for ([_]ScaleSpec{
+        .{ .max_fast = sc_spec.max_fast, .fold_exp = sc_spec.fold_exp - 1, .nan_code = sc_spec.nan_code },
+        .{ .max_fast = sc_spec.max_fast, .fold_exp = sc_spec.fold_exp + 1, .nan_code = sc_spec.nan_code },
+        .{ .max_fast = 241, .fold_exp = sc_spec.fold_exp, .nan_code = sc_spec.nan_code },
+    }) |bad_sc| {
+        try std.testing.expect(firstScaleMismatch(pl, bad_sc) != null);
+    }
+    try std.testing.expectError(error.BadScaleLine, parseKernelScale("inline float dmx_scaled_fma() {}"));
 }
 
 test "dense_mxfp4 STRIPE8 pack and dot-product parity: r=1..16 GEMV == MMA == CPU ref across groups and KCs" {
     const a = std.testing.allocator;
     const cases = [_]struct { k: u32, n: u32, groups: u32, kc: u32 }{
         .{ .k = 32, .n = 32, .groups = 1, .kc = 8 }, // G=1 < 8 tail edge
-        .{ .k = 256, .n = 64, .groups = 1, .kc = 8 }, // standard KC=8
+        .{ .k = 288, .n = 64, .groups = 1, .kc = 8 }, // G=9 (G % 8 != 0)
         .{ .k = 128, .n = 64, .groups = 4, .kc = 8 }, // grouped wo_a layout
-        .{ .k = 2048, .n = 64, .groups = 1, .kc = 16 }, // wide-K small-N KC=16 (wkv/wq_a regime)
+        .{ .k = 2080, .n = 64, .groups = 1, .kc = 16 }, // G=65 (G % 16 != 0, wkv/wq_a KC=16 regime)
     };
     const grid = [_]u8{ 0, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c };
     for (cases, 0..) |tc, ci| {
@@ -350,11 +388,24 @@ test "dense_mxfp4 STRIPE8 pack and dot-product parity: r=1..16 GEMV == MMA == CP
         defer a.free(gemv_out);
         const mma_out = try a.alloc(u16, ref_out.len);
         defer a.free(mma_out);
-        runStripe8Model(x, packed_bytes, rows, tc.k, tc.n, tc.groups, tc.kc, false, gemv_out);
-        runStripe8Model(x, packed_bytes, rows, tc.k, tc.n, tc.groups, tc.kc, true, mma_out);
-        // Bit-exact invariance between GEMV and MMA paths, and exact match vs independent CPU reference.
-        try std.testing.expectEqualSlices(u16, gemv_out, mma_out);
-        for (gemv_out, ref_out) |got, want| try std.testing.expectEqual(bf16Widen(want), bf16Widen(got));
+        // Verify row-count invariance across representative GEMV (1,4) and MMA (5,8,9) row slices.
+        for ([_]u32{ 1, 4, 5, 8, 9 }) |r_slice| {
+            const x_sub = try a.alloc(u16, @as(usize, tc.groups) * r_slice * tc.k);
+            defer a.free(x_sub);
+            for (0..tc.groups) |gz| {
+                const src = x[gz * rows * tc.k ..][0 .. r_slice * tc.k];
+                @memcpy(x_sub[gz * r_slice * tc.k ..][0 .. r_slice * tc.k], src);
+            }
+            const sub_len = @as(usize, tc.groups) * r_slice * tc.n;
+            runStripe8Model(x_sub, packed_bytes, r_slice, tc.k, tc.n, tc.groups, tc.kc, false, gemv_out[0..sub_len]);
+            runStripe8Model(x_sub, packed_bytes, r_slice, tc.k, tc.n, tc.groups, tc.kc, true, mma_out[0..sub_len]);
+            try std.testing.expectEqualSlices(u16, gemv_out[0..sub_len], mma_out[0..sub_len]);
+            for (0..tc.groups) |gz| for (0..r_slice) |r| {
+                const got_row = gemv_out[(gz * r_slice + r) * tc.n ..][0..tc.n];
+                const want_row = ref_out[(gz * rows + r) * tc.n ..][0..tc.n];
+                for (got_row, want_row) |got, want| try std.testing.expectEqual(bf16Widen(want), bf16Widen(got));
+            };
+        }
 
         // Negative controls: corrupting a non-zero scale byte or weight nibble must break parity.
         const last_s = packed_bytes.len - 1;
@@ -367,39 +418,6 @@ test "dense_mxfp4 STRIPE8 pack and dot-product parity: r=1..16 GEMV == MMA == CP
         runStripe8Model(x, packed_bytes, rows, tc.k, tc.n, tc.groups, tc.kc, true, mma_out);
         try std.testing.expect(!std.mem.eql(u16, mma_out, ref_out));
     }
-}
-
-test "dense_mxfp4 dispatch geometry: KC is row-invariant across 1..16 and covers all DeepSeek-V4.1 matrices" {
-    const shapes = [_]struct { k: u32, n: u32, g: u32, want_kc: u32, want_mma: dmx.Kernel }{
-        .{ .k = 5120, .n = 512, .g = 1, .want_kc = 16, .want_mma = .m16_c8_r8 }, // wkv
-        .{ .k = 5120, .n = 1280, .g = 1, .want_kc = 16, .want_mma = .m16_c8_r8 }, // wq_a
-        .{ .k = 5120, .n = 2304, .g = 1, .want_kc = 8, .want_mma = .m8_c16_r8 }, // shared.w1/w3
-        .{ .k = 2304, .n = 5120, .g = 1, .want_kc = 8, .want_mma = .m8_c16_r8 }, // shared.w2
-        .{ .k = 8192, .n = 5120, .g = 1, .want_kc = 8, .want_mma = .m8_c16_r8 }, // wo_b
-        .{ .k = 4096, .n = 1024, .g = 8, .want_kc = 8, .want_mma = .m8_c32_r8 }, // wo_a
-        .{ .k = 1280, .n = 32768, .g = 1, .want_kc = 8, .want_mma = .m8_c32_r8 }, // wq_b
-        .{ .k = 6144, .n = 25600, .g = 1, .want_kc = 8, .want_mma = .m8_c32_r8 }, // engram.wkv
-    };
-    for (shapes) |s| {
-        const d1 = try dmx.planDispatch(1, s.k, s.n, s.g);
-        try std.testing.expectEqual(s.want_kc, d1.kc);
-        try std.testing.expectEqual(@as(u32, s.g), d1.grid_z);
-        for (1..17) |r| {
-            const dr = try dmx.planDispatch(@intCast(r), s.k, s.n, s.g);
-            // Canonical K-chain count must never depend on row count (guarantees r=1 == r=8 invariance).
-            try std.testing.expectEqual(s.want_kc, dr.kc);
-            try std.testing.expectEqual(@as(u32, s.g), dr.grid_z);
-            try std.testing.expect(dr.grid_x > 0 and dr.grid_y == 1 and dr.threads >= 64 and dr.threads <= 512);
-        }
-        const d8 = try dmx.planDispatch(8, s.k, s.n, s.g);
-        try std.testing.expectEqual(s.want_mma, d8.kernel);
-    }
-    try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(0, 5120, 512, 1));
-    try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(17, 5120, 512, 1));
-    try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 5120, 16, 1));
-    try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 16, 512, 1));
-    try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 5120, 512, 0));
-    try std.testing.expectError(error.Overflow, dmx.bytes(std.math.maxInt(u32) - 31, 64));
 }
 
 test "dense_mxfp4 packRaw refuses invalid FP8 codes and out-of-range scales on non-zero blocks" {
@@ -417,153 +435,4 @@ test "dense_mxfp4 packRaw refuses invalid FP8 codes and out-of-range scales on n
     ws[0] = 10; // out of normal range on non-zero block
     try std.testing.expectError(error.BadDenseMxScale, dmx.packRaw(a, &wc, &ws, 32, 32, &dst));
     try std.testing.expectError(error.BadDenseMxSize, dmx.packRaw(a, &wc, &ws, 32, 32, dst[0..16]));
-}
-
-const FakeMetal = struct {
-    pub const Device = struct {};
-    pub const Buffer = struct {
-        id: usize,
-        len: usize,
-        pub fn length(b: Buffer) usize {
-            return b.len;
-        }
-    };
-    pub const Size = struct {
-        width: usize,
-        height: usize = 1,
-        depth: usize = 1,
-        pub fn of(w: usize, h: usize, d: usize) Size {
-            return .{ .width = w, .height = h, .depth = d };
-        }
-    };
-    pub const CompileOptions = struct {
-        pub fn mlx() CompileOptions {
-            return .{};
-        }
-    };
-    pub const Record = struct {
-        pipeline: []const u8,
-        buffers: [4]usize,
-        args: [4]u32,
-        groups: Size,
-        threads: Size,
-    };
-
-    pub var live_libs: usize = 0;
-    pub var live_pipes: usize = 0;
-    pub var fail_lib: bool = false;
-    pub var fail_pipe_at: ?usize = null;
-    pub var pipe_attempts: usize = 0;
-    pub var last: Record = undefined;
-    pub var dispatches: usize = 0;
-
-    pub fn reset() void {
-        live_libs = 0;
-        live_pipes = 0;
-        fail_lib = false;
-        fail_pipe_at = null;
-        pipe_attempts = 0;
-        dispatches = 0;
-    }
-
-    pub const Library = struct {
-        pub fn fromSource(_: Device, _: []const u8, _: CompileOptions) !Library {
-            if (fail_lib) return error.LibraryBuildFailed;
-            live_libs += 1;
-            return .{};
-        }
-        pub fn deinit(_: Library) void {
-            live_libs -= 1;
-        }
-    };
-
-    pub const Pipeline = struct {
-        name: []const u8,
-        pub fn init(_: Device, _: Library, name: []const u8, _: bool) !Pipeline {
-            const idx = pipe_attempts;
-            pipe_attempts += 1;
-            if (fail_pipe_at) |at| if (idx == at) return error.PipelineInitFailed;
-            live_pipes += 1;
-            return .{ .name = name };
-        }
-        pub fn deinit(_: Pipeline) void {
-            live_pipes -= 1;
-        }
-    };
-
-    pub const ComputeEncoder = struct {
-        pub fn setPipeline(_: ComputeEncoder, p: Pipeline) void {
-            last.pipeline = p.name;
-        }
-        pub fn setBuffer(_: ComputeEncoder, b: Buffer, off: usize, index: usize) void {
-            last.buffers[index] = b.id + off;
-        }
-        pub fn setValue(_: ComputeEncoder, val: [4]u32, index: usize) void {
-            std.debug.assert(index == 4);
-            last.args = val;
-        }
-        pub fn dispatchGroups(_: ComputeEncoder, groups: Size, threads: Size) void {
-            last.groups = groups;
-            last.threads = threads;
-            dispatches += 1;
-        }
-    };
-};
-
-test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on load failure and encodes exact buffers" {
-    const FakePipes = dmx.PipelinesOf(FakeMetal);
-
-    // Inject library build failure: zero leaks.
-    FakeMetal.reset();
-    FakeMetal.fail_lib = true;
-    try std.testing.expectError(error.LibraryBuildFailed, FakePipes.load(.{}));
-    try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
-    try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
-
-    // Inject failure at every pipeline slot 0..13: every previously built pipeline must unwind to 0.
-    const total_pipes = @typeInfo(dmx.Kernel).@"enum".field_names.len;
-    for (0..total_pipes) |fail_idx| {
-        FakeMetal.reset();
-        FakeMetal.fail_pipe_at = fail_idx;
-        try std.testing.expectError(error.PipelineInitFailed, FakePipes.load(.{}));
-        try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
-        try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
-    }
-
-    // Clean retry succeeds and encodes grouped wo_a (k=4096, n=1024, g=8) at r=1 (GEMV) and r=8 (MMA).
-    FakeMetal.reset();
-    const pipes = try FakePipes.load(.{});
-    try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
-    try std.testing.expectEqual(total_pipes, FakeMetal.live_pipes);
-
-    const k: u32 = 4096;
-    const n: u32 = 1024;
-    const g: u32 = 8;
-    const view_bytes = try dmx.bytes(k, n * g);
-    const x_buf: FakeMetal.Buffer = .{ .id = 0x100000, .len = 16 * g * k * 2 + 64 };
-    const v_buf: FakeMetal.Buffer = .{ .id = 0x200000, .len = view_bytes + 256 };
-    const y_buf: FakeMetal.Buffer = .{ .id = 0x300000, .len = 16 * g * n * 2 + 64 };
-
-    try pipes.encode(.{}, .{ .buf = x_buf, .off = 16 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 1, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_g8_r1", FakeMetal.last.pipeline);
-    try std.testing.expectEqual(@as(usize, x_buf.id + 16), FakeMetal.last.buffers[0]);
-    try std.testing.expectEqual(@as(usize, v_buf.id + 256), FakeMetal.last.buffers[1]);
-    try std.testing.expectEqual(@as(usize, v_buf.id + 256 + (@as(usize, k) * n * g) / 2), FakeMetal.last.buffers[2]);
-    try std.testing.expectEqual(@as(usize, y_buf.id + 12), FakeMetal.last.buffers[3]);
-    try std.testing.expectEqual([4]u32{ k, n, 1, 0 }, FakeMetal.last.args);
-    try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
-    try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 1), FakeMetal.last.threads);
-
-    // 4-byte-only aligned X offset safely routes to bit-equal MMA without violating uint4 alignment.
-    try pipes.encode(.{}, .{ .buf = x_buf, .off = 4 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 1, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m8_c32_r8", FakeMetal.last.pipeline);
-    try std.testing.expectEqual(@as(usize, x_buf.id + 4), FakeMetal.last.buffers[0]);
-
-    try pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 8, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m8_c32_r8", FakeMetal.last.pipeline);
-    try std.testing.expectEqual(FakeMetal.Size.of(32, 1, 8), FakeMetal.last.groups);
-    try std.testing.expectEqual(FakeMetal.Size.of(256, 1, 1), FakeMetal.last.threads);
-
-    pipes.deinit();
-    try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
 }
