@@ -59,6 +59,8 @@ pub const Pipes = struct {
     gate_up: x3.gate_up.Pipelines,
     experts: xe.Pipelines,
     fast: ?x3_fast.Pipelines = null,
+    /// Apple9 (non-NAX) h5 MCG fast routed MoE MMA + fused rotations/epilogues.
+    a9_h5_moe: ?xe.A9H5Pipelines = null,
     tensorops: ?x3_to.Pipelines = null,
     tensorops_moe: ?x3_to_moe.Pipelines = null,
     ozaki: ?x3_oz.Pipelines = null,
@@ -97,6 +99,11 @@ pub const Pipes = struct {
         else
             null;
         errdefer if (fp) |*q| q.deinit();
+        var a9_h5: ?xe.A9H5Pipelines = if (opts.fast_moe and opts.apple9_fast and !device.tensorUnits())
+            try xe.A9H5Pipelines.load(device)
+        else
+            null;
+        errdefer if (a9_h5) |*q| q.deinit();
         var to: ?x3_to.Pipelines = if (opts.prefill_tensorops != .off and device.tensorUnits())
             try x3_to.Pipelines.loadWith(device, opts.prefill_tensorops)
         else
@@ -132,14 +139,15 @@ pub const Pipes = struct {
         errdefer if (fd) |*q| q.deinit();
         const xl: ?exact_dense.Lane = if (opts.exact) try exact_dense.Lane.load(device, &rows) else null;
         if (opts.apple9_fast and !device.tensorUnits())
-            std.log.info("dsv41 metal: EXL3 Apple9 fast path active (register MMA + FMA fallback + grouped SGMM MoE)", .{});
-        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .ozaki = oz, .ozaki_moe = ozm, .fast_decode = fd, .exact = xl, .apple9_fast = opts.apple9_fast and !device.tensorUnits() };
+            std.log.info("dsv41 metal: EXL3 Apple9 fast path active (register MMA + h5 MCG MoE MMA + FMA fallback + grouped SGMM MoE)", .{});
+        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .a9_h5_moe = a9_h5, .tensorops = to, .tensorops_moe = tom, .ozaki = oz, .ozaki_moe = ozm, .fast_decode = fd, .exact = xl, .apple9_fast = opts.apple9_fast and !device.tensorUnits() };
     }
 
     pub fn deinit(p: *Pipes) void {
         if (p.exact) |*l| l.deinit();
         if (p.ozaki_moe) |*q| q.deinit();
         if (p.ozaki) |*q| q.deinit();
+        if (p.a9_h5_moe) |*q| q.deinit();
         if (p.fast) |*fp| fp.deinit();
         if (p.tensorops_moe) |*tp| tp.deinit();
         if (p.tensorops) |*tp| tp.deinit();

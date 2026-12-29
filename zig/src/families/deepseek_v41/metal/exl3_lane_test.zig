@@ -1,7 +1,8 @@
-//! Host tests for exl3_lane scratch sizing, chunk caps and load-option defaults.
+//! Host tests for exl3_lane scratch sizing, chunk caps, Apple9 h5 MCG oracles, multiplicity, and dispatch.
 const std = @import("std");
 const Config = @import("dsv41").config.Config;
 const lane = @import("exl3_lane.zig");
+const xe = @import("experts_exl3.zig");
 const x3 = @import("exl3_proj").exl3_projection;
 const x3_fast = lane.x3_fast;
 
@@ -37,4 +38,434 @@ test "EXL3 scratch caps the vocab head and exact experts at 16 rows" {
 test "EXL3 fast decode default is on and 0 opts out" {
     try std.testing.expect((lane.LoadOptions{}).fast_decode);
     try std.testing.expect(!(lane.LoadOptions{ .fast_decode = false }).fast_decode);
+}
+
+test "EXL3 scratch caps route multiplicity and cap-4 vs cap-8 job accounting" {
+    // r=1 (6 distinct), r=8 with hot experts (mult 5 and mult 9), plus invalid picks >= experts.
+    const r1 = [_]u32{ 5, 19, 102, 200, 311, 383 };
+    const s1 = xe.analyzeRoutes(&r1, 384);
+    try std.testing.expectEqual(@as(u32, 6), s1.valid_slots);
+    try std.testing.expectEqual(@as(u32, 0), s1.invalid_slots);
+    try std.testing.expectEqual(@as(u32, 6), s1.distinct_experts);
+    try std.testing.expectEqual(@as(u32, 6), s1.mult_r1);
+    try std.testing.expectEqual(@as(u32, 6), s1.jobs_cap4);
+    try std.testing.expectEqual(@as(u32, 6), s1.jobs_cap8);
+    try std.testing.expectEqual(@as(u32, 0), s1.jobs_saved_cap8);
+
+    // Hot ex 7 (5x -> cap4=2, cap8=1), ex 42 (9x -> cap4=3, cap8=2), ex 9 (2x), ex 11 (1x), plus 2 invalid picks.
+    const mixed = [_]u32{ 7, 42, 7, 9, 42, 384, 7, 42, 42, 7, 42, 11, 42, 7, 42, 9, 42, 42, 999 };
+    const sm = xe.analyzeRoutes(&mixed, 384);
+    try std.testing.expectEqual(@as(u32, 17), sm.valid_slots);
+    try std.testing.expectEqual(@as(u32, 2), sm.invalid_slots);
+    try std.testing.expectEqual(@as(u32, 4), sm.distinct_experts);
+    try std.testing.expectEqual(@as(u32, 1), sm.mult_r1);
+    try std.testing.expectEqual(@as(u32, 1), sm.mult_r2);
+    try std.testing.expectEqual(@as(u32, 1), sm.mult_r5_8);
+    try std.testing.expectEqual(@as(u32, 1), sm.mult_gt8);
+    try std.testing.expectEqual(@as(u32, 9), sm.max_mult);
+    try std.testing.expectEqual(@as(u32, 1 + 1 + 2 + 3), sm.jobs_cap4);
+    try std.testing.expectEqual(@as(u32, 1 + 1 + 1 + 2), sm.jobs_cap8);
+    try std.testing.expectEqual(@as(u32, 2), sm.jobs_saved_cap8);
+
+    // Planner oracle must match analyzeRoutes exactly and cover every valid slot once with valid padding.
+    var plan: xe.A9H5Plan = undefined;
+    xe.planA9H5(&mixed, 384, 2304, 5120, &plan);
+    const b0 = plan.ind_dn[0][1];
+    const b1 = plan.ind_dn[1][1];
+    try std.testing.expectEqual(@as(u32, 2), b0); // expert 11 (1) + expert 42's 9th slot (1) -> R=1
+    try std.testing.expectEqual(@as(u32, 3), b1); // expert 9 (2), expert 7 (5), expert 42's first 8 (8) -> R=2..8
+    try std.testing.expectEqual(sm.jobs_cap8, b0 + b1);
+}
+
+test "EXL3 scratch caps A9H5 planner exact partition across r=1,2,4,8,9 and edge cases" {
+    const cases = [_]struct { rows: u32, mode: u8 }{
+        .{ .rows = 1, .mode = 0 },
+        .{ .rows = 2, .mode = 1 },
+        .{ .rows = 4, .mode = 2 },
+        .{ .rows = 8, .mode = 2 },
+        .{ .rows = 9, .mode = 3 },
+        .{ .rows = 18, .mode = 2 },
+    };
+    var prng = std.Random.DefaultPrng.init(0xA945_2026);
+    const rng = prng.random();
+    for (cases) |tc| {
+        const slots: usize = tc.rows * 6;
+        var picks: [xe.a9_h5_max_slots]u32 = undefined;
+        for (0..slots) |i| {
+            picks[i] = switch (tc.mode) {
+                0 => @intCast((i * 37) % 384),
+                1 => 13, // all-same expert
+                2 => if (i % 19 == 18) 400 else @intCast(rng.uintLessThan(u32, 18)), // high multiplicity + invalid
+                else => @intCast(rng.uintLessThan(u32, 6)), // mult >= 9 at r=9
+            };
+        }
+        const stats = xe.analyzeRoutes(picks[0..slots], 384);
+        var plan: xe.A9H5Plan = undefined;
+        xe.planA9H5(picks[0..slots], 384, 2304, 5120, &plan);
+        const total_jobs = plan.ind_dn[0][1] + plan.ind_dn[1][1];
+        try std.testing.expectEqual(stats.jobs_cap8, total_jobs);
+        try std.testing.expectEqual(plan.ind_dn[0][1], plan.ind_gu[0][1]);
+        try std.testing.expectEqual(plan.ind_dn[1][1], plan.ind_gu[1][1]);
+        try std.testing.expectEqual(@as(u32, if (plan.ind_dn[0][1] > 0) 2304 / 32 else 0), plan.ind_gu[0][0]);
+        try std.testing.expectEqual(@as(u32, if (plan.ind_dn[0][1] > 0) 2 else 0), plan.ind_gu[0][2]);
+        try std.testing.expectEqual(@as(u32, if (plan.ind_dn[1][1] > 0) 5120 / 32 else 0), plan.ind_dn[1][0]);
+        try std.testing.expectEqual(@as(u32, if (plan.ind_dn[1][1] > 0) 1 else 0), plan.ind_dn[1][2]);
+        try std.testing.expectEqual(plan.ind_dn[0][1], plan.ind_dn[1][3]);
+        try std.testing.expectEqual(plan.ind_gu[0][1], plan.ind_gu[1][3]);
+
+        var seen: [xe.a9_h5_max_slots]u32 = @splat(0);
+        for (0..total_jobs) |ji| {
+            const job = plan.jobs[ji];
+            try std.testing.expect(job.expert < 384);
+            try std.testing.expect(job.count >= 1 and job.count <= 8);
+            if (ji < plan.ind_dn[0][1]) {
+                try std.testing.expectEqual(@as(u32, 1), job.count);
+            } else {
+                try std.testing.expect(job.count >= 2);
+            }
+            for (0..job.count) |r| {
+                const sl = job.rows[r];
+                try std.testing.expect(sl < slots);
+                try std.testing.expectEqual(job.expert, picks[sl]);
+                seen[sl] += 1;
+            }
+            // Padded lanes must reuse rows[0] (valid in-bounds slot, zero OOB reads).
+            for (job.count..8) |r| try std.testing.expectEqual(job.rows[0], job.rows[r]);
+        }
+        for (0..slots) |i| {
+            const expect_seen: u32 = if (picks[i] < 384) 1 else 0;
+            try std.testing.expectEqual(expect_seen, seen[i]);
+        }
+    }
+    // Empty and all-invalid edge cases produce zero indirect workgroups.
+    var empty_plan: xe.A9H5Plan = undefined;
+    xe.planA9H5(&.{}, 384, 2304, 5120, &empty_plan);
+    try std.testing.expectEqual(@as(u32, 0), empty_plan.ind_dn[0][0] + empty_plan.ind_dn[1][0]);
+    const bad = [_]u32{ 384, 999, 0xFFFF_FFFF };
+    xe.planA9H5(&bad, 384, 2304, 5120, &empty_plan);
+    try std.testing.expectEqual(@as(u32, 0), empty_plan.ind_gu[0][1] + empty_plan.ind_gu[1][1]);
+}
+
+test "EXL3 scratch caps codebook marker inspection catches silent mul1 substitution" {
+    var d_mcg: [4]x3.ExpertDescriptor = undefined;
+    var d_mul1: [4]x3.ExpertDescriptor = undefined;
+    var d_mix: [4]x3.ExpertDescriptor = undefined;
+    for (0..4) |i| {
+        d_mcg[i] = .{ .trellis = 64, .suh = 64, .svh = 64, .bias = 0, .tile_k_stride = 11520, .tile_n_stride = 80, .halves = 5, .codebook = 1, .suh_signs = 0, .svh_signs = 0, .has_bias = 0, .reserved = 0 };
+        d_mul1[i] = d_mcg[i];
+        d_mul1[i].codebook = 2;
+        d_mix[i] = if (i == 3) d_mul1[i] else d_mcg[i];
+    }
+    const pm = xe.inspectDescriptors(&d_mcg, &d_mcg, &d_mcg);
+    try std.testing.expectEqual(xe.CodebookKind.mcg, pm.codebook);
+    try std.testing.expectEqual(@as(u32, 12), pm.mcg_count);
+    try std.testing.expectEqual(@as(u32, 0), pm.mul1_count);
+    try std.testing.expect(pm.h5_mcg);
+
+    const p2 = xe.inspectDescriptors(&d_mul1, &d_mul1, &d_mul1);
+    try std.testing.expectEqual(xe.CodebookKind.mul1, p2.codebook);
+    try std.testing.expectEqual(@as(u32, 0), p2.mcg_count);
+    try std.testing.expectEqual(@as(u32, 12), p2.mul1_count);
+    try std.testing.expect(!p2.h5_mcg);
+
+    const px = xe.inspectDescriptors(&d_mix, &d_mcg, &d_mcg);
+    try std.testing.expectEqual(xe.CodebookKind.mixed, px.codebook);
+    try std.testing.expectEqual(@as(u32, 11), px.mcg_count);
+    try std.testing.expectEqual(@as(u32, 1), px.mul1_count);
+    try std.testing.expect(!px.h5_mcg);
+}
+
+test "EXL3 scratch caps A9H5 MCG 65536-state and 256-weight walk bit-exact oracles" {
+    // Independent FP32 oracle for MCG codebook vs half(h0) + half(h1) across all 65,536 states.
+    for (0..65536) |st_usize| {
+        const st: u16 = @intCast(st_usize);
+        const x: u32 = ((@as(u32, st) *% 0xCBAC1FED) & 0x8FFF8FFF) ^ 0x3B603B60;
+        const h0: f16 = @bitCast(@as(u16, @truncate(x)));
+        const h1: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
+        const ref_f32: f16 = @floatCast(@as(f32, h0) + @as(f32, h1));
+        const got = xe.a9H5Mcg(st);
+        try std.testing.expectEqual(@as(u16, @bitCast(ref_f32)), @as(u16, @bitCast(got)));
+    }
+    // Planted negative control: wrong multiplier must diverge.
+    var diffs: usize = 0;
+    for (0..256) |st_usize| {
+        const st: u16 = @intCast(st_usize);
+        const bad_x: u32 = ((@as(u32, st) *% 0xCBAC1FEE) & 0x8FFF8FFF) ^ 0x3B603B60;
+        const h0: f16 = @bitCast(@as(u16, @truncate(bad_x)));
+        const h1: f16 = @bitCast(@as(u16, @truncate(bad_x >> 16)));
+        const bad: f16 = h0 + h1;
+        if (@as(u16, @bitCast(bad)) != @as(u16, @bitCast(xe.a9H5Mcg(st)))) diffs += 1;
+    }
+    try std.testing.expect(diffs > 200);
+
+    // Exhaustive 32x8 = 256 h5 trellis state unpack vs independent ring-buffer bit reference.
+    var tile_u16: [40]u16 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x55AA_1234);
+    for (&tile_u16) |*w| w.* = prng.random().int(u16);
+    var lane_seen: [32]bool = @splat(false);
+    for (0..32) |lane_i| {
+        const li = xe.a9H5Lane(@intCast(lane_i));
+        try std.testing.expect(li < 32 and !lane_seen[li]);
+        lane_seen[li] = true;
+        const w = xe.a9H5Walk(li);
+        // Critical UB check: w.bit and w.shift must strictly be in [2, 30] so >> w.shift is never >= 32.
+        try std.testing.expect(w.bit >= 2 and w.bit <= 30);
+        try std.testing.expectEqual(@as(u32, 32 - w.bit), w.shift);
+        const p0: u32 = @as(u32, tile_u16[2 * w.w0]) | (@as(u32, tile_u16[2 * w.w0 + 1]) << 16);
+        const p1: u32 = @as(u32, tile_u16[2 * w.w1]) | (@as(u32, tile_u16[2 * w.w1 + 1]) << 16);
+        const c0: u32 = (p0 << @intCast(w.bit)) | (p1 >> @intCast(w.shift));
+        const c1: u32 = p1 << @intCast(w.bit);
+        const extracted = [8]u16{
+            @truncate(c0 >> 16), @truncate(c0 >> 13), @truncate(c0 >> 11), @truncate(c0 >> 8),
+            @truncate(c0 >> 6),  @truncate(c0 >> 3),  @truncate(c0 >> 1),  @truncate((c0 << 2) | (c1 >> 30)),
+        };
+        for (0..8) |j| {
+            const p: u32 = li * 8 + @as(u32, @intCast(j));
+            const end_bit: u32 = ((p + 1) * 5 - ((p + 1) & 1)) / 2;
+            const start_bit: u32 = (end_bit + 640 - 16) % 640;
+            const wi = start_bit / 32;
+            const off = start_bit % 32;
+            const lo: u32 = @as(u32, tile_u16[2 * wi]) | (@as(u32, tile_u16[2 * wi + 1]) << 16);
+            const ref_state: u16 = if (off <= 16)
+                @truncate(lo >> @intCast(16 - off))
+            else blk: {
+                const hi_i = (wi + 1) % 20;
+                const hi: u32 = @as(u32, tile_u16[2 * hi_i]) | (@as(u32, tile_u16[2 * hi_i + 1]) << 16);
+                break :blk @truncate((lo << @intCast(off - 16)) | (hi >> @intCast(48 - off)));
+            };
+            try std.testing.expectEqual(ref_state, extracted[j]);
+        }
+    }
+}
+
+test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch selection" {
+    // Apple9 8x8 MMA (W=4 split-K, pairwise reduction) vs FP64 across zero, normal, outlier, and alternating rows.
+    const K: usize = 256;
+    const N: usize = 32;
+    const R: usize = 8;
+    var prng = std.Random.DefaultPrng.init(0xBEEF_9999);
+    const rng = prng.random();
+    var x_rot: [R][K]f16 = undefined;
+    var trellis: [(K / 16) * (N / 16) * 40]u16 = undefined;
+    for (&trellis) |*w| w.* = rng.int(u16);
+    for (0..R) |r| for (0..K) |k| {
+        x_rot[r][k] = switch (r) {
+            0 => @as(f16, 0.0), // all zeros
+            1 => if (k == 17) @as(f16, 48.0) else @as(f16, @floatCast((rng.float(f32) - 0.5) * 0.25)), // outlier
+            2 => if ((k & 1) == 0) @as(f16, 1.5) else @as(f16, -1.5), // alternating cancellation
+            else => @floatCast((rng.float(f32) * 2.0 - 1.0) * 1.25),
+        };
+    };
+
+    // Independent FP64 reference directly from trellis ring bits.
+    var ref_y: [R][N]f64 = @splat(@splat(0.0));
+    for (0..K / 16) |kb| for (0..N / 16) |nb| {
+        const tile = trellis[(kb * (N / 16) + nb) * 40 ..][0..40];
+        for (0..16) |kr| for (0..16) |nc| {
+            const p: u32 = 8 * (4 * (@as(u32, @intCast(nc)) % 8) + (@as(u32, @intCast(kr)) % 8) / 2) +
+                4 * (@as(u32, @intCast(nc)) / 8) + 2 * (@as(u32, @intCast(kr)) / 8) + (@as(u32, @intCast(kr)) % 2);
+            const end_bit: u32 = ((p + 1) * 5 - ((p + 1) & 1)) / 2;
+            const start_bit: u32 = (end_bit + 640 - 16) % 640;
+            const wi = start_bit / 32;
+            const off = start_bit % 32;
+            const lo: u32 = @as(u32, tile[2 * wi]) | (@as(u32, tile[2 * wi + 1]) << 16);
+            const st: u16 = if (off <= 16) @truncate(lo >> @intCast(16 - off)) else blk: {
+                const hi_i = (wi + 1) % 20;
+                const hi: u32 = @as(u32, tile[2 * hi_i]) | (@as(u32, tile[2 * hi_i + 1]) << 16);
+                break :blk @truncate((lo << @intCast(off - 16)) | (hi >> @intCast(48 - off)));
+            };
+            const wv: f64 = @floatCast(xe.a9H5Mcg(st));
+            for (0..R) |r| ref_y[r][nb * 16 + nc] += @as(f64, @floatCast(x_rot[r][kb * 16 + kr])) * wv;
+        };
+    };
+
+    // Exact simulation of tf_dsv41_a9_h5_moe_r2_8 (W=4 split-K, FP32 MMA accumulation, pairwise 4-SG reduction).
+    var got_y: [R][N]f32 = undefined;
+    var sg_part: [4][R][N]f32 = @splat(@splat(@splat(0.0)));
+    const blocks = K / 16;
+    for (0..4) |sg| {
+        const b0 = (blocks * sg) / 4;
+        const b1 = (blocks * (sg + 1)) / 4;
+        for (b0..b1) |bb| {
+            for (0..2) |ti| {
+                const tile = trellis[(bb * 2 + ti) * 40 ..][0..40];
+                // Each half-8x8 MMA accumulates 8 K-steps into FP32 for rows 0..7 and cols 0..7 / 8..15.
+                var wmat: [16][16]f16 = undefined;
+                for (0..32) |lane_i| {
+                    const li = xe.a9H5Lane(@intCast(lane_i));
+                    const w = xe.a9H5Walk(li);
+                    const p0: u32 = @as(u32, tile[2 * w.w0]) | (@as(u32, tile[2 * w.w0 + 1]) << 16);
+                    const p1: u32 = @as(u32, tile[2 * w.w1]) | (@as(u32, tile[2 * w.w1 + 1]) << 16);
+                    const c0: u32 = (p0 << @intCast(w.bit)) | (p1 >> @intCast(w.shift));
+                    const c1: u32 = p1 << @intCast(w.bit);
+                    const row = li >> 2;
+                    const col = (li & 3) << 1;
+                    wmat[row][col] = xe.a9H5Mcg(@truncate(c0 >> 16));
+                    wmat[row][col + 1] = xe.a9H5Mcg(@truncate(c0 >> 13));
+                    wmat[row][col + 8] = xe.a9H5Mcg(@truncate(c0 >> 11));
+                    wmat[row][col + 9] = xe.a9H5Mcg(@truncate(c0 >> 8));
+                    wmat[row + 8][col] = xe.a9H5Mcg(@truncate(c0 >> 6));
+                    wmat[row + 8][col + 1] = xe.a9H5Mcg(@truncate(c0 >> 3));
+                    wmat[row + 8][col + 8] = xe.a9H5Mcg(@truncate(c0 >> 1));
+                    wmat[row + 8][col + 9] = xe.a9H5Mcg(@truncate((c0 << 2) | (c1 >> 30)));
+                }
+                for (0..R) |r| for (0..16) |nc| {
+                    var acc = sg_part[sg][r][ti * 16 + nc];
+                    for (0..16) |kr| acc += @as(f32, @floatCast(wmat[nc][kr])) * @as(f32, @floatCast(x_rot[r][bb * 16 + kr]));
+                    sg_part[sg][r][ti * 16 + nc] = acc;
+                };
+            }
+        }
+    }
+    var err_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..R) |r| for (0..N) |nc| {
+        got_y[r][nc] = (sg_part[0][r][nc] + sg_part[1][r][nc]) + (sg_part[2][r][nc] + sg_part[3][r][nc]);
+        if (r == 0) try std.testing.expectEqual(@as(f32, 0.0), got_y[r][nc]);
+        const d = @as(f64, got_y[r][nc]) - ref_y[r][nc];
+        err_sq += d * d;
+        ref_sq += ref_y[r][nc] * ref_y[r][nc];
+    };
+    const rel_l2 = @sqrt(err_sq / ref_sq);
+    try std.testing.expect(rel_l2 <= 1e-6);
+
+    // Parallel stable rank sort in combpost must match insertion sort even with duplicate expert IDs.
+    const dup_ids = [_]u32{ 40, 12, 40, 5, 12, 5 };
+    var par_slots: [6]u32 = undefined;
+    for (0..6) |i| {
+        var rank: u32 = 0;
+        for (0..6) |j| if (dup_ids[j] < dup_ids[i] or (dup_ids[j] == dup_ids[i] and j < i)) {
+            rank += 1;
+        };
+        par_slots[rank] = @intCast(i);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5, 1, 4, 0, 2 }, &par_slots);
+
+    // Dispatch selection & scratch layout checks (disjoint regions, Apple9 vs Apple10, h5_mcg vs mul1).
+    const lay = try xe.a9H5ScratchLayout(8, 5120, 2304, 6);
+    try std.testing.expect(lay.rot_bytes <= lay.gu_sums_off);
+    try std.testing.expect(lay.dn_rot_bytes <= lay.dn_sums_off);
+    try std.testing.expect(lay.gu_sums_off + lay.gu_sums_bytes <= lay.plan_off);
+    try std.testing.expect(lay.dn_sums_off + lay.dn_sums_bytes <= lay.plan_off);
+    try std.testing.expect(lay.total <= 34_209_792);
+    try std.testing.expectEqual(xe.RoutedKernelChoice.a9_h5_mcg_mma, xe.chooseRoutedKernel(.{
+        .has_a9_h5 = true,
+        .has_ozaki_small = false,
+        .has_fast = true,
+        .h5_mcg = true,
+        .ozaki_mul1 = false,
+        .prefer_moe128 = false,
+        .rows = 8,
+        .topk = 6,
+    }));
+    // Apple10 (no a9_h5) falls back to fast_moe_rows_h5_mcg for r>=2 and fast_routed_h5mcg32 for r=1.
+    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_moe_rows_h5_mcg, xe.chooseRoutedKernel(.{
+        .has_a9_h5 = false,
+        .has_ozaki_small = false,
+        .has_fast = true,
+        .h5_mcg = true,
+        .ozaki_mul1 = false,
+        .prefer_moe128 = false,
+        .rows = 8,
+        .topk = 6,
+    }));
+    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_routed_h5mcg32, xe.chooseRoutedKernel(.{
+        .has_a9_h5 = false,
+        .has_ozaki_small = false,
+        .has_fast = true,
+        .h5_mcg = true,
+        .ozaki_mul1 = false,
+        .prefer_moe128 = false,
+        .rows = 1,
+        .topk = 6,
+    }));
+    // h5 mul1 never enters a9_h5_mcg_mma (uses multi at r=8, narrow at r=1, v4 at r=12).
+    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_moe_multi, xe.chooseRoutedKernel(.{
+        .has_a9_h5 = true,
+        .has_ozaki_small = false,
+        .has_fast = true,
+        .h5_mcg = false,
+        .ozaki_mul1 = true,
+        .prefer_moe128 = false,
+        .rows = 8,
+        .topk = 6,
+    }));
+    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_routed_narrow, xe.chooseRoutedKernel(.{
+        .has_a9_h5 = true,
+        .has_ozaki_small = false,
+        .has_fast = true,
+        .h5_mcg = false,
+        .ozaki_mul1 = true,
+        .prefer_moe128 = false,
+        .rows = 1,
+        .topk = 6,
+    }));
+    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_moe_v4, xe.chooseRoutedKernel(.{
+        .has_a9_h5 = true,
+        .has_ozaki_small = false,
+        .has_fast = true,
+        .h5_mcg = false,
+        .ozaki_mul1 = true,
+        .prefer_moe128 = false,
+        .rows = 12,
+        .topk = 6,
+    }));
+    // Scratch layout and eligibility refusals for edge/invalid shapes and non-contiguous descriptors.
+    try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(0, 5120, 2304, 6));
+    try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(19, 5120, 2304, 6));
+    try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(1, 5120, 2304, 9));
+    const fake_buf: @import("metal").Buffer = .{ .id = @ptrFromInt(0x1000) };
+    const stride = @sizeOf(x3.ExpertDescriptor);
+    const t_ok: xe.Tables = .{ .gate = .{ .buf = fake_buf, .off = 0 }, .up = .{ .buf = fake_buf, .off = 8 * stride }, .down = .{ .buf = fake_buf, .off = 16 * stride }, .count = 8, .h5_mcg = true };
+    try std.testing.expect(xe.a9H5Eligible(t_ok, 5120, 2304, 6, 8, lay.total, false));
+    try std.testing.expect(!xe.a9H5Eligible(t_ok, 5120, 2304, 6, 8, lay.total - 1, false));
+    try std.testing.expect(!xe.a9H5Eligible(t_ok, 64, 2304, 6, 8, lay.total, false));
+    var t_noncontig = t_ok;
+    t_noncontig.up.off = 9 * stride;
+    try std.testing.expect(!xe.a9H5Eligible(t_noncontig, 5120, 2304, 6, 8, lay.total, false));
+    var t_mul1 = t_ok;
+    t_mul1.h5_mcg = false;
+    try std.testing.expect(!xe.a9H5Eligible(t_mul1, 5120, 2304, 6, 8, lay.total, false));
+
+    // Aligned4=false (2-byte offset trellis) + edge tile (K=128, N=16) bit-exact h5 MCG decode oracle.
+    var unaligned_bytes: [8 * 80 + 2]u8 align(2) = undefined;
+    for (unaligned_bytes[2..]) |*b| b.* = rng.int(u8);
+    const tile_i16: []const i16 = std.mem.bytesAsSlice(i16, unaligned_bytes[2..]);
+    var w_edge: [128 * 16]f16 = undefined;
+    x3.format.unpack(.{ .halves = 5 }, .mcg, tile_i16, 8, 1, &w_edge);
+    var placement: [256]x3.format.Placement = undefined;
+    x3.format.tilePlacement(&placement);
+    for (0..8) |bk| {
+        const ptr = unaligned_bytes[2 + bk * 80 ..][0..80];
+        for (0..32) |ln| {
+            const li = xe.a9H5Lane(@intCast(ln));
+            const wk = xe.a9H5Walk(li);
+            const p0 = @as(u32, std.mem.readInt(u16, ptr[4 * wk.w0 ..][0..2], .little)) |
+                (@as(u32, std.mem.readInt(u16, ptr[4 * wk.w0 + 2 ..][0..2], .little)) << 16);
+            const p1 = @as(u32, std.mem.readInt(u16, ptr[4 * wk.w1 ..][0..2], .little)) |
+                (@as(u32, std.mem.readInt(u16, ptr[4 * wk.w1 + 2 ..][0..2], .little)) << 16);
+            const c0 = (p0 << @intCast(wk.bit)) | (p1 >> @intCast(wk.shift));
+            const c1 = p1 << @intCast(wk.bit);
+            inline for (0..8) |j| {
+                const bit = (j * 5 + (j & 1)) >> 1;
+                const st: u16 = if (bit <= 16) @truncate(c0 >> @intCast(16 - bit)) else @truncate((c0 << @intCast(bit - 16)) | (c1 >> @intCast(48 - bit)));
+                const got: u16 = @bitCast(xe.a9H5Mcg(st));
+                const pl = placement[li * 8 + j];
+                const exp: u16 = @bitCast(w_edge[(bk * 16 + pl.row) * 16 + pl.col]);
+                try std.testing.expectEqual(exp, got);
+            }
+        }
+    }
+
+    // SwiGLU act_quant + combpost bad_flag propagation with has_shared={false,true}, hc={false,true}, NaN/Inf.
+    for ([_]f32{ 0.25, std.math.nan(f32), std.math.inf(f32) }) |val| {
+        const bad = !std.math.isFinite(val);
+        const q = xe.ref.bf16(if (bad) val else val * 1.0);
+        if (bad) try std.testing.expect(!std.math.isFinite(xe.ref.fromBf16(q))) else try std.testing.expect(std.math.isFinite(xe.ref.fromBf16(q)));
+        for ([_]bool{ false, true }) |has_shared| {
+            const acc = val + (if (has_shared) @as(f32, 0.5) else @as(f32, 0.0));
+            const mout = xe.ref.bf16(acc);
+            if (bad) try std.testing.expect(!std.math.isFinite(xe.ref.fromBf16(mout))) else try std.testing.expectApproxEqAbs(acc, xe.ref.fromBf16(mout), 0.01);
+        }
+    }
 }

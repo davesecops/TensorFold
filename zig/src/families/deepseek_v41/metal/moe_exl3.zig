@@ -10,6 +10,7 @@ const g = pipelines.glue;
 const ex = pipelines.experts;
 const f = pipelines.fused;
 const lane = pipelines.exl3;
+const xe = @import("experts_exl3.zig");
 const gf = pipelines.gate_fast;
 const cv = ctx_.cv;
 const xx = lane.exact_dense;
@@ -63,7 +64,10 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 .x_stride = c.hidden,
                 .bf16_w = 1,
             };
-            if (lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
+            const avail = s.x3.buf.length() -| s.x3.off;
+            const use_a9_h5 = p.a9_h5_moe != null and xe.a9H5Eligible(m.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128);
+            if (!use_a9_h5 and lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
+                logFastDispatch("full", 0, R, m.experts, p, fp.prefer_moe128, sh.topk, false);
                 const oz_gu = p.ozaki != null and lane.x3_oz.small.eligible(m.m.shared[0], R) and lane.x3_oz.small.eligible(m.m.shared[2], R);
                 // Wave 1: layer mixSums (already encoded) + gate + shared w1/w3 rotate (Apple9) or w1 sums.
                 const sv = try lane.fastDecodeSharedViews(m.m.shared[0], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk);
@@ -103,6 +107,12 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 e.barrier();
                 try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
                 ex.use(e, w.backing());
+                if (use_a9_h5) {
+                    xe.logRoutedDispatch("full", 0, R, m.experts, .a9_h5_mcg_mma, p.apple9_fast, false);
+                    try xe.encodeA9H5Routed(&p.a9_h5_moe.?, e, m.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                    return;
+                }
+                logFastDispatch("full", 0, R, m.experts, p, fp.prefer_moe128, sh.topk, false);
                 try lane.expertsFastPost(fp, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
             }
             return;
@@ -127,6 +137,11 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
 
 fn xv(r: ctx_.Ref) @FieldType(lane.HcPost, "res") {
     return .{ .buffer = r.buf, .offset = r.off };
+}
+
+fn logFastDispatch(path_tag: []const u8, path_id: u2, rows: u32, t: xe.Tables, p: *const lane.Pipes, prefer_moe128: bool, topk: u32, has_a9_h5: bool) void {
+    const ch = xe.chooseRoutedKernel(.{ .has_a9_h5 = has_a9_h5, .has_ozaki_small = false, .has_fast = true, .h5_mcg = t.h5_mcg, .ozaki_mul1 = false, .prefer_moe128 = prefer_moe128, .rows = rows, .topk = topk });
+    xe.logRoutedDispatch(path_tag, path_id, rows, t, ch, p.apple9_fast, false);
 }
 
 /// Hybrid decode MoE: native FP8 shared expert overlapped with EXL3 routed experts (`TF_DSV41_HYBRID_EXL3_DIR`).
@@ -159,7 +174,16 @@ pub fn encodeHybrid(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
             f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * c.expert_width, c.swiglu_limit);
             e.barrier();
 
-            // Wave 3+: overlap native FP8 shared w2 directly beside EXL3 routed gate+up (with #11679 + #11986 rot_combpost).
+            // Wave 3+: overlap native FP8/MXFP4 shared w2 beside routed prep (Apple9 h5 MCG MMA or Wave 2 walk).
+            const avail = s.x3.buf.length() -| s.x3.off;
+            if (p.a9_h5_moe) |*a9| if (xe.a9H5Eligible(r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
+                xe.logRoutedDispatch("hybrid", 1, R, r.experts, .a9_h5_mcg_mma, p.apple9_fast, false);
+                const hp = try xe.hybridA9H5Start(a9, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk);
+                try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+                xe.hybridA9H5Finish(a9, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                return;
+            };
+            logFastDispatch("hybrid", 1, R, r.experts, p, fp.prefer_moe128, sh.topk, false);
             const x3_dec = @import("exl3_decode_lane.zig");
             if (try x3_dec.hybridRoutedStart(fp, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk)) |hp| {
                 try x.proj(e, s.sactq, w.shared[1], s.sout, false);
@@ -290,6 +314,13 @@ pub fn encodeHybridFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weig
     if (p.fast) |*fp| {
         if (lane.canFastExperts(r.experts, c.hidden, c.expert_width, sh.topk, R)) {
             ex.use(e, w.backing());
+            const avail = s.x3.buf.length() -| s.x3.off;
+            if (p.a9_h5_moe) |*a9| if (xe.a9H5Eligible(r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
+                xe.logRoutedDispatch("hybrid-fsr", 2, R, r.experts, .a9_h5_mcg_mma, p.apple9_fast, false);
+                try xe.encodeA9H5Routed(a9, e, r.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                return;
+            };
+            logFastDispatch("hybrid-fsr", 2, R, r.experts, p, fp.prefer_moe128, sh.topk, false);
             const x3_dec = @import("exl3_decode_lane.zig");
             if (try x3_dec.hybridRoutedStart(fp, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk)) |hp| {
                 x3_dec.hybridRoutedFinish(fp, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, hc);
