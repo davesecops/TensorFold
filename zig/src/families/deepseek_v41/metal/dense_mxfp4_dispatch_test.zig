@@ -51,13 +51,17 @@ test "dense_mxfp4 dispatch geometry: r<=2 STRIPE8 GEMV and r>=3 NS/TN register-s
             }
         }
     }
-    // Pin exact K=2048, MMA total_n=1024, and GEMV total_n=1536 threshold boundaries.
+    // Pin exact K=2048, MMA total_n=1024, and GEMV total_n=1536 thresholds (both g=1 and grouped g>1).
     try std.testing.expectEqual(dmx.Kernel.g4_r2, (try dmx.planDispatch(2, 2016, 1024, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.m4_c32, (try dmx.planDispatch(3, 2016, 1024, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.g16_c8_r2, (try dmx.planDispatch(2, 2048, 1536, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.g16_c16_r2, (try dmx.planDispatch(2, 2048, 1568, 1, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.g16_c8_r2, (try dmx.planDispatch(2, 2048, 512, 3, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.g16_c16_r2, (try dmx.planDispatch(2, 2048, 512, 4, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.m16_c8, (try dmx.planDispatch(3, 2048, 992, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.m16_c16, (try dmx.planDispatch(3, 2048, 1024, 1, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.m16_c8, (try dmx.planDispatch(3, 2048, 256, 3, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.m16_c16, (try dmx.planDispatch(3, 2048, 256, 4, true)).kernel);
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(0, 5120, 512, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(17, 5120, 512, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 5120, 16, 1, true));
@@ -255,12 +259,23 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
 
-    // Every Zig Kernel enum symbol must match a live DMX_K instantiation 1-to-1 with zero stale kernels.
+    // Every Zig Kernel enum symbol must match its exact live DMX_K template instantiation 1-to-1.
     const k_vals = std.enums.values(dmx.Kernel);
     try std.testing.expectEqual(k_vals.len, std.mem.count(u8, sources.dsv41.dense_mxfp4, "DMX_K(\""));
     for (k_vals) |kv| {
-        var needle_buf: [64]u8 = undefined;
-        const needle = try std.fmt.bufPrint(&needle_buf, "DMX_K(\"{s}\"", .{kv.symbol()});
+        const tmpl: []const u8 = switch (kv) {
+            .g4_r1 => "tf_dsv41_dense_mx_g4<1>",
+            .g4_r2 => "tf_dsv41_dense_mx_g4<2>",
+            .g16_c8_r1 => "tf_dsv41_dense_mx_g16<1, 1>",
+            .g16_c8_r2 => "tf_dsv41_dense_mx_g16<2, 1>",
+            .g16_c16_r1 => "tf_dsv41_dense_mx_g16<1, 2>",
+            .g16_c16_r2 => "tf_dsv41_dense_mx_g16<2, 2>",
+            .m4_c32 => "tf_dsv41_dense_mx_m<4, 4>",
+            .m16_c8 => "tf_dsv41_dense_mx_m<16, 1>",
+            .m16_c16 => "tf_dsv41_dense_mx_m<16, 2>",
+        };
+        var needle_buf: [96]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "DMX_K(\"{s}\", {s})", .{ kv.symbol(), tmpl });
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sources.dsv41.dense_mxfp4, needle));
     }
 
@@ -321,13 +336,20 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
         try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
     }
 
-    // Mode toggle back to r=1 16B-aligned GEMV and refusal on misaligned/truncated buffers must emit zero dispatches.
+    // Mode toggle back to r=1 GEMV; misaligned and truncated buffers must return exact errors with zero dispatches.
     try pipes.encode(.{}, .{ .buf = x_buf, .off = 16 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g);
     try std.testing.expectEqualStrings("tf_dsv41_dense_mx_g16_c16_r1", FakeMetal.last.pipeline);
     const before_err = FakeMetal.dispatches;
     try std.testing.expectError(error.BadDenseMxShape, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 17, k, n, g));
-    try std.testing.expect(std.meta.isError(pipes.encode(.{}, .{ .buf = x_buf, .off = 2 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g)));
-    try std.testing.expect(std.meta.isError(pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 8 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g)));
+    try std.testing.expectError(error.BadFp8Alignment, pipes.encode(.{}, .{ .buf = x_buf, .off = 2 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Alignment, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 8 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Alignment, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 2 }, 1, k, n, g));
+    const short_x: FakeMetal.Buffer = .{ .id = 0x100000, .len = g * k * 2 - 2 };
+    const short_v: FakeMetal.Buffer = .{ .id = 0x200000, .len = view_bytes - 16 };
+    const short_y: FakeMetal.Buffer = .{ .id = 0x300000, .len = g * n * 2 - 2 };
+    try std.testing.expectError(error.BadFp8Span, pipes.encode(.{}, .{ .buf = short_x, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Span, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = short_v, .off = 0 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Span, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = short_y, .off = 0 }, 1, k, n, g));
     try std.testing.expectEqual(before_err, FakeMetal.dispatches);
 
     pipes.deinit();

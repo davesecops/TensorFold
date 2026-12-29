@@ -215,13 +215,25 @@ fn parseMmaShuffle(src: []const u8, max_fast: u8) !MmaShuffle {
         return error.BadShuffleLine;
     const kb = fnBody(src, "void tf_dsv41_dense_mx_m(") catch return error.BadShuffleLine;
     if (std.mem.indexOf(u8, kb, "simdgroup_barrier") != null) return error.BadShuffleLine;
-    if (std.mem.indexOf(u8, kb, "dmx_mma_scale_pair(sum[t]") == null) return error.BadShuffleLine;
+    if (std.mem.indexOf(u8, kb, "r = tile.y * 8u + fm") == null or
+        std.mem.indexOf(u8, kb, "if (sg < TN && r < a.z)") == null or
+        std.mem.indexOf(u8, kb, "dmx_red_ns<NS>(p, 32u)") == null)
+        return error.BadShuffleLine;
+    const red4 = fnBody(src, "dmx_red_ns<4u>(") catch return error.BadShuffleLine;
+    const red16 = fnBody(src, "dmx_red_ns<16u>(") catch return error.BadShuffleLine;
+    if (std.mem.indexOf(u8, red4, "return dmx_red4(p, stride);") == null or
+        std.mem.indexOf(u8, red16, "return dmx_red16(p, stride);") == null)
+        return error.BadShuffleLine;
     const kloop = fnBody(kb, "for (uint g = sg; g < G; g += NS)") catch return error.BadShuffleLine;
     if (std.mem.indexOf(u8, kloop, "threadgroup") != null or std.mem.indexOf(u8, kloop, "barrier") != null)
         return error.BadShuffleLine;
-    if (std.mem.indexOf(u8, kloop, "simd_shuffle(word, l0 + s)") == null or
+    if (std.mem.indexOf(u8, kloop, "base0 + ulong(t) * ulong(G) + ulong(g)") == null or
+        std.mem.indexOf(u8, kloop, "W[bg * 32ul + lane]") == null or
+        std.mem.indexOf(u8, kloop, "S2[bg * 4ul + fn2]") == null or
+        std.mem.indexOf(u8, kloop, "simd_shuffle(word, l0 + s)") == null or
         std.mem.indexOf(u8, kloop, "simd_shuffle(word, l1 + s)") == null or
-        std.mem.indexOf(u8, kloop, "dmx_fp4_pair(w0, w1, fm_sh)") == null)
+        std.mem.indexOf(u8, kloop, "dmx_fp4_pair(w0, w1, fm_sh)") == null or
+        std.mem.indexOf(u8, kloop, "dmx_mma_scale_pair(sum[t]") == null)
         return error.BadShuffleLine;
     if (std.mem.indexOf(u8, kb, "threadgroup float2 parts[") == null) return error.BadShuffleLine;
     const fm_shl: u5 = @intCast(parseIntAfter(kb, "fm_sh = fm << ", 'u') catch return error.BadShuffleLine);
@@ -450,10 +462,13 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, and live mut
     defer a.free(m5);
     try std.testing.expect(firstPairMismatch(try parseKernelPair(m5)) != null);
 
-    // Live-shader mutation 6: adding TGSM or a barrier inside the MMA K-loop must fail parser.
+    // Live-shader mutation 6 & 7: K-loop TGSM or corrupted S2 scale index must fail parser.
     const m6 = try replaceOnce(a, src, "bfloat2 z[4];", "threadgroup bfloat tmp[8]; bfloat2 z[4];");
     defer a.free(m6);
     try std.testing.expectError(error.BadShuffleLine, parseMmaShuffle(m6, ctx.sc.max_fast));
+    const m7 = try replaceOnce(a, src, "S2[bg * 4ul + fn2]", "S2[bg * 4ul]");
+    defer a.free(m7);
+    try std.testing.expectError(error.BadShuffleLine, parseMmaShuffle(m7, ctx.sc.max_fast));
 }
 
 test "dense_mxfp4 unpack: all 256 byte pairs, signed zeros, E8M0 0..255, and fault controls" {
