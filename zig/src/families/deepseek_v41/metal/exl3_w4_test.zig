@@ -2,6 +2,7 @@
 const std = @import("std");
 const xe = @import("experts_exl3_a9h5.zig");
 const experts_x3 = @import("experts_exl3.zig");
+const x3_lane = @import("exl3_lane.zig");
 const s_h5 = @import("exl3_scalar_h5_lane.zig");
 const diag = @import("exl3_routed_diag.zig");
 const x3w = @import("weights_exl3.zig");
@@ -528,10 +529,17 @@ test "EXL3 scratch caps Wave 4 Apple9 h5 MCG default dispatch prefers scalar_h5 
     var t_other_buf = t_ok;
     t_other_buf.up.buf = other_buf;
     try std.testing.expect(!s_h5.active(true, 0, t_other_buf, 5120, 2304, 6, 8, 34_209_792, false));
-    // Bound dispatch telemetry logs scalar kernels (routed_h5mcg32 for r=1, moe_rows_r1..r4 for r>=2).
+    // Bound dispatch telemetry logs scalar kernels and startup banner never implies routed h5 MCG MoE MMA.
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_routed_h5mcg32, .dn = .fast_routed_h5mcg32 }, diag.boundScalarH5(1));
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundScalarH5(2));
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundScalarH5(8));
+    try std.testing.expectEqualStrings("tf_exl3_fast_routed_h5mcg32(direct)", diag.boundScalarH5(1).gu.label());
+    try std.testing.expectEqualStrings("tf_exl3_fast_moe_rows_r1..r4(indirect)", diag.boundScalarH5(8).gu.label());
+    try std.testing.expect(std.mem.indexOf(u8, x3_lane.apple9_fast_banner, "h5 MCG MoE MMA") == null);
+    try std.testing.expect(std.mem.indexOf(u8, x3_lane.apple9_fast_banner, "MoE MMA") == null);
+    try std.testing.expect(std.mem.indexOf(u8, x3_lane.apple9_fast_banner, "dense register MMA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x3_lane.apple9_fast_banner, "loaded") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x3_lane.apple9_fast_banner, "routed dispatch logged per table") != null);
     // Verify rotate_gu presort_rows=1 covers up to 108 rows in 128 threads and handles truncated slots cleanly.
     var p108: [xe.a9_h5_max_slots]u32 = undefined;
     for (0..108) |i| p108[i] = if (i == 107) 384 else @intCast((i * 37) % 384);
