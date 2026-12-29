@@ -1,11 +1,12 @@
 //! Actual bound routed-MoE kernel resolution, (model, codebook)-scoped dispatch logging, and multiplicity helpers.
 const std = @import("std");
 const xe = @import("experts_exl3.zig");
+const x3 = @import("exl3_proj").exl3_projection;
 const x3_fast = @import("exl3_proj").exl3_fast;
 const x3_oz_ms = @import("exl3_proj").exl3_ozaki_moe.small;
 const x3_dec = @import("exl3_decode_lane.zig");
 
-pub const BoundKernel = enum(u4) {
+pub const BoundKernel = enum(u5) {
     a9_h5_moe_r1_direct = 0,
     a9_h5_moe_r1_r2_8 = 1,
     oz_moe_s_r1_h5_direct = 2,
@@ -22,6 +23,7 @@ pub const BoundKernel = enum(u4) {
     fast_routed_narrow32 = 13,
     fast_routed_narrow16 = 14,
     exact_twosum = 15,
+    exact_twosum_lean = 16,
 
     pub fn label(k: BoundKernel) []const u8 {
         return switch (k) {
@@ -33,22 +35,24 @@ pub const BoundKernel = enum(u4) {
             .oz_moe_s_h6_indirect => "tf_oz_moe_s_r1_h6+multi_h6(indirect)",
             .oz_moe_s_mixed_indirect => "tf_oz_moe_s_r1+multi_h5+h6(indirect)",
             .fast_moe_rows => "tf_exl3_fast_moe_rows_r1..r4(indirect)",
-            .fast_moe_multi => "tf_exl3_fast_moe_multi(indirect)",
-            .fast_moe_buckets => "tf_exl3_fast_moe_v4(indirect)",
-            .fast_moe128_buckets => "tf_exl3_fast_moe128(indirect)",
+            .fast_moe_multi => "tf_exl3_fast_moe_multi_{r1_32,h6_r4,h5_r4,h8_r4,other}(indirect)",
+            .fast_moe_buckets => "tf_exl3_fast_moe_{h6_r1,h6_r4,h5_r4,h8_r4,h4_r4,other}(indirect)",
+            .fast_moe128_buckets => "tf_exl3_fast_moe128_{h6_r1,h6_r4,h5_r4,h8_r4,h4_r4,other}(indirect)",
             .fast_moe128_direct => "tf_exl3_fast_moe128_direct(direct)",
             .fast_routed_h5mcg32 => "tf_exl3_fast_routed_h5mcg32(direct)",
             .fast_routed_narrow32 => "tf_exl3_fast_routed_narrow32(direct)",
-            .fast_routed_narrow16 => "tf_exl3_fast_routed_narrow16(direct)",
+            .fast_routed_narrow16 => "tf_exl3_fast_routed_narrow(direct)",
             .exact_twosum => "tf_dsv41_x3_up/down(direct)",
+            .exact_twosum_lean => "tf_dsv41_x3_up_lean/down_lean(direct)",
         };
     }
 };
 
 pub const BoundDispatch = struct { gu: BoundKernel, dn: BoundKernel };
 
-pub fn boundExact() BoundDispatch {
-    return .{ .gu = .exact_twosum, .dn = .exact_twosum };
+pub fn boundExact(lean: bool) BoundDispatch {
+    const k: BoundKernel = if (lean) .exact_twosum_lean else .exact_twosum;
+    return .{ .gu = k, .dn = k };
 }
 
 pub fn boundA9H5(rows: u32) BoundDispatch {
@@ -112,29 +116,29 @@ pub fn boundExpertsFast(prefer_moe128: bool, has_apple9: bool, h5_mcg: bool, no_
     };
 }
 
-/// Lock-free (model, codebook, halves, path, gu, dn) deduplication cache (64 distinct keys, 0 steady-state scans).
+/// Lock-free (model, table-profile, path, gu, dn) deduplication cache (64 distinct keys, 0 steady-state scans).
 pub const DispatchLogCache = struct {
     keys: [64]std.atomic.Value(u64) = @splat(.init(0)),
 
-    pub fn makeFastKey(model_id: u64, path_id: u2, bound: BoundDispatch, h5_mcg: bool, no_mul1: bool, gu_mask: u8, dn_mask: u8, desc0_tag: u16) u64 {
+    pub fn makeFastKey(model_id: u64, path_id: u2, bound: BoundDispatch, h5_mcg: bool, no_mul1: bool, gu_mask: u8, dn_mask: u8, table_digest: u64) u64 {
         var h: u64 = model_id *% 0x9E37_79B9_7F4A_7C15;
-        const meta: u64 = (@as(u64, desc0_tag) << 32) | (@as(u64, path_id) << 28) |
-            (@as(u64, @backingInt(bound.gu)) << 24) | (@as(u64, @backingInt(bound.dn)) << 20) |
-            (@as(u64, @intFromBool(h5_mcg)) << 19) | (@as(u64, @intFromBool(no_mul1)) << 18) |
-            (@as(u64, gu_mask) << 8) | dn_mask;
+        const meta: u64 = (@as(u64, path_id) << 30) | (@as(u64, @backingInt(bound.gu)) << 25) |
+            (@as(u64, @backingInt(bound.dn)) << 20) | (@as(u64, @intFromBool(h5_mcg)) << 19) |
+            (@as(u64, @intFromBool(no_mul1)) << 18) | (@as(u64, gu_mask) << 8) | dn_mask;
         h ^= meta *% 0xBF58_476D_1CE4_E5B9;
+        h ^= table_digest *% 0x94D0_49BB_1331_11EB;
         h ^= h >> 30;
-        h *%= 0x94D0_49BB_1331_11EB;
+        h *%= 0xBF58_476D_1CE4_E5B9;
         h ^= h >> 31;
         return if (h == 0) 1 else h;
     }
 
     pub fn makeFullKey(model_id: u64, path_id: u2, bound: BoundDispatch, prof: xe.TableProfile) u64 {
         var h: u64 = model_id *% 0x517C_C1B7_2722_0A95;
-        const meta: u64 = (@as(u64, path_id) << 30) | (@as(u64, @backingInt(bound.gu)) << 26) |
-            (@as(u64, @backingInt(bound.dn)) << 22) | (@as(u64, @backingInt(prof.codebook)) << 18) |
-            prof.halves_mask;
+        const meta: u64 = (@as(u64, path_id) << 30) | (@as(u64, @backingInt(bound.gu)) << 25) |
+            (@as(u64, @backingInt(bound.dn)) << 20);
         h ^= meta *% 0x94D0_49BB_1331_11EB;
+        h ^= xe.profileDigest(prof) *% 0xBF58_476D_1CE4_E5B9;
         h ^= h >> 27;
         return if (h == 0) 2 else h;
     }
@@ -159,9 +163,34 @@ pub const DispatchLogCache = struct {
 var fast_log_cache: DispatchLogCache = .{};
 var full_log_cache: DispatchLogCache = .{};
 
-/// Log actual bound GU/down kernels and codebook marker once per `(model, codebook, halves, path, gu, dn)`.
+/// Two-stage fast+full gate over descriptor slices (exact CPU twin of `logBoundDispatch` for host tests).
+pub fn recordProfileIfNew(
+    fast_cache: *DispatchLogCache,
+    full_cache: *DispatchLogCache,
+    model_id: u64,
+    path_id: u2,
+    bound: BoundDispatch,
+    h5_mcg: bool,
+    no_mul1: bool,
+    gu_mask: u8,
+    dn_mask: u8,
+    precomputed_digest: u64,
+    gate: []const x3.ExpertDescriptor,
+    up_d: []const x3.ExpertDescriptor,
+    down_d: []const x3.ExpertDescriptor,
+) ?xe.TableProfile {
+    const td = if (precomputed_digest != 0) precomputed_digest else xe.profileDigest(xe.inspectDescriptors(gate, up_d, down_d));
+    const fkey = DispatchLogCache.makeFastKey(model_id, path_id, bound, h5_mcg, no_mul1, gu_mask, dn_mask, td);
+    if (!fast_cache.record(fkey)) return null;
+    const prof = xe.inspectDescriptors(gate, up_d, down_d);
+    const full_key = DispatchLogCache.makeFullKey(model_id, path_id, bound, prof);
+    if (!full_cache.record(full_key)) return null;
+    return prof;
+}
+
+/// Log actual bound GU/down kernels and codebook marker once per `(model, table-profile, path, gu, dn)`.
 pub fn logBoundDispatch(model_id: u64, path_tag: []const u8, path_id: u2, rows: u32, t: xe.Tables, bound: BoundDispatch, apple9_fast: bool, ozaki_small: bool) void {
-    const fkey = DispatchLogCache.makeFastKey(model_id, path_id, bound, t.h5_mcg, t.no_mul1, t.gu_multi_mask, t.dn_multi_mask, xe.firstDescTag(t));
+    const fkey = DispatchLogCache.makeFastKey(model_id, path_id, bound, t.h5_mcg, t.no_mul1, t.gu_multi_mask, t.dn_multi_mask, xe.tableDigest(t));
     if (!fast_log_cache.record(fkey)) return;
     const prof = xe.inspectTables(t);
     const full_key = DispatchLogCache.makeFullKey(model_id, path_id, bound, prof);

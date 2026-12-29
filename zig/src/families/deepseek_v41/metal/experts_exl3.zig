@@ -29,6 +29,8 @@ pub const Tables = struct {
     /// Which of the 5 multi-row decode buckets can be non-empty.
     gu_multi_mask: u8 = 0x1F,
     dn_multi_mask: u8 = 0x1F,
+    /// Optional load-time digest across all expert descriptors (`0` falls back to live descriptor inspection).
+    profile_digest: u64 = 0,
 };
 
 const Args = extern struct { k: u32, n: u32, pairs: u32, experts: u32, limit: f32 = 0 };
@@ -40,6 +42,7 @@ pub const Pipelines = struct {
     up: mtl.Pipeline,
     down: mtl.Pipeline,
     act: mtl.Pipeline,
+    lean: bool = false,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, text);
@@ -74,7 +77,7 @@ pub const Pipelines = struct {
         errdefer a.deinit();
         for ([_]mtl.Pipeline{ ri, ro, u, d, a }) |q|
             if (q.simdWidth() != 32 or q.maxThreads() < 32) return error.UnsupportedExl3Simd;
-        return .{ .rotate_in = ri, .rotate_out = ro, .up = u, .down = d, .act = a };
+        return .{ .rotate_in = ri, .rotate_out = ro, .up = u, .down = d, .act = a, .lean = std.mem.eql(u8, names[0], "tf_dsv41_x3_up_lean") };
     }
 
     pub fn deinit(p: *Pipelines) void {
@@ -371,9 +374,36 @@ fn descSlice(r: Ref, count: u32) ?[]const exl3.ExpertDescriptor {
     return ptr[0..count];
 }
 
-pub fn firstDescTag(t: Tables) u16 {
-    const g = descSlice(t.gate, t.count) orelse return 0xFFFF;
-    return (@as(u16, @truncate(g[0].codebook)) << 8) | @as(u16, @truncate(g[0].halves));
+/// Exact non-zero digest of a full-table descriptor profile across all gate/up/down experts.
+pub fn profileDigest(p: TableProfile) u64 {
+    var h: u64 = (@as(u64, @backingInt(p.codebook)) << 56) | (@as(u64, p.halves_mask) << 40) |
+        (@as(u64, @intFromBool(p.h5_mcg)) << 39) | (@as(u64, @intFromBool(p.no_mul1)) << 38) | p.inst3_count;
+    h ^= (@as(u64, p.mcg_count) << 32) | p.mul1_count;
+    h *%= 0x9E37_79B9_7F4A_7C15;
+    h ^= h >> 30;
+    h *%= 0xBF58_476D_1CE4_E5B9;
+    h ^= h >> 27;
+    h *%= 0x94D0_49BB_1331_11EB;
+    h ^= h >> 31;
+    return if (h == 0) 1 else h;
+}
+
+/// Stable table identity across descriptor buffers, offsets, and expert count.
+pub fn tableIdentity(t: Tables) u64 {
+    var h: u64 = (@intFromPtr(t.gate.buf.id) ^ t.gate.off) *% 0x9E37_79B9_7F4A_7C15;
+    h ^= (@intFromPtr(t.up.buf.id) ^ t.up.off) *% 0xBF58_476D_1CE4_E5B9;
+    h ^= (@intFromPtr(t.down.buf.id) ^ t.down.off ^ t.count) *% 0x94D0_49BB_1331_11EB;
+    h ^= h >> 30;
+    return if (h == 0) 2 else h;
+}
+
+/// O(1) when `profile_digest` was precomputed at load; otherwise inspects descriptors (fallback: table identity).
+pub fn tableDigest(t: Tables) u64 {
+    if (t.profile_digest != 0) return t.profile_digest;
+    const g = descSlice(t.gate, t.count) orelse return tableIdentity(t);
+    const u = descSlice(t.up, t.count) orelse return tableIdentity(t);
+    const d = descSlice(t.down, t.count) orelse return tableIdentity(t);
+    return profileDigest(inspectDescriptors(g, u, d));
 }
 
 pub fn inspectTables(t: Tables) TableProfile {

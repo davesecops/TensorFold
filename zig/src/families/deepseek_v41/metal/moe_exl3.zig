@@ -134,7 +134,7 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
     ex.use(e, w.backing());
     ex.plan(&x.p.experts, e, route, call);
     e.barrier();
-    diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundExact(), p.apple9_fast, false);
+    diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundExact(p.experts.lean), p.apple9_fast, false);
     try lane.experts(p, e, s.hq2, m.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
     moe.join(x, e, sh, j, call);
@@ -240,7 +240,7 @@ pub fn encodeHybrid(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
     ex.plan(&x.p.experts, e, route, call);
     try x.proj(e, s.sactq, w.shared[1], s.sout, false);
     e.barrier();
-    diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundExact(), p.apple9_fast, false);
+    diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundExact(p.experts.lean), p.apple9_fast, false);
     try lane.experts(p, e, s.hq2, r.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     moe.join(x, e, sh, j, call);
 }
@@ -378,7 +378,7 @@ pub fn encodeHybridFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weig
     ex.use(e, w.backing());
     ex.plan(&x.p.experts, e, route, call);
     e.barrier();
-    diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundExact(), p.apple9_fast, false);
+    diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundExact(p.experts.lean), p.apple9_fast, false);
     try lane.experts(p, e, s.hq2, r.experts, route, s.act, s.eout, s.x3, call, c.swiglu_limit);
     moe.join(x, e, sh, j, call);
 }

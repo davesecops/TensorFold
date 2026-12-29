@@ -373,8 +373,32 @@ test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch se
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_multi, .dn = .fast_moe_multi }, diag.boundFastDecode(8, 5120, 2304, 6, true));
     // Sequential fast GU != Down: R=2 topk=6 mul1 has gu_slots=24 (>=15 -> multi) vs dn_slots=12 (<15 -> narrow32).
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_multi, .dn = .fast_routed_narrow32 }, diag.boundExpertsFast(false, true, false, false, 2, 5120, 2304, 6, 34_209_792));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_buckets, .dn = .fast_routed_narrow32 }, diag.boundExpertsFast(false, false, false, false, 2, 5120, 2304, 6, 34_209_792));
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundExpertsFast(false, true, true, true, 8, 5120, 2304, 6, 34_209_792));
-    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .exact_twosum, .dn = .exact_twosum }, diag.boundExact());
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .exact_twosum, .dn = .exact_twosum }, diag.boundExact(false));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .exact_twosum_lean, .dn = .exact_twosum_lean }, diag.boundExact(true));
+
+    // BoundKernel labels must match real loaded kernel symbols (no nonexistent v4 / narrow16 names).
+    const sources = @import("kernel_sources");
+    for (std.enums.values(diag.BoundKernel)) |bk| {
+        const lbl = bk.label();
+        try std.testing.expect(std.mem.indexOf(u8, lbl, "tf_exl3_fast_moe_v4") == null);
+        try std.testing.expect(std.mem.indexOf(u8, lbl, "tf_exl3_fast_routed_narrow16") == null);
+    }
+    try std.testing.expectEqualStrings("tf_exl3_fast_moe_{h6_r1,h6_r4,h5_r4,h8_r4,h4_r4,other}(indirect)", diag.BoundKernel.fast_moe_buckets.label());
+    try std.testing.expectEqualStrings("tf_exl3_fast_routed_narrow(direct)", diag.BoundKernel.fast_routed_narrow16.label());
+    try std.testing.expectEqualStrings("tf_dsv41_x3_up_lean/down_lean(direct)", diag.BoundKernel.exact_twosum_lean.label());
+    for ([_][]const u8{
+        "tf_exl3_fast_moe_h6_r1",     "tf_exl3_fast_moe_h6_r4",      "tf_exl3_fast_moe_h5_r4",
+        "tf_exl3_fast_moe_h8_r4",     "tf_exl3_fast_moe_h4_r4",      "tf_exl3_fast_moe_other",
+        "tf_exl3_fast_moe128_h6_r1",  "tf_exl3_fast_moe128_direct",  "tf_exl3_fast_moe_multi_r1_32",
+        "tf_exl3_fast_moe_rows_r1",   "tf_exl3_fast_routed_h5mcg32", "tf_exl3_fast_routed_narrow32",
+        "tf_exl3_fast_routed_narrow",
+    }) |sym| try std.testing.expect(std.mem.indexOf(u8, sources.core_exl3_fast, sym) != null);
+    for ([_][]const u8{ "tf_dsv41_x3_up", "tf_dsv41_x3_down", "tf_dsv41_a9_h5_moe_r1", "tf_dsv41_a9_h5_moe_r2_8" }) |sym|
+        try std.testing.expect(std.mem.indexOf(u8, sources.dsv41.experts_exl3, sym) != null);
+    for ([_][]const u8{ "tf_dsv41_x3_up_lean", "tf_dsv41_x3_down_lean" }) |sym|
+        try std.testing.expect(std.mem.indexOf(u8, sources.dsv41.experts_exl3_lean, sym) != null);
 
     // Direct R=1 and mixed multiplicity stats (QA case: E=384, [7,7,7,7,7,384] -> 5/1/2/1/1, plus picks[0] invalid).
     var ds: [8]u32 = @splat(0);
@@ -398,10 +422,30 @@ test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch se
     try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x2222, 1, b_a9, p_mcg)));
     try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x1111, 1, b_a9, p_mul1)));
     try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x1111, 1, b_a9, p_h6)));
-    // Fast-path dedup key distinguishes inst3 vs mcg even when h5_mcg=false and no_mul1=true.
-    const fk_inst3 = diag.DispatchLogCache.makeFastKey(0x1111, 0, diag.boundExact(), false, true, 0x1F, 0x1F, 0x0006);
-    const fk_mcg = diag.DispatchLogCache.makeFastKey(0x1111, 0, diag.boundExact(), false, true, 0x1F, 0x1F, 0x0106);
-    try std.testing.expect(fk_inst3 != fk_mcg);
+    // QA P3-2 repro: 2 experts, all h5 mul1 except gate[1] h4; switching gate[1] h4 mul1 -> h4 inst3 must log.
+    for ([_]bool{ false, true }) |use_precomputed| {
+        var f_cache: diag.DispatchLogCache = .{};
+        var u_cache: diag.DispatchLogCache = .{};
+        var g_desc = [_]x3.ExpertDescriptor{
+            .{ .trellis = 0, .suh = 0, .svh = 0, .bias = 0, .tile_k_stride = 0, .tile_n_stride = 0, .halves = 5, .codebook = 2, .suh_signs = 0, .svh_signs = 0, .has_bias = 0, .reserved = 0 },
+            .{ .trellis = 0, .suh = 0, .svh = 0, .bias = 0, .tile_k_stride = 0, .tile_n_stride = 0, .halves = 4, .codebook = 2, .suh_signs = 0, .svh_signs = 0, .has_bias = 0, .reserved = 0 },
+        };
+        const u_desc = [_]x3.ExpertDescriptor{ g_desc[0], g_desc[0] };
+        const d_desc = [_]x3.ExpertDescriptor{ g_desc[0], g_desc[0] };
+        const d1 = if (use_precomputed) xe.profileDigest(xe.inspectDescriptors(&g_desc, &u_desc, &d_desc)) else 0;
+        const p1 = diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x15, 0x05, d1, &g_desc, &u_desc, &d_desc).?;
+        try std.testing.expectEqual(xe.CodebookKind.mul1, p1.codebook);
+        try std.testing.expectEqual(@as(u32, 6), p1.mul1_count);
+        try std.testing.expectEqual(@as(u32, 0), p1.inst3_count);
+        try std.testing.expectEqual(@as(?xe.TableProfile, null), diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x15, 0x05, d1, &g_desc, &u_desc, &d_desc));
+        g_desc[1].codebook = 0; // h4 mul1 -> h4 inst3 (same masks 0x15/0x05 and gate[0] h5 mul1)
+        const d2 = if (use_precomputed) xe.profileDigest(xe.inspectDescriptors(&g_desc, &u_desc, &d_desc)) else 0;
+        const p2 = diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x15, 0x05, d2, &g_desc, &u_desc, &d_desc).?;
+        try std.testing.expectEqual(xe.CodebookKind.mixed, p2.codebook);
+        try std.testing.expectEqual(@as(u32, 5), p2.mul1_count);
+        try std.testing.expectEqual(@as(u32, 1), p2.inst3_count);
+        try std.testing.expectEqual(@as(?xe.TableProfile, null), diag.recordProfileIfNew(&f_cache, &u_cache, 0x1234, 1, diag.boundExact(false), false, false, 0x15, 0x05, d2, &g_desc, &u_desc, &d_desc));
+    }
     // Scratch layout and eligibility refusals for edge/invalid shapes and non-contiguous descriptors.
     try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(0, 5120, 2304, 6));
     try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(19, 5120, 2304, 6));

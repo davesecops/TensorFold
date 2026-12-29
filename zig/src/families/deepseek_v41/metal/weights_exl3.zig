@@ -280,6 +280,7 @@ pub fn finish(p: Places, arena: mtl.Buffer, table: mtl.Buffer) !Layer {
         .h5_mcg = allH5Mcg(p, all),
         .gu_multi_mask = if (gu_mask == 0) 0x1F else gu_mask,
         .dn_multi_mask = if (dn_mask == 0) 0x1F else dn_mask,
+        .profile_digest = xe.profileDigest(xe.inspectDescriptors(all[0..count], all[count .. 2 * count], all[2 * count .. 3 * count])),
     } };
 }
 
@@ -361,6 +362,7 @@ pub fn loadRoutedOnly(a: std.mem.Allocator, io: std.Io, device: mtl.Device, exl3
             .h5_mcg = all_h5_mcg,
             .gu_multi_mask = if (gu_mask == 0) 0x1F else gu_mask,
             .dn_multi_mask = if (dn_mask == 0) 0x1F else dn_mask,
+            .profile_digest = xe.profileDigest(xe.inspectDescriptors(all[0..count], all[count .. 2 * count], all[2 * count .. 3 * count])),
         },
     };
 }
@@ -477,6 +479,7 @@ pub fn loadRoutedFsr(
             .h5_mcg = all_h5_mcg,
             .gu_multi_mask = if (gu_mask == 0) 0x1F else gu_mask,
             .dn_multi_mask = if (dn_mask == 0) 0x1F else dn_mask,
+            .profile_digest = xe.profileDigest(xe.inspectDescriptors(all[0..count], all[count .. 2 * count], all[2 * count .. 3 * count])),
         },
         .fsr = pool,
     };
