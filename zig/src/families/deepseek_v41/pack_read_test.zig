@@ -107,7 +107,7 @@ test "DeepSeek pack reads: bounded scratch, repeated offsets, allocation refusal
         try t.expectError(error.OutOfMemory, refused.read(out[0..2], 0));
         try t.expectEqualSlices(u8, &.{ 0xad, 0xad }, out[0..2]);
     } else {
-        try refused.read(out[0..2], 0); // O_DIRECT refused at open (macOS too): buffered, no scratch to refuse
+        try refused.read(out[0..2], 0); // direct or F_NOCACHE unavailable/off: buffered, no scratch to refuse
         try t.expectEqualSlices(u8, bytes[0..2], out[0..2]);
         try t.expectEqual(@as(usize, 0), refused.scratch.len);
     }
@@ -116,4 +116,98 @@ test "DeepSeek pack reads: bounded scratch, repeated offsets, allocation refusal
     try ordinary.read(out[0..2], 1);
     try t.expectEqualSlices(u8, bytes[1..3], out[0..2]);
     try t.expectEqual(@as(usize, 0), ordinary.scratch.len);
+}
+
+extern "c" fn mincore(addr: *const anyopaque, len: usize, vec: [*]u8) c_int;
+
+fn macosCachedPages(fd: std.c.fd_t, len: usize, skip_first: usize) !usize {
+    const map = try std.posix.mmap(null, len, .{}, .{ .TYPE = .SHARED }, fd, 0);
+    defer std.posix.munmap(map);
+    const page = std.heap.pageSize();
+    const pages = (len + page - 1) / page;
+    const vec = try a.alloc(u8, pages);
+    defer a.free(vec);
+    try t.expectEqual(@as(c_int, 0), mincore(map.ptr, len, vec.ptr));
+    var n: usize = 0;
+    for (vec[@min(skip_first, pages)..]) |v| n += v & 1;
+    return n;
+}
+
+fn envLoadDirectIsOne() bool {
+    const raw = std.c.getenv("TF_LOAD_DIRECT") orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), "1");
+}
+
+test "DeepSeek pack reads: macOS F_NOCACHE bypasses UBC when TF_LOAD_DIRECT=1" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const want_nocache = envLoadDirectIsOne();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const n: usize = 4 << 20;
+    const bytes = try a.alloc(u8, n);
+    defer a.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i *% 29 +% i / 251);
+    try tmp.dir.writeFile(io, .{ .sub_path = "raw.bin", .data = bytes });
+    const raw_path = try tmp.dir.realPathFileAlloc(io, "raw.bin", a);
+    defer a.free(raw_path);
+    const raw_z = try a.dupeSentinel(u8, raw_path, 0);
+    defer a.free(raw_z);
+    const probe_fd = std.c.open(raw_z, .{ .ACCMODE = .RDONLY });
+    try t.expect(probe_fd >= 0);
+    defer _ = std.c.close(probe_fd);
+    core.checkpoint_file_cache.release(probe_fd);
+    try t.expectEqual(@as(usize, 0), try macosCachedPages(probe_fd, bytes.len, 0));
+    var direct_file = try reads.openDirect(raw_z);
+    defer if (direct_file) |*f| f.close();
+    var r = try reads.Reader.open(a, io, raw_z, true);
+    defer r.close();
+    const out = try a.alloc(u8, n);
+    defer a.free(out);
+    try r.read(out, 0);
+    try t.expectEqualSlices(u8, bytes, out);
+    if (want_nocache) {
+        try t.expect(direct_file != null);
+        try t.expect(direct_file.?.nocache and !direct_file.?.direct);
+        try t.expect(r.file == .direct and r.file.direct.nocache and !r.file.direct.direct);
+        try t.expectEqual(@as(usize, 0), try macosCachedPages(probe_fd, bytes.len, 0));
+        var off = try reads.Reader.open(a, io, raw_z, false);
+        defer off.close();
+        try t.expect(off.file == .buffered);
+    } else {
+        try t.expect(direct_file == null);
+        try t.expect(r.file == .buffered);
+        try t.expect(try macosCachedPages(probe_fd, bytes.len, 0) > 0);
+    }
+    var pack_tmp = t.tmpDir(.{});
+    defer pack_tmp.cleanup();
+    const image = try pack.image(a, &.{.{ .name = "w", .dtype = "U8", .shape = &.{n} }});
+    defer a.free(image);
+    const data_at = 8 + std.mem.readInt(u64, image[0..8], .little);
+    @memcpy(image[data_at..], bytes);
+    try pack_tmp.dir.writeFile(io, .{ .sub_path = "a.safetensors", .data = image });
+    const dir = try pack_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const shard = try pack_tmp.dir.realPathFileAlloc(io, "a.safetensors", a);
+    defer a.free(shard);
+    const shard_z = try a.dupeSentinel(u8, shard, 0);
+    defer a.free(shard_z);
+    const shard_fd = std.c.open(shard_z, .{ .ACCMODE = .RDONLY });
+    try t.expect(shard_fd >= 0);
+    defer _ = std.c.close(shard_fd);
+    core.checkpoint_file_cache.release(shard_fd);
+    try t.expectEqual(@as(usize, 0), try macosCachedPages(shard_fd, image.len, 0));
+    var p = try pack.Pack.open(a, io, dir);
+    defer p.deinit();
+    @memset(out, 0);
+    try p.read(io, p.get("w").?, .{ .offset = 0, .len = n }, out);
+    try t.expectEqualSlices(u8, bytes, out);
+    try t.expectEqual(@as(usize, 1), p.direct_handles.items.len);
+    if (want_nocache) {
+        try t.expect(p.direct_handles.items[0] != null);
+        try t.expect(p.direct_handles.items[0].?.nocache and !p.direct_handles.items[0].?.direct);
+        try t.expectEqual(@as(usize, 0), try macosCachedPages(shard_fd, image.len, 1));
+    } else {
+        try t.expect(p.direct_handles.items[0] == null);
+        try t.expect(try macosCachedPages(shard_fd, image.len, 1) > 0);
+    }
 }

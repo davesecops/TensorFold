@@ -19,10 +19,10 @@ pub const Scratch = struct {
     }
 };
 
-/// Opens a persistent O_DIRECT descriptor when supported by the OS and filesystem; null otherwise.
+/// Opens a persistent O_DIRECT or macOS F_NOCACHE descriptor when enabled and supported; null otherwise.
 pub fn openDirect(path: [:0]const u8) !?direct.File {
     var f = try direct.File.open(path);
-    if (f.direct) return f;
+    if (f.direct or f.nocache) return f;
     f.close();
     return null;
 }
@@ -126,7 +126,7 @@ pub const Reader = struct {
     scratch: direct.Buffer = &.{},
     owns_file: bool = true,
 
-    /// Direct only when `enabled` and the file system took O_DIRECT; otherwise one buffered read per call, as before.
+    /// Direct only when `enabled` and the OS took O_DIRECT or macOS F_NOCACHE; otherwise buffered as before.
     pub fn open(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, enabled: bool) !Reader {
         if (enabled) {
             if (try openDirect(path)) |f| return .{ .gpa = gpa, .io = io, .file = .{ .direct = f } };
