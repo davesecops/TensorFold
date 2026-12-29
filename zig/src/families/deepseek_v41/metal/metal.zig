@@ -28,6 +28,7 @@ pub const moe = @import("moe.zig");
 pub const forward = @import("forward.zig");
 pub const round_prof = @import("round_clock_prof.zig");
 pub const prompt = @import("prompt.zig");
+pub const hetero = @import("hetero.zig");
 pub const prompt_layer = @import("prompt_layer.zig");
 pub const prompt_scratch = @import("prompt_scratch.zig");
 pub const dspark = @import("dspark.zig");
@@ -94,6 +95,7 @@ test {
     _ = ctx;
     _ = forward;
     _ = prompt;
+    _ = hetero;
     _ = prompt_scratch;
     _ = dspark;
     _ = dspark_plan;

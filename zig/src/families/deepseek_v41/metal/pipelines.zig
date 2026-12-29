@@ -217,7 +217,7 @@ pub const Pipelines = struct {
         errdefer if (p.mx) |mx| mx.deinit();
         const fast = native and try env.read(bool, "TF_DSV41_FAST_MMA", false);
         const fp16 = native and try env.read(bool, "TF_DSV41_FP16_PREFILL", false);
-        const split = native and try env.read(u32, "TF_DSV41_CPU_AMX", 0) != 0;
+        const split = native and (try @import("hetero.zig").readOffload(true)).cpu_pct != 0;
         p.prompt_fast = if (fast or fp16) try fast_prefill.Projections.load(device, fast) else null;
         errdefer if (p.prompt_fast) |pf| pf.deinit();
         try p.xmma.enablePrompt(a, device, false, fast, split);

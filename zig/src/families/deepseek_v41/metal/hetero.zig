@@ -6,6 +6,47 @@ const ane_shared = @import("ane_shared.zig");
 
 pub const HostExpertPtrs = weights.HostExpertPtrs;
 
+/// Maximum routed-expert CPU AMX share (%) accepted by TF_DSV41_CPU_AMX.
+pub const max_cpu_amx: u32 = 40;
+
+/// Existing default CPU AMX share (%) when ANE shared offload is off and TF_DSV41_CPU_AMX is unset.
+pub const default_cpu_amx_no_ane: u32 = 0;
+
+/// Resolved prefill offload configuration from TF_DSV41_ANE_SHARED and TF_DSV41_CPU_AMX.
+pub const OffloadConfig = struct {
+    cpu_pct: u32,
+    use_ane: bool,
+};
+
+/// Resolves CPU AMX share (%): ANE=1 defaults unset AMX to 0, explicit overrides win, ANE=0 keeps `no_ane_default`.
+pub fn resolveCpuAmxPct(use_ane: bool, explicit_amx: ?u32, allow_amx: bool, no_ane_default: u32) u32 {
+    if (!allow_amx) return 0;
+    if (explicit_amx) |pct| return @min(pct, max_cpu_amx);
+    return if (use_ane) 0 else @min(no_ane_default, max_cpu_amx);
+}
+
+/// Parses raw TF_DSV41_ANE_SHARED and TF_DSV41_CPU_AMX strings using `no_ane_default` when ANE is off and AMX is unset.
+pub fn resolveOffloadRaw(raw_ane: ?[]const u8, raw_amx: ?[]const u8, allow_amx: bool, no_ane_default: u32) !OffloadConfig {
+    const env = @import("sys").environment;
+    const use_ane = try env.value(bool, "TF_DSV41_ANE_SHARED", raw_ane, false);
+    const explicit_amx = try env.value(?u32, "TF_DSV41_CPU_AMX", raw_amx, null);
+    return .{
+        .cpu_pct = resolveCpuAmxPct(use_ane, explicit_amx, allow_amx, no_ane_default),
+        .use_ane = use_ane,
+    };
+}
+
+/// Reads process TF_DSV41_ANE_SHARED and TF_DSV41_CPU_AMX using strict environment validation.
+pub fn readOffload(allow_amx: bool) !OffloadConfig {
+    const env = @import("sys").environment;
+    return resolveOffloadRaw(
+        env.Process.get(.{}, "TF_DSV41_ANE_SHARED"),
+        env.Process.get(.{}, "TF_DSV41_CPU_AMX"),
+        allow_amx,
+        default_cpu_amx_no_ane,
+    );
+}
+
 pub const HostExl3Mat = extern struct {
     trellis: ?[*]const u8,
     su: ?[*]const u16,
@@ -107,9 +148,9 @@ pub const Worker = struct {
 
     /// Variant that allows disabling CPU AMX routed offload (e.g. Hybrid EXL3 mode with native FP8 ANE shared offload).
     pub fn createFor(device: mtl.Device, layers: []const weights.Layer, first: u32, c: *const @import("dsv41").config.Config, allow_amx: bool) !?*Worker {
-        const env = @import("sys").environment;
-        const cpu_pct = if (allow_amx) try env.read(u32, "TF_DSV41_CPU_AMX", 0) else 0;
-        const use_ane = try env.read(bool, "TF_DSV41_ANE_SHARED", false);
+        const offload = try readOffload(allow_amx);
+        const cpu_pct = offload.cpu_pct;
+        const use_ane = offload.use_ane;
         if (cpu_pct == 0 and !use_ane) return null;
         const builtin = @import("builtin");
         if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.UnsupportedPromptHost;
@@ -132,12 +173,12 @@ pub const Worker = struct {
         w.* = .{
             .allocator = a,
             .event = ev,
-            .cpu_pct = @min(cpu_pct, 40),
+            .cpu_pct = cpu_pct,
             .ane_pool = pool,
             .picks_gpu = picks_gpu,
         };
         w.thread = try std.Thread.spawn(.{}, workLoop, .{w});
-        std.log.info("dsv41 prompt AMX {d}%, ANE dies {d}", .{ cpu_pct, if (pool) |ap| ap.num_dies else 0 });
+        std.log.info("dsv41 prompt AMX {d}%, ANE dies {d}", .{ w.cpu_pct, if (pool) |ap| ap.num_dies else 0 });
         return w;
     }
 
@@ -150,8 +191,7 @@ pub const Worker = struct {
         w.allocator.destroy(w);
     }
 
-    /// The chunk bounds in-flight jobs to fewer than eight. Commit the producer
-    /// before publishing so an encode failure cannot strand an unsignalled job.
+    /// Commit `producer` before publishing so an encode failure cannot strand an unsignalled job (<8 in flight).
     pub fn publish(w: *Worker, job: Job, producer: mtl.CommandBuffer) u64 {
         const t = w.calls;
         w.calls += 1;
@@ -209,3 +249,41 @@ pub const Worker = struct {
         }
     }
 };
+
+test "dsv41 prefill: hetero AMX/ANE default matrix disables unset AMX under ANE=1 and preserves overrides" {
+    const t = std.testing;
+    const def = default_cpu_amx_no_ane;
+    const c1 = try resolveOffloadRaw("1", null, true, def);
+    try t.expect(c1.use_ane);
+    try t.expectEqual(@as(u32, 0), c1.cpu_pct);
+    const c2 = try resolveOffloadRaw("1", "14", true, def);
+    try t.expect(c2.use_ane);
+    try t.expectEqual(@as(u32, 14), c2.cpu_pct);
+    const c3 = try resolveOffloadRaw("0", null, true, def);
+    try t.expect(!c3.use_ane);
+    try t.expectEqual(def, c3.cpu_pct);
+    const c4 = try resolveOffloadRaw("0", "0", true, def);
+    try t.expect(!c4.use_ane);
+    try t.expectEqual(@as(u32, 0), c4.cpu_pct);
+    const c5 = try resolveOffloadRaw("0", "14", true, def);
+    try t.expect(!c5.use_ane);
+    try t.expectEqual(@as(u32, 14), c5.cpu_pct);
+    const c_blank = try resolveOffloadRaw("1", "", true, def);
+    try t.expect(c_blank.use_ane);
+    try t.expectEqual(@as(u32, 0), c_blank.cpu_pct);
+    const c_disallowed = try resolveOffloadRaw("1", "14", false, def);
+    try t.expect(c_disallowed.use_ane);
+    try t.expectEqual(@as(u32, 0), c_disallowed.cpu_pct);
+    // Non-zero ANE=0 default proves ANE=1 actively suppresses unset AMX while ANE=0 preserves it.
+    try t.expectEqual(@as(u32, 0), (try resolveOffloadRaw("1", null, true, 14)).cpu_pct);
+    try t.expectEqual(@as(u32, 0), (try resolveOffloadRaw("1", "", true, 14)).cpu_pct);
+    try t.expectEqual(@as(u32, 14), (try resolveOffloadRaw("1", "14", true, 14)).cpu_pct);
+    try t.expectEqual(@as(u32, 14), (try resolveOffloadRaw("0", null, true, 14)).cpu_pct);
+    try t.expectEqual(@as(u32, 0), (try resolveOffloadRaw("0", "0", true, 14)).cpu_pct);
+    try t.expectEqual(@as(u32, 14), (try resolveOffloadRaw(null, null, true, 14)).cpu_pct);
+    try t.expectEqual(@as(u32, max_cpu_amx), resolveCpuAmxPct(false, 99, true, def));
+    // Strict validation refuses out-of-range AMX shares and non-flag ANE values.
+    try t.expectError(error.InvalidEnvironment, resolveOffloadRaw("1", "41", true, def));
+    try t.expectError(error.InvalidEnvironment, resolveOffloadRaw("1", "bad", true, def));
+    try t.expectError(error.InvalidEnvironment, resolveOffloadRaw("2", "0", true, def));
+}

@@ -137,7 +137,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DSV41_FP8_DECODE", .scope = .metal, .kind = .flag, .forms = "0 or 1 (with BF16_PREFILL, pack selected FP8 projections for decode MMA, default 0)" },
     .{ .name = "TF_DSV41_FAST_MMA", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 enables relaxed-reduction 64x64 fp8_mma/mv_mma and linear-K experts_mma on prefill; default 0 keeps bit-exact stock trees)" },
     .{ .name = "TF_DSV41_FP16_PREFILL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 builds a pre-scaled FP16 RAM shadow of dense FP8 weights for faster prompt prefill; default 0)" },
-    .{ .name = "TF_DSV41_CPU_AMX", .scope = .metal, .kind = .u32, .max = 40, .forms = "0 (off) or 1 to 40: percent of routed MXFP4 expert pairs co-executed on CPU AMX during prefill" },
+    .{ .name = "TF_DSV41_CPU_AMX", .scope = .metal, .kind = .u32, .max = 40, .forms = "0 (off; default 0 when TF_DSV41_ANE_SHARED=1) or 1 to 40: percent of routed expert pairs on CPU AMX during prefill" },
     .{ .name = "TF_DSV41_ANE_SHARED", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 offloads the shared expert to Dual ANE in parallel with GPU/CPU routed experts during prefill; default 0)" },
     .{ .name = "TF_DSV41_BF16_PREFILL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 packs normal FP8 weights as lane-ordered BF16 for prompt MMA, default 0)" },
     .{ .name = "TF_DSV41_FP4_PREFILL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 stripes release MXFP4 weights at load or uses pre-striped zero-copy overlay, default 0)" },
