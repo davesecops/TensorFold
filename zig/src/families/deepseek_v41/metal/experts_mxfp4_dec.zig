@@ -101,3 +101,7 @@ test "xdec shape guard requires 64-aligned expert width" {
     try std.testing.expectError(error.BadExpertShape, check(.{ .rows = 16, .k = 5120, .n = 32, .experts = 16, .topk = 6 }));
     try std.testing.expectError(error.BadExpertShape, check(.{ .rows = 16, .k = 5120, .n = 96, .experts = 16, .topk = 6 }));
 }
+
+test {
+    _ = @import("dense_mxfp4_test.zig");
+}
