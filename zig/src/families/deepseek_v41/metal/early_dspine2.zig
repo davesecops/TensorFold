@@ -358,7 +358,13 @@ pub const Early = struct {
             return;
         };
 
-        x.encodeOneWithTail(ce, glob_pool, .{
+        // Target CB4 just ran `syncKvFp4` on L20 (`global_kv_layer`); check pure host metadata (no GPU stall!)
+        const glob_fp4: ?mtl.Buffer = if (x.p.attn.nvfp4 != null and glob_region.pool_off == 0) blk: {
+            const fc = glob_region.fp4 orelse break :blk null;
+            break :blk if (fc.last_end == g.start + n and fc.valid_rows > 0) fc.buf else null;
+        } else null;
+
+        x.encodeOneWithTail(ce, glob_pool, glob_fp4, .{
             .cx = &x.cx,
             .c = x.c,
             .target_kv = &ts.kv,

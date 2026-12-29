@@ -887,6 +887,167 @@ struct TfDs2AttnSplitArgs {
   }
 }
 
+constant constexpr float kTfDs2Fp4Lut[16] = {
+    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+__attribute__((always_inline)) inline float tf_ds2_nvfp4_scale(uint c) {
+  const uint u = c & 0x7Fu;
+  if (u == 0x7Fu) return NAN;
+  const uint e = (u >> 3u) & 15u;
+  const uint m = u & 7u;
+  return (e == 0u) ? (float(m) * 0x1p-9f) : as_type<float>(((e + 120u) << 23u) | (m << 20u));
+}
+
+// Packed NVFP4 (288 B/row) Global-768 variant of `tf_dsv41_dspine2_attn_part` (3.56x fewer L20 KV bytes, 0-ULP).
+[[kernel, max_total_threads_per_threadgroup(512)]] void tf_dsv41_dspine2_attn_part_fp4(
+    const device uint4* Q [[buffer(0)]],
+    const device uint4* OWN_RING [[buffer(1)]],
+    const device uchar* GLOB_FP4 [[buffer(2)]],
+    const device int* GLOB_SLOTS [[buffer(3)]],
+    const device uint4* BLOCK_KV [[buffer(4)]],
+    const device TfDs2AttnAsk* ASKS [[buffer(5)]],
+    device float* PARTS [[buffer(6)]],
+    constant TfDs2AttnSplitArgs& a [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint4 kbuf[4][64];
+  threadgroup uchar kval[4];
+  const uint h = tg.x, sp = tg.y, j = tg.z;
+  if (h >= a.heads || sp >= a.splits || j >= a.asks || sg >= a.n) return;
+
+  const TfDs2AttnAsk ask = ASKS[j];
+  const uint row = j * a.n + sg;
+  const uint nthreads = 32u * a.n;
+  const float fp4_lut = kTfDs2Fp4Lut[lane & 15u];
+
+  float q[16];
+  const ulong qat = (ulong(row) * a.heads + h) * (TF_DS2_D / 8u) + 2u * lane;
+  tf_ds2_x16(TfDs2Key{Q[qat], Q[qat + 1u]}, q);
+
+  TfDs2Acc s;
+  s.m = TF_DS2_NEG;
+  s.l = 0.0f;
+  for (uint i = 0; i < 16u; ++i) s.acc[i] = 0.0f;
+
+  // 1. Local Window KV partition (BF16)
+  const uint win_per = (ask.win_count + a.splits - 1u) / a.splits;
+  const uint w0 = sp * win_per;
+  const uint w1 = min(ask.win_count, w0 + win_per);
+  for (uint k0 = w0; k0 < w1; k0 += 4u) {
+    const uint kn = min(4u, w1 - k0);
+    for (uint idx = tid; idx < kn * 64u; idx += nthreads) {
+      const uint u = idx >> 6, w = idx & 63u;
+      const uint krow = ask.own_base + ((ask.win_first_mod + k0 + u) % a.window);
+      kbuf[u][w] = OWN_RING[ulong(krow) * 64u + w];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint u = 0; u < kn; u += 2u) {
+      TfDs2Key kk[2];
+      kk[0] = TfDs2Key{kbuf[u][2u * lane], kbuf[u][2u * lane + 1u]};
+      const bool has1 = (u + 1u) < kn;
+      kk[1] = has1 ? TfDs2Key{kbuf[u + 1u][2u * lane], kbuf[u + 1u][2u * lane + 1u]} : kk[0];
+      tf_ds2_batch(s, q, kk, has1 ? 3u : 1u, a.scale, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // 2. Global Sparse KV partition from packed NVFP4 L20 cache (288 B/row, convergent simd_shuffle unpack)
+  if (ask.anchor_pos > 0u && ask.glob_count > 0u) {
+    const device int* gslots = GLOB_SLOTS + ulong(j) * a.sparse_topk;
+    const uint glob_per = (ask.glob_count + a.splits - 1u) / a.splits;
+    const uint g0 = sp * glob_per;
+    const uint g1 = min(ask.glob_count, g0 + glob_per);
+    for (uint k0 = g0; k0 < g1; k0 += 4u) {
+      const uint kn = min(4u, g1 - k0);
+      if (tid < 4u) {
+        kval[tid] = (tid < kn && gslots[k0 + tid] >= 0) ? 1u : 0u;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const bool any_valid = (kval[0] | kval[1] | kval[2] | kval[3]) != 0u;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!any_valid) continue;
+      for (uint u = sg; u < kn; u += a.n) {
+        const int gslot = gslots[k0 + u];
+        threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(kbuf[u]) + lane * 4u;
+        if (gslot >= 0) {
+          const device uchar* kp = GLOB_FP4 + ulong(ask.glob_pool_row0 + uint(gslot)) * 288ul;
+          const float sc = tf_ds2_nvfp4_scale(kp[256u + lane]);
+          const uint2 w = *reinterpret_cast<const device uint2*>(kp + lane * 8u);
+          const float4 lo0 = float4(simd_shuffle(fp4_lut, w.x & 0xFu), simd_shuffle(fp4_lut, (w.x >> 4u) & 0xFu),
+                                    simd_shuffle(fp4_lut, (w.x >> 8u) & 0xFu), simd_shuffle(fp4_lut, (w.x >> 12u) & 0xFu));
+          const float4 hi0 = float4(simd_shuffle(fp4_lut, (w.x >> 16u) & 0xFu), simd_shuffle(fp4_lut, (w.x >> 20u) & 0xFu),
+                                    simd_shuffle(fp4_lut, (w.x >> 24u) & 0xFu), simd_shuffle(fp4_lut, (w.x >> 28u) & 0xFu));
+          const float4 lo1 = float4(simd_shuffle(fp4_lut, w.y & 0xFu), simd_shuffle(fp4_lut, (w.y >> 4u) & 0xFu),
+                                    simd_shuffle(fp4_lut, (w.y >> 8u) & 0xFu), simd_shuffle(fp4_lut, (w.y >> 12u) & 0xFu));
+          const float4 hi1 = float4(simd_shuffle(fp4_lut, (w.y >> 16u) & 0xFu), simd_shuffle(fp4_lut, (w.y >> 20u) & 0xFu),
+                                    simd_shuffle(fp4_lut, (w.y >> 24u) & 0xFu), simd_shuffle(fp4_lut, (w.y >> 28u) & 0xFu));
+          dst4[0] = bfloat4(lo0 * sc);
+          dst4[1] = bfloat4(hi0 * sc);
+          dst4[2] = bfloat4(lo1 * sc);
+          dst4[3] = bfloat4(hi1 * sc);
+        } else {
+          const bfloat4 z = bfloat4(bfloat(0.0f));
+          dst4[0] = z;
+          dst4[1] = z;
+          dst4[2] = z;
+          dst4[3] = z;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint u = 0; u < kn; u += 2u) {
+        const uint v0 = kval[u] != 0u ? 1u : 0u;
+        const uint v1 = ((u + 1u) < kn && kval[u + 1u] != 0u) ? 2u : 0u;
+        const uint mask = v0 | v1;
+        if (mask != 0u) {
+          TfDs2Key kk[2];
+          kk[0] = TfDs2Key{kbuf[u][2u * lane], kbuf[u][2u * lane + 1u]};
+          kk[1] = ((u + 1u) < kn) ? TfDs2Key{kbuf[u + 1u][2u * lane], kbuf[u + 1u][2u * lane + 1u]} : kk[0];
+          tf_ds2_batch(s, q, kk, mask, a.scale, lane);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  // 3. Draft Block Self-Attention (split 0 only)
+  if (sp == 0u) {
+    for (uint k0 = 0; k0 < a.n; k0 += 4u) {
+      const uint kn = min(4u, a.n - k0);
+      for (uint idx = tid; idx < kn * 64u; idx += nthreads) {
+        const uint u = idx >> 6, w = idx & 63u;
+        kbuf[u][w] = BLOCK_KV[ulong(j * a.n + k0 + u) * 64u + w];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint u = 0; u < kn; u += 2u) {
+        const uint kt0 = k0 + u;
+        const uint kt1 = k0 + u + 1u;
+        const uint v0 = (a.causal_block == 0u || kt0 <= sg) ? 1u : 0u;
+        const uint v1 = ((u + 1u) < kn && (a.causal_block == 0u || kt1 <= sg)) ? 2u : 0u;
+        const uint mask = v0 | v1;
+        if (mask != 0u) {
+          TfDs2Key kk[2];
+          kk[0] = TfDs2Key{kbuf[u][2u * lane], kbuf[u][2u * lane + 1u]};
+          kk[1] = ((u + 1u) < kn) ? TfDs2Key{kbuf[u + 1u][2u * lane], kbuf[u + 1u][2u * lane + 1u]} : kk[0];
+          tf_ds2_batch(s, q, kk, mask, a.scale, lane);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  const ulong pidx = ((ulong(j) * a.heads + h) * a.n + sg) * a.splits + sp;
+  device float* dst = PARTS + pidx * TF_DS2_PART_STRIDE;
+  for (uint i = 0; i < 16u; ++i) dst[16u * lane + i] = s.acc[i];
+  if (lane == 0u) {
+    dst[512u] = s.m;
+    dst[513u] = s.l;
+  }
+}
+
 // Split-K Shared-KV Flash-MQA Merge + Sink + Inverse Compressed YaRN RoPE + optional fused o_groups act_quant.
 [[kernel, max_total_threads_per_threadgroup(512)]] void tf_dsv41_dspine2_attn_merge(
     const device float* PARTS [[buffer(0)]],

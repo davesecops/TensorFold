@@ -139,6 +139,8 @@ pub const Metal = struct {
     early_ds2: ?*early_ds2_.Early = null,
     rp: ?*round_prof.RoundProf = null,
     prep: Prep = undefined,
+    /// whether companion NVFP4 shadow buffers joined `parts.resident`
+    fp4_joined: bool = false,
     /// the highest device allocation seen by the memory hook
     peak: u64 = 0,
 
@@ -150,6 +152,8 @@ pub const Metal = struct {
         m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };
         m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing, .dspine2 = opt.drafts and parts.dspine2 != null });
         errdefer m.t.deinit();
+        m.joinFp4Resident();
+        errdefer m.leaveFp4Resident();
         if (opt.round_prof) {
             // a diagnostic: without memory for it the server runs unprofiled
             m.rp = round_prof.RoundProf.init(a) catch null;
@@ -183,6 +187,23 @@ pub const Metal = struct {
         try m.holdWarm();
         m.logBudget() catch |err| std.log.warn("dsv41 budget: {t}", .{err});
         return m;
+    }
+
+    fn joinFp4Resident(m: *Metal) void {
+        const res = m.parts.resident orelse return;
+        var bufs: std.ArrayList(mtl.Buffer) = .empty;
+        defer bufs.deinit(m.a);
+        for (m.t.slots) |*s| for (s.kv.regions) |r| if (r.fp4) |f| bufs.append(m.a, f.buf) catch {};
+        if (m.parts.env.p.attn.nvfp4) |*np| bufs.append(m.a, np.parts) catch {};
+        if (bufs.items.len > 0) m.fp4_joined = res.tryAddNow(bufs.items);
+    }
+
+    fn leaveFp4Resident(m: *Metal) void {
+        if (!m.fp4_joined) return;
+        m.fp4_joined = false;
+        const res = m.parts.resident orelse return;
+        for (m.t.slots) |*s| for (s.kv.regions) |r| if (r.fp4) |f| res.remove(f.buf);
+        if (m.parts.env.p.attn.nvfp4) |*np| res.remove(np.parts);
     }
 
     /// The idle ticker's target: macOS unwires an idle model in 1-2 s and a request then re-wires all of it first.
@@ -330,6 +351,7 @@ pub const Metal = struct {
                     if (r.pool) |b| slots += @as(u64, b.length());
                     if (r.keys) |b| slots += @as(u64, b.length());
                 }
+                if (r.fp4) |f| slots += @as(u64, f.buf.length());
                 if (r.carry) |b| slots += @as(u64, b.length());
                 if (r.inputs) |b| slots += @as(u64, b.length());
             }
@@ -365,6 +387,7 @@ pub const Metal = struct {
         if (m.ds2) |p| p.deinit();
         if (m.dp) |p| p.deinit();
         if (m.rp) |p| p.log();
+        m.leaveFp4Resident();
         m.t.deinit();
         if (m.rp) |p| p.deinit();
         if (m.parts.owner) |o| o.close(o.ctx);

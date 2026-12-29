@@ -583,12 +583,23 @@ pub const Pass = struct {
         };
 
         // 2. Encode the entire 3-stage + 2-hop Spine + Pass-1 Top-1024 + 7-step Tail in ONE command buffer!
+        const glob_fp4: ?mtl.Buffer = if (x.p.attn.nvfp4 != null and glob_region.pool_off == 0) blk: {
+            const fc = glob_region.fp4 orelse break :blk null;
+            const ratio = x.c.compressRatio(dc.global_kv_layer);
+            if (ratio == 0) break :blk null;
+            const need_rows: u32 = @min(@as(u32, @intCast(ask.start)) / ratio, fc.rows);
+            if (need_rows == 0 or fc.valid_rows < need_rows or fc.last_end < ask.start) break :blk null;
+            const pool_u16 = glob_pool.slice(u16, @as(usize, fc.rows) * 512);
+            const fp4_u8 = fc.buf.contents()[0 .. @as(usize, fc.rows) * kv.fp4_row_bytes];
+            break :blk if (kv.fp4SpotCheck(pool_u16, fp4_u8, need_rows)) fc.buf else null;
+        } else null;
+
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const t0 = if (x.prof) |q| q.clock() else 0;
         const cb = x.queue.commandBuffer();
         const e = cb.compute(.concurrent);
-        x.encodeOne(e, glob_pool) catch |err| {
+        x.encodeOneWithTail(e, glob_pool, glob_fp4, null) catch |err| {
             e.end();
             return err;
         };
@@ -622,10 +633,10 @@ pub const Pass = struct {
     };
 
     pub fn encodeOne(x: *const Pass, e: mtl.ComputeEncoder, glob_pool: mtl.Buffer) !void {
-        return x.encodeOneWithTail(e, glob_pool, null);
+        return x.encodeOneWithTail(e, glob_pool, null, null);
     }
 
-    pub fn encodeOneWithTail(x: *const Pass, e: mtl.ComputeEncoder, glob_pool: mtl.Buffer, commit_tail: ?CommitTail) !void {
+    pub fn encodeOneWithTail(x: *const Pass, e: mtl.ComputeEncoder, glob_pool: mtl.Buffer, glob_fp4: ?mtl.Buffer, commit_tail: ?CommitTail) !void {
         const dc = &x.w.dc;
         const B: u32 = dc.block_size;
         const BM1: u32 = B - 1;
@@ -712,7 +723,7 @@ pub const Pass = struct {
             const ma = try layer.mixNorm(&cx, e, io.x, stage_w.hc_attn, x.s.mix_a, io.pre, stage_w.attn_norm, .{ x.s.h, x.s.hn, x.s.hq });
             e.barrier();
             layer.mixFin(&cx, e, ma);
-            try x.encodeStageAttention(&cx, e, stage_w, st, glob_pool);
+            try x.encodeStageAttentionWith(&cx, e, stage_w, st, glob_pool, glob_fp4);
             e.barrier();
 
             if (dc.hopForStage(@intCast(st))) |hop| {
@@ -840,6 +851,10 @@ pub const Pass = struct {
     }
 
     pub fn encodeStageAttention(x: *const Pass, cx: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, stage_idx: usize, glob_pool: mtl.Buffer) !void {
+        return x.encodeStageAttentionWith(cx, e, w, stage_idx, glob_pool, null);
+    }
+
+    pub fn encodeStageAttentionWith(x: *const Pass, cx: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, stage_idx: usize, glob_pool: mtl.Buffer, glob_fp4: ?mtl.Buffer) !void {
         const dc = &x.w.dc;
         const s = x.s;
         const gp = &x.p.glue;
@@ -882,7 +897,7 @@ pub const Pass = struct {
         const q_ref = if (fuse) s.q else s.qrope;
         e.barrier();
 
-        dp.encodeSharedAttnSplitK(&x.dsp, e, q_ref, .{ .buf = x.cx.own_swa_rings[stage_idx] }, .{ .buf = glob_pool }, x.db.glob_slots, x.db.block_kv, x.db.attn_ask, x.db.attn_parts, w.sink, rope_table, if (fuse_actq) s.oq else s.o, .{
+        const split_args: dp.AttnSplitArgs = .{
             .asks = 1,
             .n = R,
             .heads = dc.num_heads,
@@ -892,7 +907,12 @@ pub const Pass = struct {
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))),
             .o_groups = if (fuse_actq) dc.o_groups else 0,
             .splits = DraftBufs.attn_splits,
-        });
+        };
+        if (glob_fp4) |fp4_b| {
+            dp.encodeSharedAttnSplitKFp4(&x.dsp, e, q_ref, .{ .buf = x.cx.own_swa_rings[stage_idx] }, .{ .buf = fp4_b }, x.db.glob_slots, x.db.block_kv, x.db.attn_ask, x.db.attn_parts, w.sink, rope_table, if (fuse_actq) s.oq else s.o, split_args);
+        } else {
+            dp.encodeSharedAttnSplitK(&x.dsp, e, q_ref, .{ .buf = x.cx.own_swa_rings[stage_idx] }, .{ .buf = glob_pool }, x.db.glob_slots, x.db.block_kv, x.db.attn_ask, x.db.attn_parts, w.sink, rope_table, if (fuse_actq) s.oq else s.o, split_args);
+        }
         e.barrier();
         if (fuse_actq) try layer_attn.outputQuantized(cx, e, w) else try layer_attn.output(cx, e, w);
     }

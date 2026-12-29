@@ -256,6 +256,7 @@ pub const Pipelines = struct {
     early_accept: mtl.Pipeline,
     attn_bf16: mtl.Pipeline,
     attn_part: mtl.Pipeline,
+    attn_part_fp4: mtl.Pipeline,
     attn_merge: mtl.Pipeline,
     // dspine2_spine.metal
     aux_concat_norm: mtl.Pipeline,
@@ -312,6 +313,8 @@ pub const Pipelines = struct {
         errdefer p.attn_bf16.deinit();
         p.attn_part = try mtl.Pipeline.init(device, lib_attn, "tf_dsv41_dspine2_attn_part", false);
         errdefer p.attn_part.deinit();
+        p.attn_part_fp4 = try mtl.Pipeline.init(device, lib_attn, "tf_dsv41_dspine2_attn_part_fp4", false);
+        errdefer p.attn_part_fp4.deinit();
         p.attn_merge = try mtl.Pipeline.init(device, lib_attn, "tf_dsv41_dspine2_attn_merge", false);
         errdefer p.attn_merge.deinit();
 
@@ -382,6 +385,7 @@ pub const Pipelines = struct {
         p.early_accept.deinit();
         p.attn_bf16.deinit();
         p.attn_part.deinit();
+        p.attn_part_fp4.deinit();
         p.attn_merge.deinit();
         p.aux_concat_norm.deinit();
         p.aux_gate_silu.deinit();
@@ -491,8 +495,45 @@ pub fn encodeSharedAttnSplitK(
     o: Ref,
     a: AttnSplitArgs,
 ) void {
-    e.setPipeline(p.attn_part);
-    bind(e, &.{ q, own_ring, glob_pool, glob_slots, block_kv, asks_ref, parts });
+    encodeSharedAttnSplitKWith(p, p.attn_part, e, q, own_ring, glob_pool, glob_slots, block_kv, asks_ref, parts, sk, cs, o, a);
+}
+
+pub fn encodeSharedAttnSplitKFp4(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    q: Ref,
+    own_ring: Ref,
+    glob_fp4: Ref,
+    glob_slots: Ref,
+    block_kv: Ref,
+    asks_ref: Ref,
+    parts: Ref,
+    sk: Ref,
+    cs: Ref,
+    o: Ref,
+    a: AttnSplitArgs,
+) void {
+    encodeSharedAttnSplitKWith(p, p.attn_part_fp4, e, q, own_ring, glob_fp4, glob_slots, block_kv, asks_ref, parts, sk, cs, o, a);
+}
+
+fn encodeSharedAttnSplitKWith(
+    p: *const Pipelines,
+    part_pipe: mtl.Pipeline,
+    e: mtl.ComputeEncoder,
+    q: Ref,
+    own_ring: Ref,
+    glob_kv: Ref,
+    glob_slots: Ref,
+    block_kv: Ref,
+    asks_ref: Ref,
+    parts: Ref,
+    sk: Ref,
+    cs: Ref,
+    o: Ref,
+    a: AttnSplitArgs,
+) void {
+    e.setPipeline(part_pipe);
+    bind(e, &.{ q, own_ring, glob_kv, glob_slots, block_kv, asks_ref, parts });
     e.setValue(a, 7);
     e.dispatchGroups(mtl.Size.of(a.heads, a.splits, a.asks), mtl.Size.of(32 * a.n, 1, 1));
     e.barrier();
