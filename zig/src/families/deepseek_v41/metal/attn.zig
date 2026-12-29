@@ -151,6 +151,8 @@ pub fn encodeWithFin(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Lay
     e.barrier();
     const fuse = x.p.fused.fused_attn;
     const fuse_actq = fuse and x.p.attn.decodeNax() == null and x.p.attn.sgmm_pipes == null and c.o_groups > 0 and c.heads % c.o_groups == 0 and (segs.len == 1 or tab != null);
+    const nvfp4_cap = D == 512 and x.p.attn.decodeNax() == null and x.p.attn.sgmm_pipes == null and x.p.attn.nvfp4Active(c.heads, R);
+    const nvfp4_on = segs.len == 1 and tab == null and nvfp4_cap;
     const positions: u32 = @intCast(x.tables.positions);
     // RoPE on each head's last 64 dims, the index queries' RoPE; the latent's index key and its RoPE
     if (fuse) {
@@ -189,12 +191,14 @@ pub fn encodeWithFin(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Lay
             if (tab) |t| each.ikNormRopePack(x, e, w, ratio, t) else for (segs) |*px| {
                 f.ikNormRopePack(&x.p.fused, e, cv(f.Ref, px.row(s.ik, c.index_dim * 2)), cv(f.Ref, w.ix_k_norm.?), cv(f.Ref, kv.keysRef(&px.slot.regions[l])), cv(f.Ref, px.byRatio(Meta.cpos, ratio)), cv(f.Ref, table), cv(f.Ref, px.byRatio(Meta.dest, ratio)), px.rows, positions, c.eps);
             }
+            if (nvfp4_on) syncKvFp4(&segs[0], e, l, ratio) else for (segs) |*px| kv.invalidateFp4(&px.slot.regions[l]);
         } else {
             g.rmsnorm(gp, e, s.ik, w.ix_k_norm.?, s.ikn, R, c.index_dim, c.eps);
             if (tab) |t| each.roundTrip(x, e, ratio, t) else for (segs) |*px| {
                 cp.fp4rt(&x.p.compress, e, px.row(s.latr, D * 2), kv.poolRef(&px.slot.regions[l]), px.byRatio(Meta.dest, ratio), px.rows, D);
             }
             e.barrier();
+            if (nvfp4_on) syncKvFp4(&segs[0], e, l, ratio) else for (segs) |*px| kv.invalidateFp4(&px.slot.regions[l]);
             try g.rope(gp, e, s.ikn, s.ikr, cpos, table, R, 1, c.index_dim, positions);
             e.barrier();
             if (tab) |t| each.pack(x, e, ratio, t) else for (segs) |*px| {
@@ -207,7 +211,24 @@ pub fn encodeWithFin(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Lay
     if ((ix_src and !fuse_ixq) or kv_src) e.barrier();
     if (ix_src) try indexer.select(x, e, w, ratio, tab);
     // sparse attention over the window and the selected compressed rows, each slot's rows over its own state
-    if (tab) |t| try each.attendWith(x, e, w, ratio, t, q_ref, if (fuse_actq) s.oq else s.o, if (fuse_actq) c.o_groups else 0) else for (segs, 0..) |*px, si| {
+    if (tab) |t| {
+        if (ratio > 0 and nvfp4_cap and allSegsHaveFp4(segs, c, l)) {
+            const b: attn.Bind = .{
+                .q = cv(attn.Ref, q_ref),
+                .w = cv(attn.Ref, q_ref),
+                .c = cv(attn.Ref, q_ref),
+                .i = cv(attn.Ref, s.sel),
+                .m = cv(attn.Ref, x.metaRow(Meta.attn_comp, 8)),
+                .sk = cv(attn.Ref, w.sink),
+                .cs = cv(attn.Ref, table),
+                .o = cv(attn.Ref, if (fuse_actq) s.oq else s.o),
+            };
+            const call: attn.Call = .{ .rows = R, .heads = c.heads, .out = .bf16, .o_groups = if (fuse_actq) c.o_groups else 0 };
+            try attn.encodeDecodeNvfp4Segs(&x.p.attn, e, b, cv(attn.Ref, t), cv(attn.Ref, segs_.rowSlots(x)), call);
+        } else {
+            try each.attendWith(x, e, w, ratio, t, q_ref, if (fuse_actq) s.oq else s.o, if (fuse_actq) c.o_groups else 0);
+        }
+    } else for (segs, 0..) |*px, si| {
         const region = &px.slot.regions[l];
         const src = px.slot.source(c, l);
         const b: attn.Bind = .{
@@ -233,12 +254,48 @@ pub fn encodeWithFin(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Lay
             try attn.sgmm.encodeDecode(sp, e, attn.sgmmBind(b), cv(attn.sgmm.Ref, s.sgmm_parts), attn.sgmmCall(call), max_keys);
         } else if (ratio == 0) {
             try attn.encodeDecodeSwa(&x.p.attn, e, b, call);
+        } else if (nvfp4_on and src != null and src.?.fp4 != null) {
+            const max_keys = px.keys(ratio);
+            const fp4 = src.?.fp4.?;
+            if (!kv_src and max_keys > 0) {
+                const need_rows: u32 = @min(@max((px.p0 + px.rows) / ratio, max_keys), fp4.rows);
+                if (!kv.fp4ReadyForRead(fp4, need_rows, px.p0 + px.rows) or fp4.last_p0 != px.p0 or fp4.last_end != px.p0 + px.rows) {
+                    attn.encodeKvPackNvfp4(&x.p.attn, e, cv(attn.Ref, kv.poolRef(src.?)), .{ .buf = fp4.buf }, 0, need_rows);
+                    e.barrier();
+                    kv.markFp4Synced(src.?, need_rows, px.p0, px.p0 + px.rows);
+                }
+            }
+            var b_fp4 = b;
+            b_fp4.c = .{ .buf = fp4.buf, .off = 0 };
+            try attn.encodeDecodeNvfp4(&x.p.attn, e, b_fp4, call, max_keys);
         } else {
             try attn.encodeDecodeComp(&x.p.attn, e, b, call, px.keys(ratio));
         }
     }
     e.barrier();
     if (fuse_actq) try outputQuantized(x, e, w) else try output(x, e, w);
+}
+
+fn allSegsHaveFp4(segs: []const Ctx, c: *const @import("dsv41").config.Config, l: u32) bool {
+    for (segs) |*px| {
+        const src = px.slot.source(c, l) orelse return false;
+        if (src.fp4 == null) return false;
+    }
+    return true;
+}
+
+/// Sync a KV source's 288 B/row NVFP4 shadow concurrently with `ikNormRopePack` using exact generation tracking.
+fn syncKvFp4(px: *const Ctx, e: mtl.ComputeEncoder, l: u32, ratio: u32) void {
+    const region = &px.slot.regions[l];
+    const fp4 = region.fp4 orelse return;
+    if (region.pool_off != 0) return;
+    const pre_rows: u32 = @min(px.p0 / ratio, fp4.rows);
+    if (kv.needsFp4FullPack(fp4, px.p0, pre_rows)) {
+        attn.encodeKvPackNvfp4(&px.p.attn, e, cv(attn.Ref, kv.poolRef(region)), .{ .buf = fp4.buf }, 0, pre_rows);
+    }
+    attn.encodeKvPackNvfp4Rows(&px.p.attn, e, cv(attn.Ref, kv.poolRef(region)), .{ .buf = fp4.buf }, cv(attn.Ref, px.byRatio(Meta.dest, ratio)), px.rows, fp4.rows);
+    const post_rows: u32 = @min((px.p0 + px.rows) / ratio, fp4.rows);
+    kv.markFp4Synced(region, post_rows, px.p0, px.p0 + px.rows);
 }
 
 /// Whether the opt-in fast decode is loaded: only then may a wave be batched, else every item keeps its barrier.

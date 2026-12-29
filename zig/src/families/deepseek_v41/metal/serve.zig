@@ -111,6 +111,18 @@ pub fn forwardRows(c: *const host.config.Config) u32 {
     return forwardRowsFor(c, false);
 }
 
+/// Effective DSpine2 tail slots: explicit `TF_DSV41_DRAFT_DEPTH` wins, else cap at `forward_rows - 1`.
+pub fn effectiveTailSlots(block_size: u32, forward_rows: u32, env_cap: ?usize) u32 {
+    if (env_cap) |cap| return @intCast(@max(1, @min(cap, block_size)));
+    if (forward_rows <= 1) return @max(1, block_size);
+    return @max(1, @min(block_size, forward_rows - 1));
+}
+
+/// Unwired target memory estimate including optional NVFP4 Split-K `parts` buffer (`16,908,288` B when active).
+pub fn unwiredTargetBytes(pool_bytes: u64, scratch: u64, rope: u64, decode: u64, slots: u64, nvfp4_parts: u64) u64 {
+    return pool_bytes +| scratch +| rope +| decode +| slots +| nvfp4_parts;
+}
+
 /// Whether `serve` advertises kept states: an EXL3 pack keeps them but runs no speculative warm pass, nor its cut.
 pub fn keptStates(c: *const host.config.Config, on: bool) bool {
     return on and c.format != .exl3;
@@ -130,6 +142,8 @@ pub const Metal = struct {
     early_ds2: ?*early_ds2_.Early = null,
     rp: ?*round_prof.RoundProf = null,
     prep: Prep = undefined,
+    /// whether companion NVFP4 shadow buffers joined `parts.resident`
+    fp4_joined: bool = false,
     /// the highest device allocation seen by the memory hook
     peak: u64 = 0,
 
@@ -141,25 +155,31 @@ pub const Metal = struct {
         m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };
         m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing, .dspine2 = opt.drafts and parts.dspine2 != null });
         errdefer m.t.deinit();
+        m.joinFp4Resident();
+        errdefer m.leaveFp4Resident();
         if (opt.round_prof) {
             // a diagnostic: without memory for it the server runs unprofiled
             m.rp = round_prof.RoundProf.init(a) catch null;
             m.t.prof = m.rp;
         }
         errdefer if (m.rp) |p| p.deinit();
+        errdefer if (m.early_ds2) |ey| ey.deinit();
+        errdefer if (m.ds2) |p| p.deinit();
+        errdefer if (m.early) |ey| ey.deinit();
+        errdefer if (m.dp) |p| p.deinit();
         const e = parts.env;
         if (opt.drafts) {
             if (parts.dspine2) |w| {
                 m.ds2 = try dspine2.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, m.t, opt.slots);
-                errdefer m.ds2.?.deinit();
+                if (!m.ds2.?.tail_slots_from_env) {
+                    m.ds2.?.tail_slots = effectiveTailSlots(w.dc.block_size, forwardRowsFor(e.c, m.hasHybridExl3()), null);
+                }
                 if (opt.early) m.early_ds2 = try early_ds2_.Early.init(a, m.ds2.?);
-                errdefer if (m.early_ds2) |ey| ey.deinit();
                 m.ds2.?.early = m.early_ds2;
                 m.t.behind = m.ds2.?.behind();
                 m.ds2.?.prof = m.rp;
             } else if (parts.dspark) |w| {
                 m.dp = try dspark.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, .{ .slots = opt.slots, .candidates = @min(candidates, e.c.vocab), .gpu_chain = opt.gpu_chain, .markov_topk = opt.markov_topk, .trees = opt.trees, .narrow = opt.narrow });
-                errdefer m.dp.?.deinit();
                 m.ad = .{ .x = m.dp.?, .t = m.t };
                 if (opt.early) m.early = try early_.Early.init(a, m.dp.?);
                 m.ad.early = m.early;
@@ -170,6 +190,23 @@ pub const Metal = struct {
         try m.holdWarm();
         m.logBudget() catch |err| std.log.warn("dsv41 budget: {t}", .{err});
         return m;
+    }
+
+    fn joinFp4Resident(m: *Metal) void {
+        const res = m.parts.resident orelse return;
+        var bufs: std.ArrayList(mtl.Buffer) = .empty;
+        defer bufs.deinit(m.a);
+        for (m.t.slots) |*s| for (s.kv.regions) |r| if (r.fp4) |f| bufs.append(m.a, f.buf) catch return;
+        if (m.parts.env.p.attn.nvfp4) |*np| bufs.append(m.a, np.parts) catch return;
+        if (bufs.items.len > 0) m.fp4_joined = res.tryAddNow(bufs.items);
+    }
+
+    fn leaveFp4Resident(m: *Metal) void {
+        if (!m.fp4_joined) return;
+        m.fp4_joined = false;
+        const res = m.parts.resident orelse return;
+        for (m.t.slots) |*s| for (s.kv.regions) |r| if (r.fp4) |f| res.remove(f.buf);
+        if (m.parts.env.p.attn.nvfp4) |*np| res.remove(np.parts);
     }
 
     /// The idle ticker's target: macOS unwires an idle model in 1-2 s and a request then re-wires all of it first.
@@ -317,12 +354,14 @@ pub const Metal = struct {
                     if (r.pool) |b| slots += @as(u64, b.length());
                     if (r.keys) |b| slots += @as(u64, b.length());
                 }
+                if (r.fp4) |f| slots += @as(u64, f.buf.length());
                 if (r.carry) |b| slots += @as(u64, b.length());
                 if (r.inputs) |b| slots += @as(u64, b.length());
             }
             if (s.kv.taps) |b| slots += @as(u64, b.length());
         }
-        const target_bytes = pool_bytes +| scratch +| rope +| decode +| slots;
+        const nvfp4_parts: u64 = if (m.parts.env.p.attn.nvfp4) |*np| @as(u64, np.parts.length()) else 0;
+        const target_bytes = unwiredTargetBytes(pool_bytes, scratch, rope, decode, slots, nvfp4_parts);
         const counted = if (wired > 0) wired else target_bytes;
         const total = counted +| engram_bytes +| m.opt.cache_bytes +| (2 << 30);
         const ceiling: u64 = if (m.parts.resident) |r| (r.held.limit orelse 230 << 30) else 230 << 30;
@@ -352,6 +391,7 @@ pub const Metal = struct {
         if (m.ds2) |p| p.deinit();
         if (m.dp) |p| p.deinit();
         if (m.rp) |p| p.log();
+        m.leaveFp4Resident();
         m.t.deinit();
         if (m.rp) |p| p.deinit();
         if (m.parts.owner) |o| o.close(o.ctx);
@@ -393,4 +433,27 @@ test "dsv41 metal serve: an EXL3 pack keeps its store but advertises no speculat
     try std.testing.expectEqual(@as(u32, 16), forwardRows(&c));
     c.format = .exl3;
     try std.testing.expectEqual(@as(u32, 8), forwardRows(&c));
+}
+
+test "serve: effectiveTailSlots auto-caps EXL3/hybrid to forward_rows - 1 while honoring explicit env" {
+    // Hybrid EXL3 / EXL3 (forward_rows = 8): 1 anchor + 7 drafts = 8 verify rows -> cap at 7 when env unset
+    try std.testing.expectEqual(@as(u32, 7), effectiveTailSlots(8, 8, null));
+    // FP8 / BF16 (forward_rows = 16): full 8-slot block fits in 9 <= 16 verify rows
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 16, null));
+    // Explicit TF_DSV41_DRAFT_DEPTH override always wins (clamped to 1..block_size)
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 8));
+    try std.testing.expectEqual(@as(u32, 4), effectiveTailSlots(8, 16, 4));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTailSlots(8, 8, 0));
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 64));
+    // Defensive forward_rows <= 1 fallback
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 1, null));
+}
+
+test "serve: unwiredTargetBytes accounts for 16,908,288 B NVFP4 parts buffer when active" {
+    const parts = pipelines.attn.nvfp4PartsBytes();
+    try std.testing.expectEqual(@as(usize, 16_908_288), parts);
+    const base = unwiredTargetBytes(1000, 2000, 3000, 4000, 5000, 0);
+    try std.testing.expectEqual(@as(u64, 15_000), base);
+    const with_nvfp4 = unwiredTargetBytes(1000, 2000, 3000, 4000, 5000, parts);
+    try std.testing.expectEqual(@as(u64, 15_000 + 16_908_288), with_nvfp4);
 }

@@ -1,12 +1,9 @@
 //! Behind-the-verify speculative chaining for DeepSeek-V4.1 `DSpine2-b8` on Metal.
-//! Queues GPU verify picks + dynamic `aux_hidden_fusion` + `union_l32_l36_dyn` + `swa_commit_dyn`
-//! + full 3-stage `DSpine2-b8` draft pass directly behind Target verify CB4 on the same Metal queue,
-//! eliminating the CPU-GPU seam stall (`seam: ~10.7 ms -> ~4.3 ms`) while preserving 0-ULP target parity
-//! and exact undo rollback on any mismatch or drain.
 
 const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
+const kv = @import("kv.zig");
 const pipelines = @import("pipelines.zig");
 const picks_ = @import("early_picks.zig");
 const dspine2 = @import("dspine2.zig");
@@ -22,6 +19,64 @@ pub fn fitsTables(start: u64, win_len: usize, block: u32, positions: usize) bool
     return tail <= positions and start <= @as(u64, positions) - tail;
 }
 
+/// Pure-CPU state-machine decision for `Early.collect`.
+pub const CollectDecision = enum {
+    /// Speculative picks, bonus token, and sampling parameters all matched: land run & reuse drafts.
+    use_chain,
+    /// Accepted length matched, but bonus token or sampling params differed: land run and re-propose.
+    keep_commit_repropose,
+    /// Accepted length differed (`acc + 1 != m`): restore undo snapshot, re-ingest `m` rows, and re-run `proposeOne`.
+    rollback_reingest_repropose,
+};
+
+/// Pure-CPU state-machine decision for `Early.drain`.
+pub const DrainDecision = enum {
+    /// `covers` was never called for this chain: restore full undo snapshot.
+    restore_undo,
+    /// `covers` deferred `m` rows and `acc + 1 == m`: keep committed GPU state and land run.
+    keep_commit,
+    /// `covers` deferred `m` rows and `acc + 1 != m`: restore undo snapshot and re-ingest `m` rows.
+    rollback_reingest,
+};
+
+pub fn isZeroBasedPrefix(rows: []const u32, max_rows: u32) bool {
+    if (rows.len == 0 or rows.len > max_rows) return false;
+    for (rows, 0..) |r, i| if (r != i) return false;
+    return true;
+}
+
+pub fn paramsMatch(
+    staged_sampled: bool,
+    staged_seed: u64,
+    staged_temp: f32,
+    ask: iface.Ask,
+) bool {
+    const ask_temp: f32 = @floatCast(@max(ask.params.temperature, 0.0));
+    return ask.params.sampled == staged_sampled and
+        (!ask.params.sampled or (ask.params.seed == staged_seed and @abs(ask_temp - staged_temp) <= 1e-6 and ask.params.pos0 == ask.start + 1));
+}
+
+pub fn decideCollect(
+    got_acc: u32,
+    got_bonus: u32,
+    deferred_m: u32,
+    staged_sampled: bool,
+    staged_seed: u64,
+    staged_temp: f32,
+    ask: iface.Ask,
+) CollectDecision {
+    if (got_acc + 1 != deferred_m) return .rollback_reingest_repropose;
+    if (got_bonus == ask.anchor and paramsMatch(staged_sampled, staged_seed, staged_temp, ask)) {
+        return .use_chain;
+    }
+    return .keep_commit_repropose;
+}
+
+pub fn decideDrain(got_acc: u32, deferred: ?u32) DrainDecision {
+    const m = deferred orelse return .restore_undo;
+    return if (got_acc + 1 == m) .keep_commit else .rollback_reingest;
+}
+
 pub const Stats = struct {
     queued: u64 = 0,
     keyed: u64 = 0,
@@ -32,10 +87,7 @@ pub const Stats = struct {
 
 const Arm = struct { slot: u32, start: u64, rows: u32 };
 
-/// CPU undo snapshot of the tiny DSpine2 per-slot state touched by a single-slot chain:
-///   - `n` rows of `own_swa_rings[0..num_stages-1]` at `start .. start + n` (<= 3 * 16 * 512 * 2 = 48 KiB)
-///   - `anchor_prev_hidden[slot]` (10 KiB)
-///   - `anchor_sparse_slots[slot]` (3 KiB)
+/// CPU undo snapshot of per-slot DSpine2 SWA rows, anchor_prev_hidden, and anchor_sparse_slots.
 pub const Undo = struct {
     a: std.mem.Allocator,
     stages: u32,
@@ -262,6 +314,7 @@ pub const Early = struct {
         const cb = x.queue.commandBuffer();
         const ce = cb.compute(.concurrent);
 
+        // Overlap `picks.encodeRows` concurrently with `aux_hidden_fusion`, then overlap commit tail with Entry Fusion.
         e.picks.encodeRows(
             ce,
             .{ .buf = logits, .off = logits_off },
@@ -270,23 +323,17 @@ pub const Early = struct {
             n,
             x.c.vocab,
         );
-        ce.barrier();
 
-        x.cx.encodeCommitDynamic(
+        const fused_src = x.cx.encodeCommitDynamicPrep(
             ce,
-            x.c,
             x.p,
             &x.dsp,
             x.w,
-            x.tables,
-            &ts.kv,
             x.top.embed,
             g.slot,
             g.start,
             .{ .buf = taps[0], .off = 0 },
             .{ .buf = cap.l40, .off = 0 },
-            .{ .buf = cap.sel_l32, .off = 0 },
-            .{ .buf = cap.sel_l36, .off = 0 },
             .{ .buf = e.state, .off = tokens_at },
             .{ .buf = e.state, .off = picks_at },
             .{ .buf = e.state, .off = result_at },
@@ -297,15 +344,33 @@ pub const Early = struct {
             x.db.pick_ask,
             x.db.raw_embeds,
             x.db.prev_h,
-            x.db.glob_slots,
             accept_args,
         ) catch {
             ce.end();
             return;
         };
-        ce.barrier();
 
-        x.encodeOne(ce, glob_pool) catch {
+        // Target CB4 just ran `syncKvFp4` on L20 (`global_kv_layer`); check exact generation metadata (no GPU stall).
+        const glob_fp4: ?mtl.Buffer = if (x.p.attn.nvfp4 != null and glob_region.pool_off == 0) blk: {
+            const fc = glob_region.fp4 orelse break :blk null;
+            const ratio = x.c.compressRatio(dc.global_kv_layer);
+            if (ratio == 0) break :blk null;
+            const end_pos = g.start + n;
+            const need_rows: u32 = @min(@as(u32, @intCast(end_pos)) / ratio, fc.rows);
+            break :blk if (kv.fp4ReadyForRead(fc, need_rows, end_pos) and fc.last_p0 == g.start and fc.last_end == end_pos) fc.buf else null;
+        } else null;
+
+        x.encodeOneWithTail(ce, glob_pool, glob_fp4, .{
+            .cx = &x.cx,
+            .c = x.c,
+            .target_kv = &ts.kv,
+            .slot = g.slot,
+            .n = n,
+            .fused_src = fused_src,
+            .sel_l32 = .{ .buf = cap.sel_l32, .off = 0 },
+            .sel_l36 = .{ .buf = cap.sel_l36, .off = 0 },
+            .result = .{ .buf = e.state, .off = result_at },
+        }) catch {
             ce.end();
             return;
         };
@@ -331,8 +396,7 @@ pub const Early = struct {
     pub fn covers(e: *Early, slot: u32, start: u64, taps: mtl.Buffer, off: usize, rows: []const u32) bool {
         const ch = &(e.chain orelse return false);
         if (ch.slot != slot or ch.start != start or ch.deferred != null or taps.id != ch.taps.id or off != 0) return false;
-        if (rows.len == 0 or rows.len > ch.rows) return false;
-        for (rows, 0..) |r, i| if (r != i) return false;
+        if (!isZeroBasedPrefix(rows, ch.rows)) return false;
         ch.deferred = @intCast(rows.len);
         return true;
     }
@@ -355,22 +419,23 @@ pub const Early = struct {
         const got = try e.wait(ch);
         const m = ch.deferred.?;
         const ask = ch.ask.?;
-        const ask_temp: f32 = @floatCast(@max(ask.params.temperature, 0.0));
-        const params_ok = ask.params.sampled == ch.staged_sampled and
-            (!ask.params.sampled or (ask.params.seed == ch.staged_seed and @abs(ask_temp - ch.staged_temp) <= 1e-6 and ask.params.pos0 == ask.start + 1));
-        if (got.acc + 1 == m and got.bonus == ask.anchor and params_ok) {
-            e.x.cx.runs[ch.slot].land(ch.start, m);
-            e.x.readOutputs(&out[0]);
-            e.stats.used += 1;
-            return;
+        switch (decideCollect(got.acc, got.bonus, m, ch.staged_sampled, ch.staged_seed, ch.staged_temp, ask)) {
+            .use_chain => {
+                e.x.cx.runs[ch.slot].land(ch.start, m);
+                e.x.readOutputs(&out[0]);
+                e.stats.used += 1;
+            },
+            .keep_commit_repropose => {
+                e.stats.dropped += 1;
+                e.x.cx.runs[ch.slot].land(ch.start, m);
+                try e.x.proposeOne(ask, &out[0]);
+            },
+            .rollback_reingest_repropose => {
+                e.stats.dropped += 1;
+                try e.replaceSlot(ch, m);
+                try e.x.proposeOne(ask, &out[0]);
+            },
         }
-        e.stats.dropped += 1;
-        if (got.acc + 1 == m) {
-            e.x.cx.runs[ch.slot].land(ch.start, m);
-        } else {
-            try e.replaceSlot(ch, m);
-        }
-        try e.x.proposeOne(ask, &out[0]);
     }
 
     pub fn drain(e: *Early) !void {
@@ -378,14 +443,10 @@ pub const Early = struct {
         e.chain = null;
         const got = try e.wait(ch);
         if (ch.begun) e.stats.dropped += 1;
-        const m = ch.deferred orelse {
-            e.restoreUndo(ch.slot, ch.start, ch.rows);
-            return;
-        };
-        if (got.acc + 1 == m) {
-            e.x.cx.runs[ch.slot].land(ch.start, m);
-        } else {
-            try e.replaceSlot(ch, m);
+        switch (decideDrain(got.acc, ch.deferred)) {
+            .restore_undo => e.restoreUndo(ch.slot, ch.start, ch.rows),
+            .keep_commit => e.x.cx.runs[ch.slot].land(ch.start, ch.deferred.?),
+            .rollback_reingest => try e.replaceSlot(ch, ch.deferred.?),
         }
     }
 
@@ -446,46 +507,6 @@ pub const Early = struct {
     }
 };
 
-test "early_dspine2: fitsTables bounds and Undo save/restore exact bit-identity" {
-    const t = std.testing;
-    try t.expect(fitsTables(0, 8, 8, 16));
-    try t.expect(!fitsTables(1, 8, 8, 16));
-    try t.expect(!fitsTables(std.math.maxInt(u64) - 2, 8, 8, 4096));
-
-    const a = t.allocator;
-    var u = try Undo.init(a, 2, 4, 6, 4, 8);
-    defer u.deinit();
-
-    var r0: [2 * 8 * 4]u16 = @splat(0);
-    var r1: [2 * 8 * 4]u16 = @splat(0);
-    for (&r0, 0..) |*v, i| v.* = @intCast(100 + i);
-    for (&r1, 0..) |*v, i| v.* = @intCast(500 + i);
-    var ph = [_]u16{ 11, 22, 33, 44, 55, 66 };
-    var sp = [_]i32{ 7, 9, -1, 13 };
-
-    const orig_r0 = r0;
-    const orig_r1 = r1;
-    const orig_ph = ph;
-    const orig_sp = sp;
-
-    const c_rings = [_][]const u16{ &r0, &r1 };
-    u.saveSlices(&c_rings, &ph, &sp, 1, 6, 4); // wraps around window=8 (rows 6, 7, 0, 1)
-
-    // Mutate all touched state
-    @memset(r0[8 * 4 ..], 0xDEAD);
-    @memset(r1[8 * 4 ..], 0xBEEF);
-    @memset(&ph, 0xCAFE);
-    @memset(&sp, -99);
-
-    const m_rings = [_][]u16{ &r0, &r1 };
-    u.restoreSlices(&m_rings, &ph, &sp, 1, 6, 4);
-
-    // Every wrapped row [6, 7, 0, 1] of slot 1 + prev_h + sparse restored identically
-    for ([_]usize{ 6, 7, 0, 1 }) |wr| {
-        const off = (8 + wr) * 4;
-        try t.expectEqualSlices(u16, orig_r0[off..][0..4], r0[off..][0..4]);
-        try t.expectEqualSlices(u16, orig_r1[off..][0..4], r1[off..][0..4]);
-    }
-    try t.expectEqualSlices(u16, &orig_ph, &ph);
-    try t.expectEqualSlices(i32, &orig_sp, &sp);
+test {
+    _ = @import("early_dspine2_test.zig");
 }

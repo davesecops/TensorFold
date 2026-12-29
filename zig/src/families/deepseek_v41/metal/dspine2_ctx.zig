@@ -1,9 +1,4 @@
-//! Per-slot DSpine2-b8 runtime context:
-//!   - Tiny Own-SWA-128 residual rings (`3 * slots * 128 * 512 * 2 B` = 384 KiB/slot; zero growing draft KV!)
-//!   - Per-slot `anchor_prev_hidden [slots, 5120]` BF16 (post `aux_hidden_fusion`)
-//!   - Per-slot `anchor_sparse_slots [slots, 768]` i32 (`union_l32_l36` indices into Target L20 KV pool)
-//!   - GPU encoders for `aux_hidden_fusion`, `union_l32_l36`, and Hybrid Own-SWA residual commit.
-
+//! Per-slot DSpine2-b8 runtime context: Own-SWA rings, anchor_prev_hidden, anchor_sparse_slots, and commit encoders.
 const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
@@ -15,6 +10,7 @@ const weights = @import("weights.zig");
 const dw = @import("dspine2_weights.zig");
 const dp = @import("dspine2_pipelines.zig");
 const plan_ = @import("dspark_plan.zig");
+const dyn_commit = @import("dspine2_ctx_commit.zig");
 
 const Config = host.config.Config;
 const DSpine2Config = host.dspine2_config.DSpine2Config;
@@ -24,9 +20,7 @@ const Ref = glue.Ref;
 pub const index_layer: u32 = 36;
 pub const aux_index_layer: u32 = 32;
 
-/// Dense linear projection for DSpine2 bridge/entry/aux/tail: dispatches fast 32x32 block FP8
-/// (`fp8_tile` MMA at >= 6 rows or `fp8_rows` whole-block GEMV at 1..5 rows) when `fp8_w` is
-/// available and `rows <= 16`, otherwise falls back to exact BF16 `glue.mv`.
+/// Dense linear projection for DSpine2: dispatches FP8 tile/rows when available and `rows <= 16`, else BF16 `glue.mv`.
 pub fn linDense(
     p: *const pipelines.Pipelines,
     e: mtl.ComputeEncoder,
@@ -50,24 +44,23 @@ pub fn linDense(
     try glue.mv(&p.glue, e, in, bf16_w, out, rows, k, n, false);
 }
 
-/// Target-side per-slot capture buffers populated during Target prefill and verify forwards
-/// when DSpine2 is active (`null` when DSpine2 is off — zero overhead on stock DSpark!).
+/// Target-side per-slot capture buffers populated during Target prefill and verify forwards when DSpine2 is active.
 pub const Capture = struct {
     a: Allocator,
     hidden: u32,
     window: u32,
     cap_rows: u32,
-    /// Target post-norm L40 hidden states [cap_rows][hidden] bf16 (last decode launch or prompt decoderPass)
+    /// Target post-norm L40 hidden states [cap_rows][hidden] bf16 (last decode launch or prompt decoderPass).
     l40: mtl.Buffer,
-    /// Ordered L40 hidden states [window][hidden] bf16 matching `target_slot.ptaps` (prompt & history)
+    /// Ordered L40 hidden states [window][hidden] bf16 matching `target_slot.ptaps` (prompt & history).
     l40_ptaps: mtl.Buffer,
-    /// Host ring of committed L40 hidden states [window][hidden] bf16 matching `target_slot.ring`
+    /// Host ring of committed L40 hidden states [window][hidden] bf16 matching `target_slot.ring`.
     l40_ring: []u16,
-    /// Target Layer-32 top-512 sparse indices [cap_rows][512] i32
+    /// Target Layer-32 top-512 sparse indices [cap_rows][512] i32.
     sel_l32: mtl.Buffer,
-    /// Target Layer-36 top-512 sparse indices [cap_rows][512] i32
+    /// Target Layer-36 top-512 sparse indices [cap_rows][512] i32.
     sel_l36: mtl.Buffer,
-    /// Latest committed L32 & L36 top-512 indices (preserved across finishPromptShort & history)
+    /// Latest committed L32 & L36 top-512 indices (preserved across finishPromptShort & history).
     sel_l32_last: [pipelines.attn.max_selected]i32 = @splat(-1),
     sel_l36_last: [pipelines.attn.max_selected]i32 = @splat(-1),
 
@@ -122,8 +115,7 @@ pub const Capture = struct {
         @memcpy(cap.l40_ring[at * H ..][0..H], row[0..H]);
     }
 
-    /// Record rows `[0..count)` of `cap.l40` into `l40_ring` at positions `start..start+count`,
-    /// and save row `count - 1`'s L32 & L36 sparse indices into `sel_l32_last` / `sel_l36_last`.
+    /// Record rows `[0..count)` of `cap.l40` into `l40_ring` and save latest L32 & L36 sparse indices.
     pub fn recordRows(cap: *Capture, start: u64, count: u32) void {
         if (count == 0) return;
         const H: usize = cap.hidden;
@@ -135,8 +127,7 @@ pub const Capture = struct {
         @memcpy(&cap.sel_l36_last, cap.sel_l36.slice(i32, @as(usize, count) * K)[last * K ..][0..K]);
     }
 
-    /// Materialize ordered `rows` L40 rows `[start..start+rows)` into `l40_ptaps` and copy latest
-    /// L32/L36 sparse indices into row `rows - 1` of `sel_l32`/`sel_l36` (matching `ptaps`).
+    /// Materialize ordered `rows` L40 rows `[start..start+rows)` into `l40_ptaps` and restore latest sparse indices.
     pub fn fillOrdered(cap: *Capture, start: u64, rows: u32) void {
         if (rows == 0) return;
         const H: usize = cap.hidden;
@@ -152,10 +143,13 @@ pub const Capture = struct {
     }
 };
 
-/// Scratch buffers used during commit (`aux_hidden_fusion` + 3-stage Hybrid Own-SWA projection).
+/// Scratch buffers used during commit (`aux_hidden_fusion` + parallel 3-stage Hybrid Own-SWA projection).
 pub const CommitScratch = struct {
+    pub const max_swa_stages: usize = 4;
+
     buf: mtl.Buffer,
     cap: u32,
+    swa_stages: usize,
     aux_cat: Ref,
     l40_n: Ref,
     a_lat: Ref,
@@ -163,8 +157,8 @@ pub const CommitScratch = struct {
     prod: Ref,
     up_out: Ref,
     fused: Ref,
-    swa_in: Ref,
-    swa_k: Ref,
+    swa_in: [max_swa_stages]Ref,
+    swa_k: [max_swa_stages]Ref,
     pos: Ref,
 
     pub fn init(device: mtl.Device, dc: *const DSpine2Config) !CommitScratch {
@@ -173,6 +167,7 @@ pub const CommitScratch = struct {
         const D: usize = dc.head_dim;
         const R: usize = dc.aux_fusion_rank;
         const NA: usize = @max(1, dc.target_layer_ids.len);
+        const ns: usize = @max(1, @min(@as(usize, dc.num_stages), max_swa_stages));
 
         var off: usize = 0;
         const take = struct {
@@ -190,15 +185,27 @@ pub const CommitScratch = struct {
         const prod_off = take(&off, @as(usize, cap) * R * 2);
         const up_off = take(&off, @as(usize, cap) * H * 2);
         const fused_off = take(&off, @as(usize, cap) * H * 2);
-        const swa_in_off = take(&off, @as(usize, cap) * H * 2);
-        const swa_k_off = take(&off, @as(usize, cap) * D * 2);
+        var swa_in_offs: [max_swa_stages]usize = @splat(0);
+        var swa_k_offs: [max_swa_stages]usize = @splat(0);
+        for (0..ns) |st| {
+            swa_in_offs[st] = take(&off, @as(usize, cap) * H * 2);
+            swa_k_offs[st] = take(&off, @as(usize, cap) * D * 2);
+        }
         const pos_off = take(&off, @as(usize, cap) * 4);
 
         const buf = try device.buffer(off, mtl.ResourceOptions.shared);
         @memset(buf.contents()[0..off], 0);
+        var swa_in_refs: [max_swa_stages]Ref = undefined;
+        var swa_k_refs: [max_swa_stages]Ref = undefined;
+        for (0..max_swa_stages) |st| {
+            const idx = if (st < ns) st else 0;
+            swa_in_refs[st] = .{ .buf = buf, .off = swa_in_offs[idx] };
+            swa_k_refs[st] = .{ .buf = buf, .off = swa_k_offs[idx] };
+        }
         return .{
             .buf = buf,
             .cap = cap,
+            .swa_stages = ns,
             .aux_cat = .{ .buf = buf, .off = aux_cat_off },
             .l40_n = .{ .buf = buf, .off = l40_n_off },
             .a_lat = .{ .buf = buf, .off = a_lat_off },
@@ -206,8 +213,8 @@ pub const CommitScratch = struct {
             .prod = .{ .buf = buf, .off = prod_off },
             .up_out = .{ .buf = buf, .off = up_off },
             .fused = .{ .buf = buf, .off = fused_off },
-            .swa_in = .{ .buf = buf, .off = swa_in_off },
-            .swa_k = .{ .buf = buf, .off = swa_k_off },
+            .swa_in = swa_in_refs,
+            .swa_k = swa_k_refs,
             .pos = .{ .buf = buf, .off = pos_off },
         };
     }
@@ -217,23 +224,15 @@ pub const CommitScratch = struct {
     }
 };
 
-/// Persistent zero-KV DSpine2 per-slot tables:
-///   - `own_swa_rings[stage]`: `[slots * sliding_window, head_dim]` BF16
-///   - `anchor_prev_hidden`: `[slots, hidden]` BF16
-///   - `anchor_sparse_slots`: `[slots, sparse_topk]` i32
+/// Persistent zero-KV DSpine2 per-slot tables: `own_swa_rings`, `anchor_prev_hidden`, and `anchor_sparse_slots`.
 pub const Context = struct {
     a: Allocator,
     dc: DSpine2Config,
     slots: u32,
-    /// Per-stage Own-SWA-128 residual rings (holds target_L(37+s) + own_swa[s] in BF16!)
     own_swa_rings: []mtl.Buffer,
-    /// Latest committed `fused_hidden` per slot [slots, H] BF16
     anchor_prev_hidden: mtl.Buffer,
-    /// Latest committed `union_l32_l36` global L20 slot IDs per slot [slots, sparse_topk] i32
     anchor_sparse_slots: mtl.Buffer,
-    /// Valid Own-SWA window run per slot
     runs: []plan_.Run,
-    /// Commit scratch for `aux_hidden_fusion` + Own-SWA commit
     cs: CommitScratch,
 
     pub fn init(a: Allocator, device: mtl.Device, dc: DSpine2Config, slots: u32) !Context {
@@ -298,8 +297,7 @@ pub const Context = struct {
         try out.appendSlice(a, &.{ cx.anchor_prev_hidden, cx.anchor_sparse_slots, cx.cs.buf });
     }
 
-    /// Encode `aux_hidden_fusion([L21, L37, L38, L39] -> L40)` over `keep` rows into `cs.fused`,
-    /// returning `cs.fused` (or `l40_at` when `aux_fusion` is disabled).
+    /// Encode `aux_hidden_fusion([L21, L37, L38, L39] -> L40)` over `keep` rows into `cs.fused`.
     pub fn encodeAuxFusion(
         cx: *Context,
         e: mtl.ComputeEncoder,
@@ -314,14 +312,31 @@ pub const Context = struct {
         const gp = &p.glue;
         const H: u32 = cx.dc.hidden_size;
         const NA: u32 = af.num_aux;
-        for (0..NA) |ai| {
-            for (0..keep) |r| {
-                const src_r: Ref = .{ .buf = taps_at.buf, .off = taps_at.off + (r * NA + ai) * H * 2 };
-                const dst_r: Ref = .{ .buf = cx.cs.aux_cat.buf, .off = cx.cs.aux_cat.off + (r * NA + ai) * H * 2 };
-                glue.rmsnorm(gp, e, src_r, af.aux_norms[ai], dst_r, 1, H, cx.dc.rms_norm_eps);
+        var same_arena = NA <= 8;
+        const arena = af.l40_norm.buf;
+        if (same_arena) {
+            for (0..NA) |ai| {
+                if (af.aux_norms[ai].buf.id != arena.id) {
+                    same_arena = false;
+                    break;
+                }
             }
         }
-        glue.rmsnorm(gp, e, l40_at, af.l40_norm, cx.cs.l40_n, keep, H, cx.dc.rms_norm_eps);
+        if (same_arena) {
+            var args: dp.AuxConcatNormArgs = .{ .rows = keep, .num_aux = NA, .hidden = H, .eps = cx.dc.rms_norm_eps };
+            for (0..NA) |ai| args.norm_byte_offs[ai] = af.aux_norms[ai].off;
+            args.norm_byte_offs[NA] = af.l40_norm.off;
+            dp.encodeAuxConcatNorm(dsp, e, taps_at, l40_at, .{ .buf = arena, .off = 0 }, cx.cs.aux_cat, cx.cs.l40_n, args);
+        } else {
+            for (0..NA) |ai| {
+                for (0..keep) |r| {
+                    const src_r: Ref = .{ .buf = taps_at.buf, .off = taps_at.off + (r * NA + ai) * H * 2 };
+                    const dst_r: Ref = .{ .buf = cx.cs.aux_cat.buf, .off = cx.cs.aux_cat.off + (r * NA + ai) * H * 2 };
+                    glue.rmsnorm(gp, e, src_r, af.aux_norms[ai], dst_r, 1, H, cx.dc.rms_norm_eps);
+                }
+            }
+            glue.rmsnorm(gp, e, l40_at, af.l40_norm, cx.cs.l40_n, keep, H, cx.dc.rms_norm_eps);
+        }
         e.barrier();
         try linDense(p, e, cx.cs.aux_cat, af.down, af.down_fp8, cx.cs.a_lat, keep, NA * H, af.rank);
         try linDense(p, e, cx.cs.l40_n, af.gate_w, af.gate_w_fp8, cx.cs.g_lat, keep, H, af.rank);
@@ -335,12 +350,7 @@ pub const Context = struct {
         return cx.cs.fused;
     }
 
-    /// Encode commit of `n` committed rows (indices `row0 .. row0 + n` inside `taps_buf`, `l40_buf`,
-    /// `sel_l32`, `sel_l36`) landing at positions `start .. start + n` for `slot`:
-    ///   1. `aux_hidden_fusion([L21, L37, L38, L39] -> L40)` -> `fused_hidden`
-    ///   2. Store `fused_hidden[n - 1]` into `anchor_prev_hidden[slot]`
-    ///   3. Run `union_l32_l36(sel_l36[n - 1], sel_l32[n - 1])` -> `anchor_sparse_slots[slot]`
-    ///   4. Commit Hybrid Own-SWA-128 residual (`target_L(37+s) + own_swa[s]`) into `own_swa_rings[s]`!
+    /// Encode commit of `n` rows landing at positions `start .. start + n` for `slot` (aux fusion, union, Own-SWA).
     pub fn encodeCommit(
         cx: *Context,
         e: mtl.ComputeEncoder,
@@ -369,19 +379,15 @@ pub const Context = struct {
         const taps_at: Ref = .{ .buf = taps_ref.buf, .off = taps_ref.off + @as(usize, skip) * stride_taps };
         const l40_at: Ref = .{ .buf = l40_ref.buf, .off = l40_ref.off + @as(usize, skip) * H * 2 };
 
-        // Write positions for committed rows into cs.pos
         const pos_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, (cx.cs.pos.buf.contents() + cx.cs.pos.off)[0 .. @as(usize, keep) * 4]));
         for (0..keep) |r| pos_slice[r] = @intCast(start + skip + r);
 
-        // 1. AuxHiddenFusion: [L21, L37, L38, L39] -> L40 -> cs.fused [keep, H]
         const fused_src = try cx.encodeAuxFusion(e, p, dsp, w, taps_at, l40_at, keep);
 
-        // 2. Copy last committed row's fused_hidden into anchor_prev_hidden[slot]
         const last_fused: Ref = .{ .buf = fused_src.buf, .off = fused_src.off + @as(usize, keep - 1) * H * 2 };
         const dst_prev: Ref = .{ .buf = cx.anchor_prev_hidden, .off = @as(usize, slot) * H * 2 };
         dp.encodeBf16ScaleAdd(dsp, e, last_fused, last_fused, dst_prev, H, 0.0);
 
-        // 3. union_l32_l36 for the last committed row -> anchor_sparse_slots[slot]
         const last_row_off = @as(usize, n - 1) * pipelines.attn.max_selected * 4;
         const s36_last: Ref = .{ .buf = sel_l36_ref.buf, .off = sel_l36_ref.off + last_row_off };
         const s32_last: Ref = .{ .buf = sel_l32_ref.buf, .off = sel_l32_ref.off + last_row_off };
@@ -393,144 +399,70 @@ pub const Context = struct {
             .out_k = cx.dc.sparse_topk,
         });
 
-        // 4. Hybrid Own-SWA-128 residual commit for each stage 0..num_stages-1 (compressed YaRN RoPE!)
         if (cx.dc.hybrid_swa != .none) {
             const win_slots = kv.windowSlots(c);
             const cs_ref: Ref = .{ .buf = tables.compressed };
             const mode_u32: u32 = if (cx.dc.hybrid_swa == .residual) 1 else 2;
-            for (0..cx.dc.num_stages) |st| {
-                const sw = w.swa[st];
-                const tgt_layer = cx.dc.window_kv_layers.items()[st];
-                const tgt_win: Ref = .{ .buf = target_kv.regions[tgt_layer].window };
-                glue.rmsnorm(gp, e, fused_src, sw.in_norm, cx.cs.swa_in, keep, H, cx.dc.rms_norm_eps);
+            if (cx.dc.num_stages <= cx.cs.swa_stages) {
+                for (0..cx.dc.num_stages) |st| {
+                    glue.rmsnorm(gp, e, fused_src, w.swa[st].in_norm, cx.cs.swa_in[st], keep, H, cx.dc.rms_norm_eps);
+                }
                 e.barrier();
-                try glue.mv(gp, e, cx.cs.swa_in, sw.wkv, cx.cs.swa_k, keep, H, D, false);
+                for (0..cx.dc.num_stages) |st| {
+                    try glue.mv(gp, e, cx.cs.swa_in[st], w.swa[st].wkv, cx.cs.swa_k[st], keep, H, D, false);
+                }
                 e.barrier();
-                dp.encodeSwaCommit(dsp, e, cx.cs.swa_k, sw.kv_norm, sw.gate orelse sw.kv_norm, cs_ref, cx.cs.pos, tgt_win, .{ .buf = cx.own_swa_rings[st] }, .{
-                    .rows = keep,
-                    .head_dim = D,
-                    .rope_dim = cx.dc.rope_dim,
-                    .tgt_win_slots = win_slots,
-                    .own_window = cx.dc.sliding_window,
-                    .own_slot_base = slot * cx.dc.sliding_window,
-                    .mode = mode_u32,
-                    .positions = @intCast(tables.positions),
-                    .eps = cx.dc.rms_norm_eps,
-                });
+                for (0..cx.dc.num_stages) |st| {
+                    const sw = w.swa[st];
+                    const tgt_layer = cx.dc.window_kv_layers.items()[st];
+                    const tgt_win: Ref = .{ .buf = target_kv.regions[tgt_layer].window };
+                    dp.encodeSwaCommit(dsp, e, cx.cs.swa_k[st], sw.kv_norm, sw.gate orelse sw.kv_norm, cs_ref, cx.cs.pos, tgt_win, .{ .buf = cx.own_swa_rings[st] }, .{
+                        .rows = keep,
+                        .head_dim = D,
+                        .rope_dim = cx.dc.rope_dim,
+                        .tgt_win_slots = win_slots,
+                        .own_window = cx.dc.sliding_window,
+                        .own_slot_base = slot * cx.dc.sliding_window,
+                        .mode = mode_u32,
+                        .positions = @intCast(tables.positions),
+                        .eps = cx.dc.rms_norm_eps,
+                    });
+                }
                 e.barrier();
+            } else {
+                for (0..cx.dc.num_stages) |st| {
+                    const sw = w.swa[st];
+                    const tgt_layer = cx.dc.window_kv_layers.items()[st];
+                    const tgt_win: Ref = .{ .buf = target_kv.regions[tgt_layer].window };
+                    glue.rmsnorm(gp, e, fused_src, sw.in_norm, cx.cs.swa_in[0], keep, H, cx.dc.rms_norm_eps);
+                    e.barrier();
+                    try glue.mv(gp, e, cx.cs.swa_in[0], sw.wkv, cx.cs.swa_k[0], keep, H, D, false);
+                    e.barrier();
+                    dp.encodeSwaCommit(dsp, e, cx.cs.swa_k[0], sw.kv_norm, sw.gate orelse sw.kv_norm, cs_ref, cx.cs.pos, tgt_win, .{ .buf = cx.own_swa_rings[st] }, .{
+                        .rows = keep,
+                        .head_dim = D,
+                        .rope_dim = cx.dc.rope_dim,
+                        .tgt_win_slots = win_slots,
+                        .own_window = cx.dc.sliding_window,
+                        .own_slot_base = slot * cx.dc.sliding_window,
+                        .mode = mode_u32,
+                        .positions = @intCast(tables.positions),
+                        .eps = cx.dc.rms_norm_eps,
+                    });
+                    e.barrier();
+                }
             }
         }
-
         cx.runs[slot].land(start + skip, keep);
     }
 
-    /// Dynamic behind-verify commit for `early_dspine2.zig` (runs immediately after `picks.encodeRows`
-    /// in the same command buffer, before `Pass.encodeOne`):
-    ///   1. `aux_hidden_fusion` over all `n` verify rows (`n <= 16`)
-    ///   2. `early_accept`: computes `acc` + `bonus`, populates `result`, `anc_pos`, `anc_ids`, `pos_rows`,
-    ///      `attn_ask`, `pick_ask`, `raw_embeds`, `anchor_prev_hidden[slot]`, and `db_prev_h`
-    ///   3. `union_l32_l36_dyn`: unions row `acc` into `anchor_sparse_slots[slot]` AND `db_glob_slots`
-    ///   4. `swa_commit_dyn`: commits ONLY rows `0..acc` into `own_swa_rings[0..num_stages-1]`!
-    /// Caller updates `cx.runs[slot]` on CPU only after verifying host picks match `result`.
-    pub fn encodeCommitDynamic(
-        cx: *Context,
-        e: mtl.ComputeEncoder,
-        c: *const Config,
-        p: *const pipelines.Pipelines,
-        dsp: *const dp.Pipelines,
-        w: *const dw.Weights,
-        tables: *const rope.Tables,
-        target_kv: *const kv.Slot,
-        full_embed: Ref,
-        slot: u32,
-        start: u64,
-        taps_ref: Ref,
-        l40_ref: Ref,
-        sel_l32_ref: Ref,
-        sel_l36_ref: Ref,
-        tokens_ref: Ref,
-        picks_ref: Ref,
-        result_ref: Ref,
-        anc_pos_ref: Ref,
-        anc_ids_ref: Ref,
-        pos_rows_ref: Ref,
-        attn_ask_ref: Ref,
-        pick_ask_ref: Ref,
-        raw_embeds_ref: Ref,
-        db_prev_h_ref: Ref,
-        db_glob_slots_ref: Ref,
-        accept_args: dp.EarlyAcceptArgs,
-    ) !void {
-        const n = accept_args.n;
-        if (n == 0 or n > cx.dc.sliding_window or slot >= cx.slots) return error.BadRows;
-        const gp = &p.glue;
-        const H: u32 = cx.dc.hidden_size;
-        const D: u32 = cx.dc.head_dim;
-
-        // Write positions for all `n` candidate verify rows into cs.pos
-        const pos_slice: []i32 = @alignCast(std.mem.bytesAsSlice(i32, (cx.cs.pos.buf.contents() + cx.cs.pos.off)[0 .. @as(usize, n) * 4]));
-        for (0..n) |r| pos_slice[r] = @intCast(start + r);
-
-        // 1. AuxHiddenFusion over all `n` verify rows
-        const fused_src = try cx.encodeAuxFusion(e, p, dsp, w, taps_ref, l40_ref, n);
-
-        // 2. Dynamic GPU accept + draft staging (also copies `fused_src[acc]` to `anchor_prev_hidden[slot]` & `db_prev_h`)
-        const dst_prev: Ref = .{ .buf = cx.anchor_prev_hidden, .off = @as(usize, slot) * H * 2 };
-        dp.encodeEarlyAccept(
-            dsp,
-            e,
-            tokens_ref,
-            picks_ref,
-            full_embed,
-            fused_src,
-            result_ref,
-            anc_pos_ref,
-            anc_ids_ref,
-            pos_rows_ref,
-            attn_ask_ref,
-            pick_ask_ref,
-            raw_embeds_ref,
-            dst_prev,
-            db_prev_h_ref,
-            accept_args,
-        );
-        e.barrier();
-
-        // 3. union_l32_l36 for row `RESULT[0]` (`acc`) -> `anchor_sparse_slots[slot]` AND `db.glob_slots`
-        const dst_sp: Ref = .{ .buf = cx.anchor_sparse_slots, .off = @as(usize, slot) * cx.dc.sparse_topk * 4 };
-        dp.encodeUnionL32L36Dyn(dsp, e, sel_l36_ref, sel_l32_ref, dst_sp, db_glob_slots_ref, result_ref, .{
-            .rows = 1,
-            .base_k = pipelines.attn.max_selected,
-            .aux_k = if (cx.dc.multi_index == .union_l32_l36) pipelines.attn.max_selected else 0,
-            .out_k = cx.dc.sparse_topk,
-        });
-
-        // 4. Hybrid Own-SWA-128 residual commit for rows `0..RESULT[0]` only!
-        if (cx.dc.hybrid_swa != .none) {
-            const win_slots = kv.windowSlots(c);
-            const cs_ref: Ref = .{ .buf = tables.compressed };
-            const mode_u32: u32 = if (cx.dc.hybrid_swa == .residual) 1 else 2;
-            for (0..cx.dc.num_stages) |st| {
-                const sw = w.swa[st];
-                const tgt_layer = cx.dc.window_kv_layers.items()[st];
-                const tgt_win: Ref = .{ .buf = target_kv.regions[tgt_layer].window };
-                glue.rmsnorm(gp, e, fused_src, sw.in_norm, cx.cs.swa_in, n, H, cx.dc.rms_norm_eps);
-                e.barrier();
-                try glue.mv(gp, e, cx.cs.swa_in, sw.wkv, cx.cs.swa_k, n, H, D, false);
-                e.barrier();
-                dp.encodeSwaCommitDyn(dsp, e, cx.cs.swa_k, sw.kv_norm, sw.gate orelse sw.kv_norm, cs_ref, cx.cs.pos, tgt_win, .{ .buf = cx.own_swa_rings[st] }, result_ref, .{
-                    .rows = n,
-                    .head_dim = D,
-                    .rope_dim = cx.dc.rope_dim,
-                    .tgt_win_slots = win_slots,
-                    .own_window = cx.dc.sliding_window,
-                    .own_slot_base = slot * cx.dc.sliding_window,
-                    .mode = mode_u32,
-                    .positions = @intCast(tables.positions),
-                    .eps = cx.dc.rms_norm_eps,
-                });
-                e.barrier();
-            }
-        }
+    pub fn parallelSwaEnabled(cx: *const Context) bool {
+        return cx.dc.hybrid_swa != .none and cx.dc.num_stages <= cx.cs.swa_stages;
     }
+
+    pub const encodeCommitDynamicPrep = dyn_commit.encodeCommitDynamicPrep;
+    pub const encodeCommitTailWave1 = dyn_commit.encodeCommitTailWave1;
+    pub const encodeCommitTailWave2 = dyn_commit.encodeCommitTailWave2;
+    pub const encodeCommitTailWave3 = dyn_commit.encodeCommitTailWave3;
+    pub const encodeCommitDynamic = dyn_commit.encodeCommitDynamic;
 };

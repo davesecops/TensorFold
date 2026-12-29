@@ -79,6 +79,11 @@ fn restoreRun(dst: []u8, src: []const u8) void {
     @memset(dst[src.len..], 0);
 }
 
+/// Invalidate every region's companion NVFP4 shadow cache after out-of-band BF16 pool restoration.
+pub fn invalidateSlotFp4(slot: *const kv.Slot) void {
+    for (slot.regions) |*r| kv.invalidateFp4(r);
+}
+
 /// Zeroes what a state of up to `high` positions may have written: a reused slot reads as a new one.
 pub fn clear(c: *const Config, slot: *const kv.Slot, high: u64) void {
     var buf: [4 * 64]Run = undefined;
@@ -178,6 +183,13 @@ pub const Store = struct {
         st.held += e.size();
     }
 
+    /// Restore host byte runs and invalidate every region's companion NVFP4 shadow cache.
+    pub fn restoreRunsAndInvalidate(dsts: []const []u8, srcs: []const []const u8, slot: *const kv.Slot) void {
+        std.debug.assert(dsts.len == srcs.len);
+        for (dsts, srcs) |d, s| restoreRun(d, s);
+        invalidateSlotFp4(slot);
+    }
+
     /// The entry's state into `slot` (zeroing only the un-overwritten tail up to `high`) and its taps into `ring`.
     pub fn restore(_: *const Store, c: *const Config, e: *const Entry, slot: *const kv.Slot, high: u64, ring: []u16, cap: ?*dspine2_ctx.Capture) void {
         var ebuf: [4 * 64]Run = undefined;
@@ -185,11 +197,15 @@ pub const Store = struct {
         const ers = runs(c, slot, e.ids.len, &ebuf);
         const hrs = runs(c, slot, high, &hbuf);
         std.debug.assert(ers.len == hrs.len);
+        var dsts: [4 * 64][]u8 = undefined;
+        var srcs: [4 * 64][]const u8 = undefined;
         var at: usize = 0;
-        for (ers, hrs) |er, hr| {
-            restoreRun((if (hr.len > er.len) hr else er).bytes(), e.bytes[at..][0..er.len]);
+        for (ers, hrs, 0..) |er, hr, i| {
+            dsts[i] = (if (hr.len > er.len) hr else er).bytes();
+            srcs[i] = e.bytes[at..][0..er.len];
             at += er.len;
         }
+        restoreRunsAndInvalidate(dsts[0..ers.len], srcs[0..ers.len], slot);
         @memcpy(ring, e.taps);
         if (cap) |dc| {
             if (e.l40) |saved| @memcpy(dc.l40_ring, saved) else @memset(dc.l40_ring, 0);
