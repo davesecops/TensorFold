@@ -1,8 +1,12 @@
 //! Exhaustive CPU oracles for Wave 4 zero-repack exact MCG: neighbor-shuffle (294,912 states), r1..r4, W2 N64, presort.
 const std = @import("std");
 const xe = @import("experts_exl3_a9h5.zig");
+const experts_x3 = @import("experts_exl3.zig");
+const s_h5 = @import("exl3_scalar_h5_lane.zig");
+const diag = @import("exl3_routed_diag.zig");
 const x3w = @import("weights_exl3.zig");
 const x3 = @import("exl3_proj").exl3_projection;
+const mtl = @import("metal");
 const sources = @import("kernel_sources");
 
 fn refBit16(ring: []const u8, start_bit: u32) u16 {
@@ -448,6 +452,66 @@ test "EXL3 scratch caps Wave 4 route presort row_order oracle, bad_flag propagat
     try std.testing.expectEqual(@as(usize, 12_800), per_tg_sorts);
     try std.testing.expectEqual(@as(usize, 320), presorts);
     // Verify split Arm A source stays wired in kernel_sources with Wave 4 symbols intact.
-    for ([_][]const u8{ "tf_a9h5_inv_lane", "row_order", "tf_dsv41_a9_h5_moe_r1", "tf_dsv41_a9_h5_moe_r2_8", "tf_dsv41_a9_h5_combpost" }) |sym|
+    for ([_][]const u8{ "tf_a9h5_inv_lane", "row_order", "presort_rows", "tf_dsv41_a9_h5_moe_r1", "tf_dsv41_a9_h5_moe_r2_8", "tf_dsv41_a9_h5_combpost" }) |sym|
         try std.testing.expect(std.mem.indexOf(u8, sources.dsv41.experts_exl3, sym) != null);
+}
+
+test "EXL3 scratch caps Wave 4 Apple9 h5 MCG default dispatch prefers scalar_h5 over a9_h5_mma with disjoint scratch" {
+    // Disjointness, 16-byte alignment, and 34.2 MiB budget across rows=1..18 (topk=6) and rows=108 (topk=1).
+    for ([_]struct { rows: u32, topk: u32 }{ .{ .rows = 1, .topk = 6 }, .{ .rows = 2, .topk = 6 }, .{ .rows = 4, .topk = 6 }, .{ .rows = 8, .topk = 6 }, .{ .rows = 18, .topk = 6 }, .{ .rows = 108, .topk = 1 } }) |c| {
+        const lay = try s_h5.scratchLayout(c.rows, 5120, 2304, c.topk);
+        try std.testing.expect(lay.rot_bytes <= lay.gu_sums_off and lay.dn_rot_bytes <= lay.dn_sums_off);
+        try std.testing.expect(lay.gu_sums_off + lay.gu_sums_bytes <= lay.rows_plan_off);
+        try std.testing.expect(lay.dn_sums_off + lay.dn_sums_bytes <= lay.rows_plan_off);
+        try std.testing.expect(lay.rows_plan_off <= lay.a9_plan_off);
+        try std.testing.expect(lay.a9_plan_off + @sizeOf(xe.A9H5Plan) <= lay.total);
+        try std.testing.expect(lay.gu_sums_off % 16 == 0 and lay.rows_plan_off % 16 == 0 and lay.a9_plan_off % 16 == 0);
+        try std.testing.expect(lay.total <= 34_209_792);
+        if (c.rows == 1) {
+            const a9_lay = try experts_x3.a9H5ScratchLayout(1, 5120, 2304, c.topk);
+            try std.testing.expectEqual(a9_lay.total, lay.total);
+        }
+    }
+    try std.testing.expectError(error.BadExpertShape, s_h5.scratchLayout(0, 5120, 2304, 6));
+    try std.testing.expectError(error.BadExpertShape, s_h5.scratchLayout(19, 5120, 2304, 6));
+    try std.testing.expectError(error.BadExpertShape, s_h5.scratchLayout(1, 5120, 2304, 9));
+    // Synthetic table checking default Apple9 h5 MCG priority: scalar_h5 beats a9_h5_mma on all decode row counts.
+    const fake_buf = mtl.Buffer{ .id = @ptrFromInt(0x1000) };
+    const t_ok: experts_x3.Tables = .{
+        .gate = .{ .buf = fake_buf, .off = 0 },
+        .up = .{ .buf = fake_buf, .off = 384 * @sizeOf(x3.ExpertDescriptor) },
+        .down = .{ .buf = fake_buf, .off = 768 * @sizeOf(x3.ExpertDescriptor) },
+        .count = 384,
+        .no_mul1 = true,
+        .h5_mcg = true,
+    };
+    const lay8 = try s_h5.scratchLayout(8, 5120, 2304, 6);
+    const a9_lay8 = try experts_x3.a9H5ScratchLayout(8, 5120, 2304, 6);
+    for ([_]u32{ 1, 2, 4, 8, 18 }) |r| {
+        try std.testing.expectEqual(s_h5.Apple9H5Lane.scalar_h5, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, r, 34_209_792, false));
+    }
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(false, 0, t_ok, 5120, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 8, t_ok, 5120, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, 8, 34_209_792, true));
+    var t_mul1 = t_ok;
+    t_mul1.h5_mcg = false;
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_mul1, 5120, 2304, 6, 8, 34_209_792, false));
+    var t_noncontig = t_ok;
+    t_noncontig.up.off += 64;
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_noncontig, 5120, 2304, 6, 8, 34_209_792, false));
+    // Arm A MMA stays intact as narrow-scratch fallback when a9_lay fits but rows_plan does not.
+    try std.testing.expect(a9_lay8.total < lay8.total);
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.a9_h5_mma, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, 8, a9_lay8.total, false));
+    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, 8, a9_lay8.total - 1, false));
+    // Bound dispatch telemetry logs scalar kernels (routed_h5mcg32 for r=1, moe_rows_r1..r4 for r>=2).
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_routed_h5mcg32, .dn = .fast_routed_h5mcg32 }, diag.boundScalarH5(1));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundScalarH5(2));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundScalarH5(8));
+    // Verify rotate_gu presort_rows=1 covers up to 108 rows in 128 threads and matches packA9H5RowOrder.
+    var p108: [xe.a9_h5_max_slots]u32 = undefined;
+    for (0..108) |i| p108[i] = if (i == 107) 384 else @intCast((i * 37) % 384);
+    var plan108: xe.A9H5Plan = undefined;
+    xe.planA9H5RowOrders(&p108, 384, 108, 1, &plan108);
+    for (0..107) |r| try std.testing.expectEqual(@as(u32, 0), plan108.row_order[r]);
+    try std.testing.expectEqual(xe.a9_h5_order_bad, plan108.row_order[107]);
 }

@@ -14,7 +14,7 @@ struct TfA9H5Plan {
   uint row_order[TF_A9H5_MAX_SLOTS];
 };
 struct TfA9H5Args { uint k, n, slots, experts, direct, is_down; ulong x_slot_stride, y_slot_stride; };
-struct TfA9H5RotGuArgs { uint k, slots, topk, experts, direct, pad0, pad1, pad2; };
+struct TfA9H5RotGuArgs { uint k, slots, topk, experts, direct, rows, presort_rows, pad2; };
 struct TfA9H5SwigluArgs { uint k, slots, experts, act_quant; float limit; uint weighted, pad0, pad1; };
 struct TfA9H5CombArgs { uint rows, n, picks, experts, shared_stride, y_stride, has_shared, has_hc; };
 static_assert(sizeof(TfA9H5PlanArgs) == 32 && sizeof(TfA9H5Job) == 40 && sizeof(TfA9H5Plan) == 4816, "TfA9H5Plan ABI");
@@ -197,7 +197,7 @@ template <bool R1, bool Aligned4>
   plan->jobs[at].rows[4] = n4;  plan->jobs[at].rows[5] = n5; plan->jobs[at].rows[6] = n6; plan->jobs[at].rows[7] = n7;
 }
 
-// Fused gate+up input rotation: reads x[src] once per slot, emits both rotated planes, presorts direct row 0.
+// Fused gate+up input rotation: reads x[src] once per slot, emits both rotated planes, presorts row_order.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_rotate_gu(
     const device ushort* x [[buffer(0)]], const device uint* picks [[buffer(1)]],
     const device TfExl3Expert* gate_desc [[buffer(2)]], device half* rotated [[buffer(3)]],
@@ -231,6 +231,25 @@ template <bool R1, bool Aligned4>
     atomic_fetch_add_explicit(&stats[5], c8, memory_order_relaxed);
     atomic_fetch_add_explicit(&stats[6], r28, memory_order_relaxed);
     atomic_fetch_add_explicit(&stats[7], vp, memory_order_relaxed);
+  } else if (a.presort_rows != 0u && tg.x == 0u && tg.y == 0u) {
+    const uint tid = sg * 32u + lane;
+    if (tid < a.rows && tid < TF_A9H5_MAX_SLOTS) {
+      const uint rb = tid * a.topk;
+      uint packed = 0u, bad = uint(a.topk == 0u || a.topk > 8u || rb + a.topk > a.slots);
+      if (bad == 0u) {
+        for (uint i = 0u; i < a.topk; ++i) {
+          const uint ei = picks[rb + i];
+          if (ei >= a.experts) bad = 1u;
+          uint rk = 0u;
+          for (uint j = 0u; j < a.topk; ++j) {
+            const uint ej = picks[rb + j];
+            rk += uint(ej < ei || (ej == ei && j < i));
+          }
+          packed |= (i << (3u * rk));
+        }
+      }
+      plan->row_order[tid] = bad != 0u ? TF_A9H5_ORDER_BAD : packed;
+    }
   }
   const uint slot = tg.y, base = (tg.x * 4u + sg) * 128u;
   if (slot >= a.slots || base >= a.k) return;
