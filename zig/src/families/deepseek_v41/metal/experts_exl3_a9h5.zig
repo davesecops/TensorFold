@@ -3,11 +3,13 @@ const std = @import("std");
 
 /// Maximum routed slots (rows * topk) handled by the Apple9 h5 MCG 2-bucket planner (18 rows at topk=6).
 pub const a9_h5_max_slots: u32 = 108;
+/// Bit-31 sentinel in `A9H5Plan.row_order[row]` marking an invalid or out-of-range expert pick.
+pub const a9_h5_order_bad: u32 = 0x8000_0000;
 
 pub const A9H5PlanArgs = extern struct { slots: u32, experts: u32, gu_n: u32, dn_n: u32, picks: u32 = 6, rows: u32 = 1, pad0: u32 = 0, pad1: u32 = 0 };
 pub const A9H5Job = extern struct { expert: u32, count: u32, rows: [8]u32 };
 pub const A9H5Plan = extern struct { ind_dn: [2][4]u32, ind_gu: [2][4]u32, jobs: [a9_h5_max_slots]A9H5Job, row_order: [a9_h5_max_slots]u32 };
-pub const A9H5Args = extern struct { k: u32, n: u32, slots: u32, experts: u32, direct: u32, pad: u32 = 0, x_slot_stride: u64, y_slot_stride: u64 };
+pub const A9H5Args = extern struct { k: u32, n: u32, slots: u32, experts: u32, direct: u32, is_down: u32 = 0, x_slot_stride: u64, y_slot_stride: u64 };
 pub const A9H5RotGuArgs = extern struct { k: u32, slots: u32, topk: u32, experts: u32, direct: u32 = 0, pad0: u32 = 0, pad1: u32 = 0, pad2: u32 = 0 };
 pub const A9H5SwigluArgs = extern struct { k: u32, slots: u32, experts: u32, act_quant: u32 = 1, limit: f32 = 10.0, weighted: u32 = 1, pad0: u32 = 0, pad1: u32 = 0 };
 pub const A9H5CombArgs = extern struct { rows: u32, n: u32, picks: u32, experts: u32, shared_stride: u32, y_stride: u32, has_shared: u32 = 1, has_hc: u32 = 0 };
@@ -41,12 +43,12 @@ pub fn a9H5Walk(li: u32) A9H5Walk {
     return .{ .w0 = w0, .w1 = w1, .bit = bit, .shift = 32 - bit, .sh30 = 30 - bit, .peer = @intCast(a9H5InvLane(li_peer)) };
 }
 
-/// Packs one row's ascending-expert slot order (3 bits/rank) or `0x8000_0000` on invalid/missing picks.
+/// Packs one row's ascending-expert slot order (3 bits/rank) or `a9_h5_order_bad` on invalid/missing picks.
 pub fn packA9H5RowOrder(row_picks: []const u32, expert_count: u32) u32 {
-    if (row_picks.len == 0 or row_picks.len > 8) return 0x8000_0000;
+    if (row_picks.len == 0 or row_picks.len > 8) return a9_h5_order_bad;
     var packed_order: u32 = 0;
     for (row_picks, 0..) |ei, i| {
-        if (ei >= expert_count) return 0x8000_0000;
+        if (ei >= expert_count) return a9_h5_order_bad;
         var rk: u32 = 0;
         for (row_picks, 0..) |ej, j| rk += @intFromBool(ej < ei or (ej == ei and j < i));
         packed_order |= (@as(u32, @intCast(i)) << @intCast(3 * rk));
@@ -166,7 +168,7 @@ pub fn planA9H5(picks: []const u32, expert_count: u32, gu_n: u32, dn_n: u32, out
         out.jobs[next[b]] = .{ .expert = tex[tid], .count = counts[tid], .rows = row_lists[tid] };
         next[b] += 1;
     }
-    @memset(&out.row_order, 0x8000_0000);
+    @memset(&out.row_order, a9_h5_order_bad);
 }
 
 /// Fills `out.row_order[0..rows]` matching `tf_dsv41_a9_h5_moe_plan` / `rotate_gu` direct presort.
@@ -176,7 +178,7 @@ pub fn planA9H5RowOrders(picks: []const u32, expert_count: u32, rows: u32, topk:
     for (0..rmax) |r| {
         const rb = r * topk;
         if (topk == 0 or topk > 8 or rb + topk > n) {
-            out.row_order[r] = 0x8000_0000;
+            out.row_order[r] = a9_h5_order_bad;
         } else {
             out.row_order[r] = packA9H5RowOrder(picks[rb..][0..topk], expert_count);
         }

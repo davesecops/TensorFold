@@ -1,6 +1,6 @@
 //! Exhaustive CPU oracles for Wave 4 zero-repack exact MCG: neighbor-shuffle (294,912 states), r1..r4, W2 N64, presort.
 const std = @import("std");
-const xe = @import("experts_exl3.zig");
+const xe = @import("experts_exl3_a9h5.zig");
 const x3w = @import("weights_exl3.zig");
 const x3 = @import("exl3_proj").exl3_projection;
 const sources = @import("kernel_sources");
@@ -352,6 +352,8 @@ test "EXL3 scratch caps Wave 4 Arm A W2 N64xKW2 & W1/W3 N32xKW4: r1 == r2_8 bit-
     const w_f16 = try a.alloc(f16, K * N);
     defer a.free(w_f16);
     x3.format.unpack(.{ .halves = 5 }, .mcg, std.mem.bytesAsSlice(i16, km), K / 16, N / 16, w_f16);
+    var base_gu: [4][N]f32 = undefined;
+    simArmAMatmul(&x_rows, km, (N / 16) * 80, 80, N, false, &base_gu);
     for ([_]bool{ false, true }) |is_dn| {
         var r28_km: [4][N]f32 = undefined;
         var r28_nm: [4][N]f32 = undefined;
@@ -359,21 +361,26 @@ test "EXL3 scratch caps Wave 4 Arm A W2 N64xKW2 & W1/W3 N32xKW4: r1 == r2_8 bit-
         simArmAMatmul(&x_rows, nm, 80, (K / 16) * 80, N, is_dn, &r28_nm);
         var err_sq: f64 = 0.0;
         var ref_sq: f64 = 0.0;
+        var vs_base_sq: f64 = 0.0;
         for (0..4) |r| {
             var r1_nm: [1][N]f32 = undefined;
             simArmAMatmul(x_rows[r .. r + 1], nm, 80, (K / 16) * 80, N, is_dn, &r1_nm);
             for (0..N) |col| {
                 try std.testing.expectEqual(@as(u32, @bitCast(r28_km[r][col])), @as(u32, @bitCast(r28_nm[r][col])));
                 try std.testing.expectEqual(@as(u32, @bitCast(r1_nm[0][col])), @as(u32, @bitCast(r28_nm[r][col])));
+                if (!is_dn) try std.testing.expectEqual(@as(u32, @bitCast(base_gu[r][col])), @as(u32, @bitCast(r1_nm[0][col])));
                 var fp64: f64 = 0.0;
                 for (0..K) |k| fp64 += @as(f64, @floatCast(x_rows[r][k])) * @as(f64, @floatCast(w_f16[k * N + col]));
                 if (r == 0) try std.testing.expectEqual(@as(f32, 0.0), r1_nm[0][col]);
                 const d = @as(f64, r1_nm[0][col]) - fp64;
+                const db = @as(f64, r1_nm[0][col]) - @as(f64, base_gu[r][col]);
                 err_sq += d * d;
+                vs_base_sq += db * db;
                 ref_sq += fp64 * fp64;
             }
         }
         try std.testing.expect(@sqrt(err_sq / ref_sq) <= 1e-6);
+        try std.testing.expect(@sqrt(vs_base_sq / ref_sq) <= 1e-6);
     }
 }
 
@@ -417,7 +424,7 @@ test "EXL3 scratch caps Wave 4 route presort row_order oracle, bad_flag propagat
                 }
             }
             const got = plan.row_order[r];
-            try std.testing.expectEqual(ref_bad, (got & 0x8000_0000) != 0);
+            try std.testing.expectEqual(ref_bad, (got & xe.a9_h5_order_bad) != 0);
             if (!ref_bad) {
                 for (0..topk) |rk| {
                     const slot = (got >> @intCast(3 * rk)) & 7;
@@ -429,12 +436,12 @@ test "EXL3 scratch caps Wave 4 route presort row_order oracle, bad_flag propagat
     // Exact duplicate stability and invalid topk guards.
     const dup = [_]u32{ 40, 12, 40, 5, 12, 5 };
     const dup_packed = xe.packA9H5RowOrder(&dup, 384);
-    try std.testing.expectEqual(@as(u32, 0), dup_packed & 0x8000_0000);
+    try std.testing.expectEqual(@as(u32, 0), dup_packed & xe.a9_h5_order_bad);
     const want_dup = [_]u32{ 3, 5, 1, 4, 0, 2 };
     for (want_dup, 0..) |w, rk| try std.testing.expectEqual(w, (dup_packed >> @intCast(3 * rk)) & 7);
-    try std.testing.expectEqual(@as(u32, 0x8000_0000), xe.packA9H5RowOrder(&.{}, 384));
-    try std.testing.expectEqual(@as(u32, 0x8000_0000), xe.packA9H5RowOrder(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, 384));
-    try std.testing.expectEqual(@as(u32, 0x8000_0000), xe.packA9H5RowOrder(&.{ 1, 384, 2 }, 384));
+    try std.testing.expectEqual(xe.a9_h5_order_bad, xe.packA9H5RowOrder(&.{}, 384));
+    try std.testing.expectEqual(xe.a9_h5_order_bad, xe.packA9H5RowOrder(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, 384));
+    try std.testing.expectEqual(xe.a9_h5_order_bad, xe.packA9H5RowOrder(&.{ 1, 384, 2 }, 384));
     // Verify 40-layer, 8-row, hidden=5120 presort reduction: 12,800 per-TG combpost sorts -> 320 plan presorts.
     const per_tg_sorts: usize = 40 * 8 * (5120 / 128);
     const presorts: usize = 40 * 8;

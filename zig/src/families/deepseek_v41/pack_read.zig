@@ -19,12 +19,21 @@ pub const Scratch = struct {
     }
 };
 
-/// Opens a persistent O_DIRECT or macOS F_NOCACHE descriptor when enabled and supported; null otherwise.
-pub fn openDirect(path: [:0]const u8) !?direct.File {
-    var f = try direct.File.open(path);
+fn keepDirect(file: direct.File) ?direct.File {
+    var f = file;
     if (f.direct or f.nocache) return f;
     f.close();
     return null;
+}
+
+/// Opens a persistent O_DIRECT or macOS F_NOCACHE descriptor with explicit macOS cache-bypass `hint`; null otherwise.
+pub fn openDirectWith(path: [:0]const u8, hint: bool) !?direct.File {
+    return keepDirect(try direct.File.openWith(path, hint));
+}
+
+/// Opens a persistent O_DIRECT or macOS F_NOCACHE descriptor when enabled and supported; null otherwise.
+pub fn openDirect(path: [:0]const u8) !?direct.File {
+    return keepDirect(try direct.File.open(path));
 }
 
 /// Reads `out.len` bytes from `offset` via a persistent O_DIRECT file, growing `scratch` up to `limit`.

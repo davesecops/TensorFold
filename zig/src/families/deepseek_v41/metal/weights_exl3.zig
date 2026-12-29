@@ -351,7 +351,6 @@ pub fn load(w: *weights.Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, dev
     const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared_untracked);
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
-    try transposeExpertsNMajor(a, p.experts, arena.contents()[0..l.size]);
     const table = try device.buffer(@max(tableBytes(p.experts.len), 256), mtl.ResourceOptions.shared_untracked);
     errdefer table.deinit();
     w.x3 = try finish(p, arena, table);

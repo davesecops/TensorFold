@@ -3,6 +3,7 @@
 
 #define TF_A9H5_UNROLL _Pragma("clang loop unroll(full)")
 #define TF_A9H5_MAX_SLOTS 108u
+#define TF_A9H5_ORDER_BAD 0x80000000u
 
 struct TfA9H5PlanArgs { uint slots, experts, gu_n, dn_n, picks, rows, pad0, pad1; };
 struct TfA9H5Job { uint expert, count, rows[8]; };
@@ -12,7 +13,7 @@ struct TfA9H5Plan {
   TfA9H5Job jobs[TF_A9H5_MAX_SLOTS];
   uint row_order[TF_A9H5_MAX_SLOTS];
 };
-struct TfA9H5Args { uint k, n, slots, experts, direct, pad; ulong x_slot_stride, y_slot_stride; };
+struct TfA9H5Args { uint k, n, slots, experts, direct, is_down; ulong x_slot_stride, y_slot_stride; };
 struct TfA9H5RotGuArgs { uint k, slots, topk, experts, direct, pad0, pad1, pad2; };
 struct TfA9H5SwigluArgs { uint k, slots, experts, act_quant; float limit; uint weighted, pad0, pad1; };
 struct TfA9H5CombArgs { uint rows, n, picks, experts, shared_stride, y_stride, has_shared, has_hc; };
@@ -150,7 +151,7 @@ template <bool R1, bool Aligned4>
         packed |= (i << (3u * rk));
       }
     }
-    plan->row_order[tid] = bad != 0u ? 0x80000000u : packed;
+    plan->row_order[tid] = bad != 0u ? TF_A9H5_ORDER_BAD : packed;
   }
   uint before = 0u, after = 0u;
   uint n1 = tid, n2 = tid, n3 = tid, n4 = tid, n5 = tid, n6 = tid, n7 = tid;
@@ -222,7 +223,7 @@ template <bool R1, bool Aligned4>
       dist += uint(bef == 0u); c4 += uint((bef & 3u) == 0u);
       c8 += uint((bef & 7u) == 0u); r28 += uint((bef & 7u) == 0u && aft >= 1u);
     }
-    plan->row_order[0] = bad != 0u ? 0x80000000u : packed;
+    plan->row_order[0] = bad != 0u ? TF_A9H5_ORDER_BAD : packed;
     atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);
     atomic_fetch_add_explicit(&stats[2], vp, memory_order_relaxed);
     atomic_fetch_add_explicit(&stats[3], dist, memory_order_relaxed);
@@ -254,7 +255,7 @@ template <bool R1, bool Aligned4>
   rotated[du + 64u] = half(u2 * 0.08838834764831845f); rotated[du + 96u] = half(u3 * 0.08838834764831845f);
 }
 
-// Singleton / direct R=1 Apple9 MMA: W1/W3 N32xKW4, W2 N64xKW2 (x_slot_stride == 0), 4 SGs, 512 B TGSM, 0 allocas.
+// Singleton / direct R=1 Apple9 MMA: W1/W3 N32xKW4, W2 N64xKW2 (is_down != 0), 4 SGs, 512 B TGSM, 0 allocas.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_moe_r1(
     const device half* x [[buffer(0)]], const device TfExl3Expert* descriptors [[buffer(1)]],
     const device uint* picks [[buffer(2)]], const device TfA9H5Plan* plan [[buffer(3)]],
@@ -262,7 +263,7 @@ template <bool R1, bool Aligned4>
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
   threadgroup float red[4u * 32u];
-  const bool is_dn = (a.x_slot_stride == 0ul);
+  const bool is_dn = (a.is_down != 0u);
   if (is_dn ? (tg.x * 64u + 64u > a.n) : (tg.x * 32u + 32u > a.n)) return;
   uint slot, ex;
   if (a.direct != 0u) {
@@ -311,14 +312,14 @@ template <bool R1, bool Aligned4>
   }
 }
 
-// Unified R=2..8 Apple9 MMA: W1/W3 N32xKW4, W2 N64xKW2 (x_slot_stride == 0), 4 SGs, 4 KB TGSM, 0 allocas.
+// Unified R=2..8 Apple9 MMA: W1/W3 N32xKW4, W2 N64xKW2 (is_down != 0), 4 SGs, 4 KB TGSM, 0 allocas.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_moe_r2_8(
     const device half* x [[buffer(0)]], const device TfExl3Expert* descriptors [[buffer(1)]],
     const device TfA9H5Plan* plan [[buffer(2)]], device float* sums [[buffer(3)]],
     constant TfA9H5Args& a [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
   threadgroup float red[4u * 8u * 32u];
-  const bool is_dn = (a.x_slot_stride == 0ul);
+  const bool is_dn = (a.is_down != 0u);
   if (is_dn ? (tg.x * 64u + 64u > a.n) : (tg.x * 32u + 32u > a.n)) return;
   const uint off = is_dn ? plan->ind_dn[1][3] : plan->ind_gu[1][3];
   const device TfA9H5Job* job = plan->jobs + off + tg.y;
@@ -462,7 +463,7 @@ template <bool R1, bool Aligned4>
   const uint local_col = sg * 32u + lane, col = base + local_col;
   const uint order = plan->row_order[row];
   ushort bits;
-  if ((order & 0x80000000u) != 0u) {
+  if ((order & TF_A9H5_ORDER_BAD) != 0u) {
     bits = tf_a9h5_round_bf16(NAN);
   } else {
     float acc = 0.0f;

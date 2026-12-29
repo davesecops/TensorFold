@@ -157,6 +157,20 @@ test "DeepSeek pack reads: macOS F_NOCACHE bypasses UBC when TF_LOAD_DIRECT=1" {
     defer _ = std.c.close(probe_fd);
     core.checkpoint_file_cache.release(probe_fd);
     try t.expectEqual(@as(usize, 0), try macosCachedPages(probe_fd, bytes.len, 0));
+    // Unconditional macOS F_NOCACHE proof independent of inherited TF_LOAD_DIRECT environment.
+    try t.expectEqual(@as(?core.direct_io.File, null), try reads.openDirectWith(raw_z, false));
+    {
+        var forced = (try reads.openDirectWith(raw_z, true)).?;
+        defer forced.close();
+        try t.expect(forced.nocache and !forced.direct);
+        var scratch: core.direct_io.Buffer = &.{};
+        defer if (scratch.len > 0) a.free(scratch);
+        const uncached_out = try a.alloc(u8, n);
+        defer a.free(uncached_out);
+        try reads.readDirect(a, forced, &scratch, uncached_out, 0);
+        try t.expectEqualSlices(u8, bytes, uncached_out);
+        try t.expectEqual(@as(usize, 0), try macosCachedPages(probe_fd, bytes.len, 0));
+    }
     var direct_file = try reads.openDirect(raw_z);
     defer if (direct_file) |*f| f.close();
     var r = try reads.Reader.open(a, io, raw_z, true);

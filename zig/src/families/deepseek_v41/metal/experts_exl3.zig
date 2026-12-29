@@ -395,7 +395,7 @@ fn dispatchA9H5Matmul(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, x_ref: Ref
     bind(e, &.{ x_ref, desc, picks, plan_ref, sums });
     e.setValue(a, 5);
     if (a.direct != 0) {
-        const col_tile: u32 = if (a.x_slot_stride == 0) 64 else 32;
+        const col_tile: u32 = if (a.is_down != 0) 64 else 32;
         e.dispatchGroups(.{ .width = a.n / col_tile, .height = a.slots, .depth = depth }, .{ .width = 128 });
         return;
     }
@@ -411,14 +411,14 @@ pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: Hybr
     const pk = asRef(picks);
     const out_r = asRef(out);
     e.barrier();
-    dispatchA9H5Matmul(p, e, hp.scratch, t.gate, pk, hp.plan_ref, hp.gu_sums_gate, .{ .k = hidden, .n = expert_width, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .x_slot_stride = @as(u64, hp.slots) * hidden, .y_slot_stride = @as(u64, hp.slots) * expert_width }, @offsetOf(A9H5Plan, "ind_gu"), 2);
+    dispatchA9H5Matmul(p, e, hp.scratch, t.gate, pk, hp.plan_ref, hp.gu_sums_gate, .{ .k = hidden, .n = expert_width, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 0, .x_slot_stride = @as(u64, hp.slots) * hidden, .y_slot_stride = @as(u64, hp.slots) * expert_width }, @offsetOf(A9H5Plan, "ind_gu"), 2);
     e.barrier();
     e.setPipeline(p.swiglu_prerotate);
     bind(e, &.{ hp.gu_sums_gate, hp.gu_sums_up, asRef(wts), pk, t.gate, t.down, hp.scratch });
     e.setValue(A9H5SwigluArgs{ .k = expert_width, .slots = hp.slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
     e.dispatchGroups(.{ .width = expert_width / 128, .height = hp.slots }, .{ .width = 32 });
     e.barrier();
-    dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
+    dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 1, .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
     e.barrier();
     e.setPipeline(p.combpost);
     bind(e, &.{ hp.dn_sums, if (has_shared) asRef(shared_down) else out_r, pk, t.down, out_r });

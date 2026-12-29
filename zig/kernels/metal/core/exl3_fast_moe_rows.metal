@@ -356,86 +356,48 @@ template <bool Aligned4>
   TF_ROWS_ONE32
 }
 
-// The plan's jobs of 2 rows (32 cols, 2 tiles): simdgroup r sums row r's 8 K slices in ascending order.
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_fast_moe_rows_r2(
-    const device half* x [[buffer(0)]],
-    const device TfExl3FastExpert* descriptors [[buffer(1)]],
-    const device TfMoeRowsPlan* plan [[buffer(2)]],
-    device float* sums [[buffer(3)]],
-    constant TfExl3FastArgs& a [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float red_buf[2u * 8u * 32u];
-  const device TfMoeJob* job = plan->jobs + plan->ind[1][3] + tg.y;
-  const TfExl3FastExpert desc = descriptors[job->expert];
-  const uint nb = tg.x * 32u;
-  TF_ROWS_WALK
-  const uint4 jr = uint4(job->rows[0], job->rows[1], job->rows[2], job->rows[3]);
-  if (aligned4) tf_rows_loop_r2<true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf);
-  else tf_rows_loop_r2<false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < 2u && lane < 32u) {
-    float s = 0.0f;
-    const uint wlim = TF_FAST_CTL == 2 ? 7u : 8u;
-    for (uint w = 0u; w < wlim; ++w) s += red_buf[(sg * 8u + w) * 32u + lane];
-    sums[ulong(job->rows[sg]) * a.n + nb + lane] = s;
-  }
+// Dispatches the R-row 0-alloca scalar-SSA loop for R in {2, 3, 4}.
+template <uint R, bool Aligned4>
+[[clang::always_inline]] inline void tf_rows_dispatch(const device half* x, const device uchar* base_n,
+                                                      ulong ks, ulong ns, uint k_dim, uint4 rows,
+                                                      uint b0, uint b1, TfRowsWalk w, uint lane, uint sg,
+                                                      threadgroup float* red_buf) {
+  if (R == 2u) tf_rows_loop_r2<Aligned4>(x, base_n, ks, ns, k_dim, rows, b0, b1, w, lane, sg, red_buf);
+  else if (R == 3u) tf_rows_loop_r3<Aligned4>(x, base_n, ks, k_dim, rows, b0, b1, w, lane, sg, red_buf);
+  else tf_rows_loop_r4<Aligned4>(x, base_n, ks, k_dim, rows, b0, b1, w, lane, sg, red_buf);
 }
 
-// The plan's jobs of 3 rows (16 cols, 1 tile): simdgroup r sums row r's 8 K slices in ascending order.
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_fast_moe_rows_r3(
-    const device half* x [[buffer(0)]],
-    const device TfExl3FastExpert* descriptors [[buffer(1)]],
-    const device TfMoeRowsPlan* plan [[buffer(2)]],
-    device float* sums [[buffer(3)]],
-    constant TfExl3FastArgs& a [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float red_buf[3u * 8u * 16u];
-  const device TfMoeJob* job = plan->jobs + plan->ind[2][3] + tg.y;
-  const TfExl3FastExpert desc = descriptors[job->expert];
-  const uint nb = tg.x * 16u;
-  TF_ROWS_WALK
-  const uint4 jr = uint4(job->rows[0], job->rows[1], job->rows[2], job->rows[3]);
-  if (aligned4) tf_rows_loop_r3<true>(x, base_n, desc.tile_k_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf);
-  else tf_rows_loop_r3<false>(x, base_n, desc.tile_k_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < 3u && lane < 16u) {
-    float s = 0.0f;
-    const uint wlim = TF_FAST_CTL == 2 ? 7u : 8u;
-    for (uint w = 0u; w < wlim; ++w) s += red_buf[(sg * 8u + w) * 16u + lane];
-    sums[ulong(job->rows[sg]) * a.n + nb + lane] = s;
-  }
+// The plan's jobs of R rows: simdgroup r sums row r's eight K slices in ascending order, as narrow32 does.
+#define TF_ROWS_KERNEL(NAME, R, T) \
+[[kernel, max_total_threads_per_threadgroup(256)]] void NAME( \
+    const device half* x [[buffer(0)]], \
+    const device TfExl3FastExpert* descriptors [[buffer(1)]], \
+    const device TfMoeRowsPlan* plan [[buffer(2)]], \
+    device float* sums [[buffer(3)]], \
+    constant TfExl3FastArgs& a [[buffer(4)]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], \
+    uint3 tg [[threadgroup_position_in_grid]]) { \
+  threadgroup float red_buf[(R) * 8u * (T) * 16u]; \
+  const device TfMoeJob* job = plan->jobs + plan->ind[(R) - 1u][3] + tg.y; \
+  const TfExl3FastExpert desc = descriptors[job->expert]; \
+  const uint nb = tg.x * (T) * 16u; \
+  TF_ROWS_WALK \
+  const uint4 jr = uint4(job->rows[0], job->rows[1], job->rows[2], job->rows[3]); \
+  if (aligned4) tf_rows_dispatch<R, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf); \
+  else tf_rows_dispatch<R, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf); \
+  threadgroup_barrier(mem_flags::mem_threadgroup); \
+  if (sg < (R) && lane < (T) * 16u) { \
+    float s = 0.0f; \
+    const uint wlim = TF_FAST_CTL == 2 ? 7u : 8u; \
+    for (uint w = 0u; w < wlim; ++w) s += red_buf[(sg * 8u + w) * (T) * 16u + lane]; \
+    sums[ulong(job->rows[sg]) * a.n + nb + lane] = s; \
+  } \
 }
 
-// The plan's jobs of 4 rows (16 cols, 1 tile): simdgroup r sums row r's 8 K slices in ascending order.
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_fast_moe_rows_r4(
-    const device half* x [[buffer(0)]],
-    const device TfExl3FastExpert* descriptors [[buffer(1)]],
-    const device TfMoeRowsPlan* plan [[buffer(2)]],
-    device float* sums [[buffer(3)]],
-    constant TfExl3FastArgs& a [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float red_buf[4u * 8u * 16u];
-  const device TfMoeJob* job = plan->jobs + plan->ind[3][3] + tg.y;
-  const TfExl3FastExpert desc = descriptors[job->expert];
-  const uint nb = tg.x * 16u;
-  TF_ROWS_WALK
-  const uint4 jr = uint4(job->rows[0], job->rows[1], job->rows[2], job->rows[3]);
-  if (aligned4) tf_rows_loop_r4<true>(x, base_n, desc.tile_k_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf);
-  else tf_rows_loop_r4<false>(x, base_n, desc.tile_k_stride, a.k, jr, b0, b1, walk, lane, sg, red_buf);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < 4u && lane < 16u) {
-    float s = 0.0f;
-    const uint wlim = TF_FAST_CTL == 2 ? 7u : 8u;
-    for (uint w = 0u; w < wlim; ++w) s += red_buf[(sg * 8u + w) * 16u + lane];
-    sums[ulong(job->rows[sg]) * a.n + nb + lane] = s;
-  }
-}
-
+TF_ROWS_KERNEL(tf_exl3_fast_moe_rows_r2, 2, 2)
+TF_ROWS_KERNEL(tf_exl3_fast_moe_rows_r3, 3, 1)
+TF_ROWS_KERNEL(tf_exl3_fast_moe_rows_r4, 4, 1)
+#undef TF_ROWS_KERNEL
 #undef TF_ROWS_ONE32
 #undef TF_ROWS_WALK
