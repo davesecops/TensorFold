@@ -124,6 +124,24 @@ template <bool R1, bool Aligned4>
   }
 }
 
+// Packs one row's ascending-expert slot permutation (3 bits/rank) or TF_A9H5_ORDER_BAD on invalid picks.
+template <typename Ptr>
+[[clang::always_inline]] inline uint tf_a9h5_pack_order(Ptr picks, uint rb, uint n_avail, uint topk, uint experts) {
+  if (topk == 0u || topk > 8u || rb + topk > n_avail) return TF_A9H5_ORDER_BAD;
+  uint packed = 0u, bad = 0u;
+  for (uint i = 0u; i < topk; ++i) {
+    const uint ei = picks[rb + i];
+    if (ei >= experts) bad = 1u;
+    uint rk = 0u;
+    for (uint j = 0u; j < topk; ++j) {
+      const uint ej = picks[rb + j];
+      rk += uint(ej < ei || (ej == ei && j < i));
+    }
+    packed |= (i << (3u * rk));
+  }
+  return bad != 0u ? TF_A9H5_ORDER_BAD : packed;
+}
+
 // Single-plan expert grouper (up to 8 rows/job), W2 N64 indirect grids, and per-row route presort for combpost.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_moe_plan(
     const device uint* picks [[buffer(0)]], device TfA9H5Plan* plan [[buffer(1)]],
@@ -137,21 +155,7 @@ template <bool R1, bool Aligned4>
   tex[tid] = valid ? ex : 0xFFFFFFFFu;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < a.rows && tid < TF_A9H5_MAX_SLOTS) {
-    const uint rb = tid * a.picks;
-    uint packed = 0u, bad = uint(a.picks == 0u || a.picks > 8u);
-    if (bad == 0u) {
-      for (uint i = 0u; i < a.picks; ++i) {
-        const uint ei = (rb + i < n) ? tex[rb + i] : 0xFFFFFFFFu;
-        if (ei >= a.experts) bad = 1u;
-        uint rk = 0u;
-        for (uint j = 0u; j < a.picks; ++j) {
-          const uint ej = (rb + j < n) ? tex[rb + j] : 0xFFFFFFFFu;
-          rk += uint(ej < ei || (ej == ei && j < i));
-        }
-        packed |= (i << (3u * rk));
-      }
-    }
-    plan->row_order[tid] = bad != 0u ? TF_A9H5_ORDER_BAD : packed;
+    plan->row_order[tid] = tf_a9h5_pack_order(tex, tid * a.picks, n, a.picks, a.experts);
   }
   uint before = 0u, after = 0u;
   uint n1 = tid, n2 = tid, n3 = tid, n4 = tid, n5 = tid, n6 = tid, n7 = tid;
@@ -234,21 +238,7 @@ template <bool R1, bool Aligned4>
   } else if (a.presort_rows != 0u && tg.x == 0u && tg.y == 0u) {
     const uint tid = sg * 32u + lane;
     if (tid < a.rows && tid < TF_A9H5_MAX_SLOTS) {
-      const uint rb = tid * a.topk;
-      uint packed = 0u, bad = uint(a.topk == 0u || a.topk > 8u || rb + a.topk > a.slots);
-      if (bad == 0u) {
-        for (uint i = 0u; i < a.topk; ++i) {
-          const uint ei = picks[rb + i];
-          if (ei >= a.experts) bad = 1u;
-          uint rk = 0u;
-          for (uint j = 0u; j < a.topk; ++j) {
-            const uint ej = picks[rb + j];
-            rk += uint(ej < ei || (ej == ei && j < i));
-          }
-          packed |= (i << (3u * rk));
-        }
-      }
-      plan->row_order[tid] = bad != 0u ? TF_A9H5_ORDER_BAD : packed;
+      plan->row_order[tid] = tf_a9h5_pack_order(picks, tid * a.topk, a.slots, a.topk, a.experts);
     }
   }
   const uint slot = tg.y, base = (tg.x * 4u + sg) * 128u;

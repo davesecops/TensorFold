@@ -138,77 +138,78 @@ fn loadU32At(bytes: []const u8, off: usize, aligned4: bool) u32 {
     return lo | (hi << 16);
 }
 
-fn simArmBRow(
-    x_row: []const f16,
+fn simArmBRows(
+    comptime R_JOB: usize,
+    comptime T_TILES: usize,
+    x_rows: []const [256]f16,
     trellis: []const u8,
     ks: usize,
     ns: usize,
-    k: usize,
     n: usize,
     aligned4: bool,
     use_w4: bool,
-    out: []f32,
+    out: [][64]f32,
 ) void {
-    const blocks = k / 16;
-    const nt_cnt = n / 16;
-    for (0..nt_cnt) |nt| {
-        var red: [8][16]f32 = @splat(@splat(0.0));
+    const blocks: usize = 256 / 16;
+    const ntgs = n / (T_TILES * 16);
+    for (0..ntgs) |tgx| {
+        var red: [R_JOB][8][T_TILES * 16]f32 = @splat(@splat(@splat(0.0)));
         for (0..8) |sg| {
             const b0 = (blocks * sg) / 8;
             const b1 = (blocks * (sg + 1)) / 8;
-            var lane_s0: [32]f32 = undefined;
-            var lane_s1: [32]f32 = undefined;
-            var acc: [32][8]f32 = @splat(@splat(0.0));
+            var acc: [R_JOB][T_TILES][32][8]f32 = @splat(@splat(@splat(@splat(0.0))));
             for (b0..b1) |bb| {
-                const tile_off = nt * ns + bb * ks;
-                var p0_lanes: [32]u32 = undefined;
-                for (0..32) |ln| {
-                    const wk = xe.a9H5Walk(@intCast(ln));
-                    p0_lanes[ln] = loadU32At(trellis, tile_off + wk.w0 * 4, aligned4);
-                }
-                for (0..32) |ln| {
-                    const wk = xe.a9H5Walk(@intCast(ln));
-                    const st: [8]u16 = if (use_w4) blk: {
-                        const peer = (ln + 1 + @as(usize, @intFromBool(wk.bit < 12))) & 31;
-                        break :blk shuffleStates8(p0_lanes[ln], p0_lanes[peer], wk.bit, wk.shift, wk.sh30);
-                    } else blk: {
-                        const p1 = loadU32At(trellis, tile_off + wk.w1 * 4, aligned4);
-                        const c0 = (p0_lanes[ln] << @intCast(wk.bit)) | (p1 >> @intCast(wk.shift));
-                        const c1 = p1 << @intCast(wk.bit);
-                        break :blk .{
-                            @truncate(c0 >> 16), @truncate(c0 >> 13), @truncate(c0 >> 11), @truncate(c0 >> 8),
-                            @truncate(c0 >> 6),  @truncate(c0 >> 3),  @truncate(c0 >> 1),  @truncate((c0 << 2) | (c1 >> 30)),
+                for (0..T_TILES) |ti| {
+                    const tile_off = (tgx * T_TILES + ti) * ns + bb * ks;
+                    var p0_lanes: [32]u32 = undefined;
+                    for (0..32) |ln| p0_lanes[ln] = loadU32At(trellis, tile_off + xe.a9H5Walk(@intCast(ln)).w0 * 4, aligned4);
+                    for (0..32) |ln| {
+                        const wk = xe.a9H5Walk(@intCast(ln));
+                        const st: [8]u16 = if (use_w4) blk: {
+                            const peer = (ln + 1 + @as(usize, @intFromBool(wk.bit < 12))) & 31;
+                            break :blk shuffleStates8(p0_lanes[ln], p0_lanes[peer], wk.bit, wk.shift, wk.sh30);
+                        } else blk: {
+                            const p1 = loadU32At(trellis, tile_off + wk.w1 * 4, aligned4);
+                            const c0 = (p0_lanes[ln] << @intCast(wk.bit)) | (p1 >> @intCast(wk.shift));
+                            const c1 = p1 << @intCast(wk.bit);
+                            break :blk .{
+                                @truncate(c0 >> 16), @truncate(c0 >> 13), @truncate(c0 >> 11), @truncate(c0 >> 8),
+                                @truncate(c0 >> 6),  @truncate(c0 >> 3),  @truncate(c0 >> 1),  @truncate((c0 << 2) | (c1 >> 30)),
+                            };
                         };
-                    };
-                    const xbase = bb * 16 + 2 * (ln & 3);
-                    const xs = [4]f32{
-                        @floatCast(x_row[xbase]),     @floatCast(x_row[xbase + 1]),
-                        @floatCast(x_row[xbase + 8]), @floatCast(x_row[xbase + 9]),
-                    };
-                    for (0..8) |j| {
-                        const wv: f32 = @floatCast(xe.a9H5Mcg(st[j]));
-                        acc[ln][j] = @mulAdd(f32, xs[j & 3], wv, acc[ln][j]);
+                        var ws: [8]f32 = undefined;
+                        for (0..8) |j| ws[j] = @floatCast(xe.a9H5Mcg(st[j]));
+                        const xbase = bb * 16 + 2 * (ln & 3);
+                        for (0..R_JOB) |r| {
+                            const xs = [4]f32{
+                                @floatCast(x_rows[r][xbase]),     @floatCast(x_rows[r][xbase + 1]),
+                                @floatCast(x_rows[r][xbase + 8]), @floatCast(x_rows[r][xbase + 9]),
+                            };
+                            for (0..8) |j| acc[r][ti][ln][j] = @mulAdd(f32, xs[j & 3], ws[j], acc[r][ti][ln][j]);
+                        }
                     }
                 }
             }
-            for (0..32) |ln| {
-                lane_s0[ln] = (acc[ln][0] + acc[ln][1]) + (acc[ln][2] + acc[ln][3]);
-                lane_s1[ln] = (acc[ln][4] + acc[ln][5]) + (acc[ln][6] + acc[ln][7]);
-            }
-            var g: usize = 0;
-            while (g < 32) : (g += 4) {
-                const s0 = (lane_s0[g] + lane_s0[g + 1]) + (lane_s0[g + 2] + lane_s0[g + 3]);
-                const s1 = (lane_s1[g] + lane_s1[g + 1]) + (lane_s1[g + 2] + lane_s1[g + 3]);
-                const c = g >> 2;
-                red[sg][c] = s0;
-                red[sg][c + 8] = s1;
-            }
+            for (0..R_JOB) |r| for (0..T_TILES) |ti| {
+                var s0: [32]f32 = undefined;
+                var s1: [32]f32 = undefined;
+                for (0..32) |ln| {
+                    s0[ln] = (acc[r][ti][ln][0] + acc[r][ti][ln][1]) + (acc[r][ti][ln][2] + acc[r][ti][ln][3]);
+                    s1[ln] = (acc[r][ti][ln][4] + acc[r][ti][ln][5]) + (acc[r][ti][ln][6] + acc[r][ti][ln][7]);
+                }
+                var g: usize = 0;
+                while (g < 32) : (g += 4) {
+                    const c = g >> 2;
+                    red[r][sg][ti * 16 + c] = (s0[g] + s0[g + 1]) + (s0[g + 2] + s0[g + 3]);
+                    red[r][sg][ti * 16 + c + 8] = (s1[g] + s1[g + 1]) + (s1[g + 2] + s1[g + 3]);
+                }
+            };
         }
-        for (0..16) |c| {
+        for (0..R_JOB) |r| for (0..T_TILES * 16) |c| {
             var s: f32 = 0.0;
-            for (0..8) |w| s += red[w][c];
-            out[nt * 16 + c] = s;
-        }
+            for (0..8) |w| s += red[r][w][c];
+            out[r][tgx * T_TILES * 16 + c] = s;
+        };
     }
 }
 
@@ -242,31 +243,43 @@ test "EXL3 scratch caps Wave 4 Arm B r1..r4 bit-exact parity vs c38fcabd across 
     const w_f16 = try a.alloc(f16, K * N);
     defer a.free(w_f16);
     x3.format.unpack(.{ .halves = 5 }, .mcg, std.mem.bytesAsSlice(i16, km), K / 16, N / 16, w_f16);
-    var base_out: [N]f32 = undefined;
-    var w4_km: [N]f32 = undefined;
-    var w4_nm: [N]f32 = undefined;
+    var base_r1: [R][N]f32 = undefined;
+    var w4_r1_km: [R][N]f32 = undefined;
+    var w4_r1_nm: [R][N]f32 = undefined;
     var err_sq: f64 = 0.0;
     var ref_sq: f64 = 0.0;
     for (0..R) |r| {
-        simArmBRow(&x_rows[r], km, (N / 16) * 80, 80, K, N, true, false, &base_out);
-        simArmBRow(&x_rows[r], km, (N / 16) * 80, 80, K, N, true, true, &w4_km);
-        simArmBRow(&x_rows[r], nm, 80, (K / 16) * 80, K, N, false, true, &w4_nm);
+        simArmBRows(1, 2, x_rows[r .. r + 1], km, (N / 16) * 80, 80, N, true, false, base_r1[r .. r + 1]);
+        simArmBRows(1, 2, x_rows[r .. r + 1], km, (N / 16) * 80, 80, N, true, true, w4_r1_km[r .. r + 1]);
+        simArmBRows(1, 2, x_rows[r .. r + 1], nm, 80, (K / 16) * 80, N, false, true, w4_r1_nm[r .. r + 1]);
         for (0..N) |col| {
             if (r == 3) {
-                try std.testing.expect(std.math.isNan(base_out[col]) and std.math.isNan(w4_km[col]) and std.math.isNan(w4_nm[col]));
+                try std.testing.expect(std.math.isNan(base_r1[r][col]) and std.math.isNan(w4_r1_km[r][col]) and std.math.isNan(w4_r1_nm[r][col]));
                 continue;
             }
-            try std.testing.expectEqual(@as(u32, @bitCast(base_out[col])), @as(u32, @bitCast(w4_km[col])));
-            try std.testing.expectEqual(@as(u32, @bitCast(base_out[col])), @as(u32, @bitCast(w4_nm[col])));
+            try std.testing.expectEqual(@as(u32, @bitCast(base_r1[r][col])), @as(u32, @bitCast(w4_r1_km[r][col])));
+            try std.testing.expectEqual(@as(u32, @bitCast(base_r1[r][col])), @as(u32, @bitCast(w4_r1_nm[r][col])));
             var fp64: f64 = 0.0;
             for (0..K) |k| fp64 += @as(f64, @floatCast(x_rows[r][k])) * @as(f64, @floatCast(w_f16[k * N + col]));
-            if (r == 0) try std.testing.expectEqual(@as(f32, 0.0), w4_nm[col]);
-            const d = @as(f64, w4_nm[col]) - fp64;
+            if (r == 0) try std.testing.expectEqual(@as(f32, 0.0), w4_r1_nm[r][col]);
+            const d = @as(f64, w4_r1_nm[r][col]) - fp64;
             err_sq += d * d;
             ref_sq += fp64 * fp64;
         }
     }
     try std.testing.expect(@sqrt(err_sq / ref_sq) <= 1e-6);
+    // Multi-row r2 (T=2), r3 (T=1), and r4 (T=1) kernels must match baseline r1 bit-for-bit on every row.
+    const fin_rows = [4][K]f16{ x_rows[0], x_rows[1], x_rows[2], x_rows[4] };
+    const fin_want = [4][N]f32{ base_r1[0], base_r1[1], base_r1[2], base_r1[4] };
+    var out_r2: [2][N]f32 = undefined;
+    var out_r3: [3][N]f32 = undefined;
+    var out_r4: [4][N]f32 = undefined;
+    simArmBRows(2, 2, fin_rows[0..2], nm, 80, (K / 16) * 80, N, false, true, &out_r2);
+    simArmBRows(3, 1, fin_rows[0..3], nm, 80, (K / 16) * 80, N, false, true, &out_r3);
+    simArmBRows(4, 1, fin_rows[0..4], nm, 80, (K / 16) * 80, N, false, true, &out_r4);
+    for (0..2) |r| for (0..N) |c| try std.testing.expectEqual(@as(u32, @bitCast(fin_want[r][c])), @as(u32, @bitCast(out_r2[r][c])));
+    for (0..3) |r| for (0..N) |c| try std.testing.expectEqual(@as(u32, @bitCast(fin_want[r][c])), @as(u32, @bitCast(out_r3[r][c])));
+    for (0..4) |r| for (0..N) |c| try std.testing.expectEqual(@as(u32, @bitCast(fin_want[r][c])), @as(u32, @bitCast(out_r4[r][c])));
 }
 
 fn simArmAMatmul(
@@ -349,42 +362,45 @@ test "EXL3 scratch caps Wave 4 Arm A W2 N64xKW2 & W1/W3 N32xKW4: r1 == r2_8 bit-
     const nm = try a.alloc(u8, total);
     defer a.free(nm);
     x3w.transposeTrellisNMajor(nm, km, K / 16, N / 16, 80);
-    var x_rows: [4][K]f16 = undefined;
-    for (0..4) |r| for (0..K) |k| {
+    var x_rows: [8][K]f16 = undefined;
+    for (0..8) |r| for (0..K) |k| {
         x_rows[r][k] = if (r == 0) @as(f16, 0.0) else @floatCast((rng.float(f32) * 2.0 - 1.0) * 1.25);
     };
     const w_f16 = try a.alloc(f16, K * N);
     defer a.free(w_f16);
     x3.format.unpack(.{ .halves = 5 }, .mcg, std.mem.bytesAsSlice(i16, km), K / 16, N / 16, w_f16);
-    var base_gu: [4][N]f32 = undefined;
+    var base_gu: [8][N]f32 = undefined;
     simArmAMatmul(&x_rows, km, (N / 16) * 80, 80, N, false, &base_gu);
     for ([_]bool{ false, true }) |is_dn| {
-        var r28_km: [4][N]f32 = undefined;
-        var r28_nm: [4][N]f32 = undefined;
-        simArmAMatmul(&x_rows, km, (N / 16) * 80, 80, N, is_dn, &r28_km);
-        simArmAMatmul(&x_rows, nm, 80, (K / 16) * 80, N, is_dn, &r28_nm);
-        var err_sq: f64 = 0.0;
-        var ref_sq: f64 = 0.0;
-        var vs_base_sq: f64 = 0.0;
-        for (0..4) |r| {
-            var r1_nm: [1][N]f32 = undefined;
-            simArmAMatmul(x_rows[r .. r + 1], nm, 80, (K / 16) * 80, N, is_dn, &r1_nm);
-            for (0..N) |col| {
-                try std.testing.expectEqual(@as(u32, @bitCast(r28_km[r][col])), @as(u32, @bitCast(r28_nm[r][col])));
-                try std.testing.expectEqual(@as(u32, @bitCast(r1_nm[0][col])), @as(u32, @bitCast(r28_nm[r][col])));
-                if (!is_dn) try std.testing.expectEqual(@as(u32, @bitCast(base_gu[r][col])), @as(u32, @bitCast(r1_nm[0][col])));
-                var fp64: f64 = 0.0;
-                for (0..K) |k| fp64 += @as(f64, @floatCast(x_rows[r][k])) * @as(f64, @floatCast(w_f16[k * N + col]));
-                if (r == 0) try std.testing.expectEqual(@as(f32, 0.0), r1_nm[0][col]);
-                const d = @as(f64, r1_nm[0][col]) - fp64;
-                const db = @as(f64, r1_nm[0][col]) - @as(f64, base_gu[r][col]);
-                err_sq += d * d;
-                vs_base_sq += db * db;
-                ref_sq += fp64 * fp64;
+        // Test 2, 3, 5, 7, and 8-row jobs (single 5-8-hit walk + W2 N64xKW2 reduction stride).
+        for ([_]usize{ 2, 3, 5, 7, 8 }) |cnt| {
+            var r28_km: [8][N]f32 = undefined;
+            var r28_nm: [8][N]f32 = undefined;
+            simArmAMatmul(x_rows[0..cnt], km, (N / 16) * 80, 80, N, is_dn, r28_km[0..cnt]);
+            simArmAMatmul(x_rows[0..cnt], nm, 80, (K / 16) * 80, N, is_dn, r28_nm[0..cnt]);
+            var err_sq: f64 = 0.0;
+            var ref_sq: f64 = 0.0;
+            var vs_base_sq: f64 = 0.0;
+            for (0..cnt) |r| {
+                var r1_nm: [1][N]f32 = undefined;
+                simArmAMatmul(x_rows[r .. r + 1], nm, 80, (K / 16) * 80, N, is_dn, &r1_nm);
+                for (0..N) |col| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(r28_km[r][col])), @as(u32, @bitCast(r28_nm[r][col])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(r1_nm[0][col])), @as(u32, @bitCast(r28_nm[r][col])));
+                    if (!is_dn) try std.testing.expectEqual(@as(u32, @bitCast(base_gu[r][col])), @as(u32, @bitCast(r1_nm[0][col])));
+                    var fp64: f64 = 0.0;
+                    for (0..K) |k| fp64 += @as(f64, @floatCast(x_rows[r][k])) * @as(f64, @floatCast(w_f16[k * N + col]));
+                    if (r == 0) try std.testing.expectEqual(@as(f32, 0.0), r1_nm[0][col]);
+                    const d = @as(f64, r1_nm[0][col]) - fp64;
+                    const db = @as(f64, r1_nm[0][col]) - @as(f64, base_gu[r][col]);
+                    err_sq += d * d;
+                    vs_base_sq += db * db;
+                    ref_sq += fp64 * fp64;
+                }
             }
+            try std.testing.expect(@sqrt(err_sq / ref_sq) <= 1e-6);
+            try std.testing.expect(@sqrt(vs_base_sq / ref_sq) <= 1e-6);
         }
-        try std.testing.expect(@sqrt(err_sq / ref_sq) <= 1e-6);
-        try std.testing.expect(@sqrt(vs_base_sq / ref_sq) <= 1e-6);
     }
 }
 
@@ -446,21 +462,26 @@ test "EXL3 scratch caps Wave 4 route presort row_order oracle, bad_flag propagat
     try std.testing.expectEqual(xe.a9_h5_order_bad, xe.packA9H5RowOrder(&.{}, 384));
     try std.testing.expectEqual(xe.a9_h5_order_bad, xe.packA9H5RowOrder(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, 384));
     try std.testing.expectEqual(xe.a9_h5_order_bad, xe.packA9H5RowOrder(&.{ 1, 384, 2 }, 384));
-    // Verify 40-layer, 8-row, hidden=5120 presort reduction: 12,800 per-TG combpost sorts -> 320 plan presorts.
-    const per_tg_sorts: usize = 40 * 8 * (5120 / 128);
-    const presorts: usize = 40 * 8;
-    try std.testing.expectEqual(@as(usize, 12_800), per_tg_sorts);
-    try std.testing.expectEqual(@as(usize, 320), presorts);
     // Verify split Arm A source stays wired in kernel_sources with Wave 4 symbols intact.
-    for ([_][]const u8{ "tf_a9h5_inv_lane", "row_order", "presort_rows", "tf_dsv41_a9_h5_moe_r1", "tf_dsv41_a9_h5_moe_r2_8", "tf_dsv41_a9_h5_combpost" }) |sym|
+    for ([_][]const u8{ "tf_a9h5_inv_lane", "tf_a9h5_pack_order", "row_order", "presort_rows", "tf_dsv41_a9_h5_moe_r1", "tf_dsv41_a9_h5_moe_r2_8", "tf_dsv41_a9_h5_combpost" }) |sym|
         try std.testing.expect(std.mem.indexOf(u8, sources.dsv41.experts_exl3, sym) != null);
 }
 
-test "EXL3 scratch caps Wave 4 Apple9 h5 MCG default dispatch prefers scalar_h5 over a9_h5_mma with disjoint scratch" {
-    // Disjointness, 16-byte alignment, and 34.2 MiB budget across rows=1..18 (topk=6) and rows=108 (topk=1).
-    for ([_]struct { rows: u32, topk: u32 }{ .{ .rows = 1, .topk = 6 }, .{ .rows = 2, .topk = 6 }, .{ .rows = 4, .topk = 6 }, .{ .rows = 8, .topk = 6 }, .{ .rows = 18, .topk = 6 }, .{ .rows = 108, .topk = 1 } }) |c| {
-        const lay = try s_h5.scratchLayout(c.rows, 5120, 2304, c.topk);
+test "EXL3 scratch caps Wave 4 Apple9 h5 MCG default dispatch prefers scalar_h5 with disjoint scratch and no MMA fallback" {
+    // Disjointness, 16-byte alignment, and 34.2 MiB budget across rows=1..18 (topk=6), rows=108 (topk=1), and W > 2*H.
+    const shapes = [_]struct { rows: u32, h: u32, w: u32, topk: u32 }{
+        .{ .rows = 1, .h = 5120, .w = 2304, .topk = 6 },
+        .{ .rows = 2, .h = 5120, .w = 2304, .topk = 6 },
+        .{ .rows = 4, .h = 5120, .w = 2304, .topk = 6 },
+        .{ .rows = 8, .h = 5120, .w = 2304, .topk = 6 },
+        .{ .rows = 18, .h = 5120, .w = 2304, .topk = 6 },
+        .{ .rows = 108, .h = 128, .w = 128, .topk = 1 },
+        .{ .rows = 4, .h = 256, .w = 1024, .topk = 4 },
+    };
+    for (shapes) |c| {
+        const lay = try s_h5.scratchLayout(c.rows, c.h, c.w, c.topk);
         try std.testing.expect(lay.rot_bytes <= lay.gu_sums_off and lay.dn_rot_bytes <= lay.dn_sums_off);
+        try std.testing.expect(lay.dn_rot_bytes <= lay.gu_sums_off);
         try std.testing.expect(lay.gu_sums_off + lay.gu_sums_bytes <= lay.rows_plan_off);
         try std.testing.expect(lay.dn_sums_off + lay.dn_sums_bytes <= lay.rows_plan_off);
         try std.testing.expect(lay.rows_plan_off <= lay.a9_plan_off);
@@ -468,15 +489,16 @@ test "EXL3 scratch caps Wave 4 Apple9 h5 MCG default dispatch prefers scalar_h5 
         try std.testing.expect(lay.gu_sums_off % 16 == 0 and lay.rows_plan_off % 16 == 0 and lay.a9_plan_off % 16 == 0);
         try std.testing.expect(lay.total <= 34_209_792);
         if (c.rows == 1) {
-            const a9_lay = try experts_x3.a9H5ScratchLayout(1, 5120, 2304, c.topk);
+            const a9_lay = try experts_x3.a9H5ScratchLayout(1, c.h, c.w, c.topk);
             try std.testing.expectEqual(a9_lay.total, lay.total);
         }
     }
     try std.testing.expectError(error.BadExpertShape, s_h5.scratchLayout(0, 5120, 2304, 6));
     try std.testing.expectError(error.BadExpertShape, s_h5.scratchLayout(19, 5120, 2304, 6));
     try std.testing.expectError(error.BadExpertShape, s_h5.scratchLayout(1, 5120, 2304, 9));
-    // Synthetic table checking default Apple9 h5 MCG priority: scalar_h5 beats a9_h5_mma on all decode row counts.
+    // Synthetic table checking default Apple9 h5 MCG gate: active on all valid decode shapes, refuses invalid inputs.
     const fake_buf = mtl.Buffer{ .id = @ptrFromInt(0x1000) };
+    const other_buf = mtl.Buffer{ .id = @ptrFromInt(0x2000) };
     const t_ok: experts_x3.Tables = .{
         .gate = .{ .buf = fake_buf, .off = 0 },
         .up = .{ .buf = fake_buf, .off = 384 * @sizeOf(x3.ExpertDescriptor) },
@@ -486,32 +508,37 @@ test "EXL3 scratch caps Wave 4 Apple9 h5 MCG default dispatch prefers scalar_h5 
         .h5_mcg = true,
     };
     const lay8 = try s_h5.scratchLayout(8, 5120, 2304, 6);
-    const a9_lay8 = try experts_x3.a9H5ScratchLayout(8, 5120, 2304, 6);
-    for ([_]u32{ 1, 2, 4, 8, 18 }) |r| {
-        try std.testing.expectEqual(s_h5.Apple9H5Lane.scalar_h5, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, r, 34_209_792, false));
-    }
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(false, 0, t_ok, 5120, 2304, 6, 8, 34_209_792, false));
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 8, t_ok, 5120, 2304, 6, 8, 34_209_792, false));
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, 8, 34_209_792, true));
+    for ([_]u32{ 1, 2, 4, 8, 18 }) |r| try std.testing.expect(s_h5.active(true, 0, t_ok, 5120, 2304, 6, r, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(false, 0, t_ok, 5120, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(true, 8, t_ok, 5120, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(true, 0, t_ok, 5120, 2304, 6, 8, 34_209_792, true));
+    try std.testing.expect(!s_h5.active(true, 0, t_ok, 64, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(true, 0, t_ok, 5120, 64, 6, 8, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(true, 0, t_ok, 192, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(true, 0, t_ok, 5120, 2304, 6, 8, lay8.total - 1, false));
+    var t_zero = t_ok;
+    t_zero.count = 0;
+    try std.testing.expect(!s_h5.active(true, 0, t_zero, 5120, 2304, 6, 8, 34_209_792, false));
     var t_mul1 = t_ok;
     t_mul1.h5_mcg = false;
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_mul1, 5120, 2304, 6, 8, 34_209_792, false));
+    try std.testing.expect(!s_h5.active(true, 0, t_mul1, 5120, 2304, 6, 8, 34_209_792, false));
     var t_noncontig = t_ok;
     t_noncontig.up.off += 64;
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_noncontig, 5120, 2304, 6, 8, 34_209_792, false));
-    // Arm A MMA stays intact as narrow-scratch fallback when a9_lay fits but rows_plan does not.
-    try std.testing.expect(a9_lay8.total < lay8.total);
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.a9_h5_mma, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, 8, a9_lay8.total, false));
-    try std.testing.expectEqual(s_h5.Apple9H5Lane.none, s_h5.selectApple9H5Lane(true, 0, t_ok, 5120, 2304, 6, 8, a9_lay8.total - 1, false));
+    try std.testing.expect(!s_h5.active(true, 0, t_noncontig, 5120, 2304, 6, 8, 34_209_792, false));
+    var t_other_buf = t_ok;
+    t_other_buf.up.buf = other_buf;
+    try std.testing.expect(!s_h5.active(true, 0, t_other_buf, 5120, 2304, 6, 8, 34_209_792, false));
     // Bound dispatch telemetry logs scalar kernels (routed_h5mcg32 for r=1, moe_rows_r1..r4 for r>=2).
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_routed_h5mcg32, .dn = .fast_routed_h5mcg32 }, diag.boundScalarH5(1));
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundScalarH5(2));
     try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundScalarH5(8));
-    // Verify rotate_gu presort_rows=1 covers up to 108 rows in 128 threads and matches packA9H5RowOrder.
+    // Verify rotate_gu presort_rows=1 covers up to 108 rows in 128 threads and handles truncated slots cleanly.
     var p108: [xe.a9_h5_max_slots]u32 = undefined;
     for (0..108) |i| p108[i] = if (i == 107) 384 else @intCast((i * 37) % 384);
     var plan108: xe.A9H5Plan = undefined;
     xe.planA9H5RowOrders(&p108, 384, 108, 1, &plan108);
     for (0..107) |r| try std.testing.expectEqual(@as(u32, 0), plan108.row_order[r]);
     try std.testing.expectEqual(xe.a9_h5_order_bad, plan108.row_order[107]);
+    xe.planA9H5RowOrders(p108[0..5], 384, 1, 6, &plan108);
+    try std.testing.expectEqual(xe.a9_h5_order_bad, plan108.row_order[0]);
 }

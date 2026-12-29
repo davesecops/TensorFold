@@ -7,8 +7,6 @@ const xe = @import("experts_exl3.zig");
 
 pub const Ref = xe.Ref;
 
-pub const Apple9H5Lane = enum(u2) { none = 0, scalar_h5 = 1, a9_h5_mma = 2 };
-
 pub const ScratchLayout = struct {
     rot_bytes: usize,
     dn_rot_bytes: usize,
@@ -80,12 +78,9 @@ pub fn eligible(t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, rows: u
     return lay.total <= scratch_avail;
 }
 
-/// Default Apple9 h5 MCG dispatch selector: prefers scalar-SSA (`scalar_h5`) over MMA (`a9_h5_mma`).
-pub fn selectApple9H5Lane(has_a9_h5_moe: bool, scratch_off: usize, t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, rows: u32, scratch_avail: usize, prefer_moe128: bool) Apple9H5Lane {
-    if (!has_a9_h5_moe or scratch_off % 16 != 0) return .none;
-    if (eligible(t, hidden, expert_width, topk, rows, scratch_avail, prefer_moe128)) return .scalar_h5;
-    if (xe.a9H5Eligible(t, hidden, expert_width, topk, rows, scratch_avail, prefer_moe128)) return .a9_h5_mma;
-    return .none;
+/// Default Apple9 h5 MCG dispatch gate: runs scalar-SSA (`scalar_h5`) without silent MMA bit-order fallback.
+pub fn active(has_a9_h5_moe: bool, scratch_off: usize, t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, rows: u32, scratch_avail: usize, prefer_moe128: bool) bool {
+    return has_a9_h5_moe and scratch_off % 16 == 0 and eligible(t, hidden, expert_width, topk, rows, scratch_avail, prefer_moe128);
 }
 
 pub const Plan = struct {
@@ -192,7 +187,7 @@ pub fn hybridStart(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e:
     };
 }
 
-/// Waves 4-7: scalar-SSA GU (overlapping caller's shared w2) -> 1-SG SwiGLU -> scalar-SSA Down -> presorted combpost.
+/// Waves 4-7: GU -> SwiGLU -> Down -> presorted combpost (no trailing barrier if hc != null, as encodeRotCombineTail).
 pub fn hybridFinish(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e: mtl.ComputeEncoder, hp: Plan, t: xe.Tables, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) void {
     const pk = asRef(picks);
     const out_r = asRef(out);

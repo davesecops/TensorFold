@@ -10,7 +10,6 @@ const g = pipelines.glue;
 const ex = pipelines.experts;
 const f = pipelines.fused;
 const lane = pipelines.exl3;
-const xe = @import("experts_exl3.zig");
 const s_h5 = @import("exl3_scalar_h5_lane.zig");
 const diag = @import("exl3_routed_diag.zig");
 const gf = pipelines.gate_fast;
@@ -68,8 +67,8 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 .bf16_w = 1,
             };
             const avail = s.x3.buf.length() -| s.x3.off;
-            const a9_lane = s_h5.selectApple9H5Lane(p.a9_h5_moe != null, s.x3.off, m.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128);
-            if (a9_lane == .none and lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
+            const use_scalar_h5 = s_h5.active(p.a9_h5_moe != null, s.x3.off, m.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128);
+            if (!use_scalar_h5 and lane.fastDecodeEligible(p, m.m.shared[0], m.m.shared[2], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk)) {
                 const oz_gu = p.ozakiSmall() != null and lane.x3_oz.small.eligible(m.m.shared[0], R) and lane.x3_oz.small.eligible(m.m.shared[2], R);
                 // Wave 1: layer mixSums (already encoded) + gate + shared w1/w3 rotate (Apple9) or w1 sums.
                 const sv = try lane.fastDecodeSharedViews(m.m.shared[0], m.m.shared[1], s.x3, R, c.hidden, c.expert_width, sh.topk);
@@ -112,18 +111,10 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, m: 
                 e.barrier();
                 try x.x3Proj(e, m.m.shared[1], s.sactq, s.sout, false);
                 ex.use(e, w.backing());
-                switch (a9_lane) {
-                    .scalar_h5 => {
-                        diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundScalarH5(R), p.apple9_fast, false);
-                        try s_h5.encodeRouted(fp, &p.a9_h5_moe.?, e, m.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
-                        return;
-                    },
-                    .a9_h5_mma => {
-                        diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundA9H5(R), p.apple9_fast, false);
-                        try xe.encodeA9H5Routed(&p.a9_h5_moe.?, e, m.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
-                        return;
-                    },
-                    .none => {},
+                if (use_scalar_h5) {
+                    diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundScalarH5(R), p.apple9_fast, false);
+                    try s_h5.encodeRouted(fp, &p.a9_h5_moe.?, e, m.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                    return;
                 }
                 diag.logBoundDispatch(@intFromPtr(p), "full", 0, R, m.experts, diag.boundExpertsFast(fp.prefer_moe128, fp.apple9 != null, m.experts.h5_mcg, m.experts.no_mul1, R, c.hidden, c.expert_width, sh.topk, avail), p.apple9_fast, false);
                 try lane.expertsFastPost(fp, e, s.hq2, m.experts, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
@@ -211,24 +202,14 @@ pub fn encodeHybrid(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Laye
             f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * c.expert_width, c.swiglu_limit);
             e.barrier();
 
-            // Wave 3+: Wave 4 Apple9 scalar h5 MCG (default), Arm A MMA fallback, or Arm B walk.
+            // Wave 3+: Wave 4 Apple9 scalar h5 MCG (default) or Arm B walk (exact same W=8 bits).
             const avail = s.x3.buf.length() -| s.x3.off;
-            switch (s_h5.selectApple9H5Lane(p.a9_h5_moe != null, s.x3.off, r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
-                .scalar_h5 => {
-                    diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundScalarH5(R), p.apple9_fast, false);
-                    const hp = try s_h5.hybridStart(fp, &p.a9_h5_moe.?, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk);
-                    try x.proj(e, s.sactq, w.shared[1], s.sout, false);
-                    s_h5.hybridFinish(fp, &p.a9_h5_moe.?, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
-                    return;
-                },
-                .a9_h5_mma => {
-                    diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundA9H5(R), p.apple9_fast, false);
-                    const hp = try xe.hybridA9H5Start(&p.a9_h5_moe.?, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk);
-                    try x.proj(e, s.sactq, w.shared[1], s.sout, false);
-                    xe.hybridA9H5Finish(&p.a9_h5_moe.?, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
-                    return;
-                },
-                .none => {},
+            if (s_h5.active(p.a9_h5_moe != null, s.x3.off, r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid", 1, R, r.experts, diag.boundScalarH5(R), p.apple9_fast, false);
+                const hp = try s_h5.hybridStart(fp, &p.a9_h5_moe.?, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk);
+                try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+                s_h5.hybridFinish(fp, &p.a9_h5_moe.?, e, hp, r.experts, s.picks, s.wts, s.sout, s.mout, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                return;
             }
             const x3_dec = @import("exl3_decode_lane.zig");
             if (try x3_dec.hybridRoutedStart(fp, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk)) |hp| {
@@ -374,18 +355,10 @@ pub fn encodeHybridFsrPartB(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weig
         if (lane.canFastExperts(r.experts, c.hidden, c.expert_width, sh.topk, R)) {
             ex.use(e, w.backing());
             const avail = s.x3.buf.length() -| s.x3.off;
-            switch (s_h5.selectApple9H5Lane(p.a9_h5_moe != null, s.x3.off, r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
-                .scalar_h5 => {
-                    diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundScalarH5(R), p.apple9_fast, false);
-                    try s_h5.encodeRouted(fp, &p.a9_h5_moe.?, e, r.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
-                    return;
-                },
-                .a9_h5_mma => {
-                    diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundA9H5(R), p.apple9_fast, false);
-                    try xe.encodeA9H5Routed(&p.a9_h5_moe.?, e, r.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
-                    return;
-                },
-                .none => {},
+            if (s_h5.active(p.a9_h5_moe != null, s.x3.off, r.experts, c.hidden, c.expert_width, sh.topk, R, avail, fp.prefer_moe128)) {
+                diag.logBoundDispatch(@intFromPtr(p), "hybrid-fsr", 2, R, r.experts, diag.boundScalarH5(R), p.apple9_fast, false);
+                try s_h5.encodeRouted(fp, &p.a9_h5_moe.?, e, r.experts, s.hq2, s.picks, s.wts, s.sout, s.mout, s.x3, R, c.hidden, c.expert_width, sh.topk, c.swiglu_limit, true, hc);
+                return;
             }
             const x3_dec = @import("exl3_decode_lane.zig");
             if (try x3_dec.hybridRoutedStart(fp, e, r.experts, s.hq2, s.picks, s.x3, R, c.hidden, c.expert_width, sh.topk)) |hp| {
