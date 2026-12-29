@@ -116,7 +116,7 @@ inline void tf_ozms_swiglu_blk(const device float* gu_sums, const device half* g
   }
 }
 
-// Register-only 576-thread (18 SG) fused gate/up rot_out + SwiGLU + act_quant + down rot_in + int32/xr encode.
+// 576-thread (18 SG) pre-store-vote fused gate/up rot_out + SwiGLU + act_quant + down rot_in + int32/half encode.
 [[kernel, max_total_threads_per_threadgroup(576)]] void tf_oz_moe_s_swiglu_enc(
     const device float* gu_sums [[buffer(0)]], const device uchar* gu_slot_buf [[buffer(1)]],
     const device int* gu_ex [[buffer(2)]], const device uint* picks [[buffer(3)]],
@@ -180,7 +180,6 @@ inline void tf_ozms_swiglu_blk(const device float* gu_sums, const device half* g
   }
   const int exr = tf_ozaki_ceil_log2_pos(amax);
   const float sv = exp2(float(30 - exr));
-  device int* dst_i = reinterpret_cast<device int*>(dst_base);
   bool lane_lossy = false;
   for (uint it = 0u; it < niters; ++it) {
     const uint base = (sg + it * 18u) * 128u;
@@ -189,7 +188,6 @@ inline void tf_ozms_swiglu_blk(const device float* gu_sums, const device half* g
         const float sc = float(hreg[it][q]) * sv;
         const bool lc = trunc(sc) != sc;
         lane_lossy = lane_lossy || lc;
-        dst_i[base + lane + 32u * q] = int(round(sc));
       }
     }
   }
@@ -208,8 +206,15 @@ inline void tf_ozms_swiglu_blk(const device float* gu_sums, const device half* g
       dn_ex[slot] = kTfOzMsNoEx;
       atomic_fetch_add_explicit(&cum_fixup[0], 1u, memory_order_relaxed);
     }
-  } else if (tid == 0u) {
-    dn_ex[slot] = exr;
+  } else {
+    device int* dst_i = reinterpret_cast<device int*>(dst_base);
+    for (uint it = 0u; it < niters; ++it) {
+      const uint base = (sg + it * 18u) * 128u;
+      if (base < a.n_mid) {
+        for (uint q = 0u; q < 4u; ++q) dst_i[base + lane + 32u * q] = int(round(float(hreg[it][q]) * sv));
+      }
+    }
+    if (tid == 0u) dn_ex[slot] = exr;
   }
 }
 

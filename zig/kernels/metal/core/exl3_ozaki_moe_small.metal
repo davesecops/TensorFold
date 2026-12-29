@@ -169,7 +169,7 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
   }
 }
 
-// Register-only 640-thread (20 SG) rotate_in + 30-bit int32 encode (or half xr union on lossy/non-finite).
+// 640-thread (20 SG) pre-store-vote rotate_in + 30-bit int32 encode (or half xr union on lossy/non-finite).
 [[kernel, max_total_threads_per_threadgroup(640)]] void tf_oz_moe_s_rot_enc(
     const device ushort* x [[buffer(0)]], const device uint* picks [[buffer(1)]],
     const device TfOzMoeExpert* desc0 [[buffer(2)]], const device TfOzMoeExpert* desc1 [[buffer(3)]],
@@ -240,7 +240,6 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
   }
   const int exr = tf_ozaki_ceil_log2_pos(amax);
   const float sv = exp2(float(30 - exr));
-  device int* dst_i = reinterpret_cast<device int*>(dst_base);
   bool lane_lossy = false;
   for (uint it = 0u; it < 2u; ++it) {
     const uint base = (sg + it * 20u) * 128u;
@@ -249,7 +248,6 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
         const float sc = float(hreg[it][q]) * sv;
         const bool lc = trunc(sc) != sc;
         lane_lossy = lane_lossy || lc;
-        dst_i[base + lane + 32u * q] = int(round(sc));
       }
     }
   }
@@ -268,8 +266,15 @@ inline TfOzMoeExpert tf_ozms_desc(const device TfOzMoeExpert* d0, const device T
       ex_buf[slot] = kTfOzMsNoEx;
       atomic_fetch_add_explicit(&cum_fixup[0], 1u, memory_order_relaxed);
     }
-  } else if (tid == 0u) {
-    ex_buf[slot] = exr;
+  } else {
+    device int* dst_i = reinterpret_cast<device int*>(dst_base);
+    for (uint it = 0u; it < 2u; ++it) {
+      const uint base = (sg + it * 20u) * 128u;
+      if (base < k) {
+        for (uint q = 0u; q < 4u; ++q) dst_i[base + lane + 32u * q] = int(round(float(hreg[it][q]) * sv));
+      }
+    }
+    if (tid == 0u) ex_buf[slot] = exr;
   }
 }
 

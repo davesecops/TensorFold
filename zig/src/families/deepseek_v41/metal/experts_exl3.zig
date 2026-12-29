@@ -182,13 +182,13 @@ pub const A9H5PlanArgs = extern struct { slots: u32, experts: u32, gu_n: u32, dn
 pub const A9H5Job = extern struct { expert: u32, count: u32, rows: [8]u32 };
 pub const A9H5Plan = extern struct { ind_dn: [2][4]u32, ind_gu: [2][4]u32, jobs: [a9_h5_max_slots]A9H5Job };
 pub const A9H5Args = extern struct { k: u32, n: u32, slots: u32, experts: u32, direct: u32, pad: u32 = 0, x_slot_stride: u64, y_slot_stride: u64 };
-pub const A9H5RotGuArgs = extern struct { k: u32, slots: u32, topk: u32, experts: u32 };
+pub const A9H5RotGuArgs = extern struct { k: u32, slots: u32, topk: u32, experts: u32, direct: u32 = 0, pad0: u32 = 0, pad1: u32 = 0, pad2: u32 = 0 };
 pub const A9H5SwigluArgs = extern struct { k: u32, slots: u32, experts: u32, act_quant: u32 = 1, limit: f32 = 10.0, weighted: u32 = 1, pad0: u32 = 0, pad1: u32 = 0 };
 pub const A9H5CombArgs = extern struct { rows: u32, n: u32, picks: u32, experts: u32, shared_stride: u32, y_stride: u32, has_shared: u32 = 1, has_hc: u32 = 0 };
 
 comptime {
     std.debug.assert(@sizeOf(A9H5PlanArgs) == 16 and @sizeOf(A9H5Job) == 40 and @sizeOf(A9H5Plan) == 4384);
-    std.debug.assert(@sizeOf(A9H5Args) == 40 and @sizeOf(A9H5RotGuArgs) == 16);
+    std.debug.assert(@sizeOf(A9H5Args) == 40 and @sizeOf(A9H5RotGuArgs) == 32);
     std.debug.assert(@sizeOf(A9H5SwigluArgs) == 32 and @sizeOf(A9H5CombArgs) == 32);
 }
 
@@ -209,7 +209,7 @@ pub fn a9H5Walk(li: u32) A9H5Walk {
     return .{ .w0 = w0, .w1 = w1, .bit = bit, .shift = 32 - bit };
 }
 
-/// Bit-exact MCG decode matching `tf_a9h5_mcg` (`half(h0) + half(h1)` equals FP32 sum for all 65,536 states).
+/// MCG decode matching `tf_a9h5_mcg`: equals `half(float(h0)+float(h1))` for all 65,536 states (32,448 unrounded FP32).
 pub fn a9H5Mcg(s: u16) f16 {
     const x: u32 = ((@as(u32, s) *% 0xCBAC1FED) & 0x8FFF8FFF) ^ 0x3B603B60;
     const h0: f16 = @bitCast(@as(u16, @truncate(x)));
@@ -371,68 +371,16 @@ fn descSlice(r: Ref, count: u32) ?[]const exl3.ExpertDescriptor {
     return ptr[0..count];
 }
 
+pub fn firstDescTag(t: Tables) u16 {
+    const g = descSlice(t.gate, t.count) orelse return 0xFFFF;
+    return (@as(u16, @truncate(g[0].codebook)) << 8) | @as(u16, @truncate(g[0].halves));
+}
+
 pub fn inspectTables(t: Tables) TableProfile {
     const g = descSlice(t.gate, t.count) orelse return .{ .h5_mcg = t.h5_mcg, .no_mul1 = t.no_mul1 };
     const u = descSlice(t.up, t.count) orelse return .{ .h5_mcg = t.h5_mcg, .no_mul1 = t.no_mul1 };
     const d = descSlice(t.down, t.count) orelse return .{ .h5_mcg = t.h5_mcg, .no_mul1 = t.no_mul1 };
     return inspectDescriptors(g, u, d);
-}
-
-pub const RoutedKernelChoice = enum(u3) {
-    a9_h5_mcg_mma = 0,
-    ozaki_moe_small = 1,
-    fast_moe_rows_h5_mcg = 2,
-    fast_routed_h5mcg32 = 3,
-    fast_moe_multi = 4,
-    fast_routed_narrow = 5,
-    fast_moe_v4 = 6,
-    exact_twosum = 7,
-    pub fn label(k: RoutedKernelChoice) []const u8 {
-        return switch (k) {
-            .a9_h5_mcg_mma => "tf_dsv41_a9_h5_moe_r1/r2_8",
-            .ozaki_moe_small => "tf_oz_moe_s_r1/multi",
-            .fast_moe_rows_h5_mcg => "tf_exl3_fast_moe_rows_r1..r4",
-            .fast_routed_h5mcg32 => "tf_exl3_fast_routed_h5mcg32",
-            .fast_moe_multi => "tf_exl3_fast_moe_multi",
-            .fast_routed_narrow => "tf_exl3_fast_routed_narrow32",
-            .fast_moe_v4 => "tf_exl3_fast_moe_v4/128",
-            .exact_twosum => "tf_dsv41_x3_up/down",
-        };
-    }
-};
-
-pub const DispatchProbe = struct { has_a9_h5: bool, has_ozaki_small: bool, has_fast: bool, h5_mcg: bool, ozaki_mul1: bool, prefer_moe128: bool, rows: u32, topk: u32 };
-
-/// Pure dispatch decision matching `moe_exl3.zig` / `exl3_decode_lane.zig` so tests and runtime logs agree.
-pub fn chooseRoutedKernel(p: DispatchProbe) RoutedKernelChoice {
-    const n_slots = @as(usize, p.rows) * p.topk;
-    if (p.has_ozaki_small and p.ozaki_mul1 and p.rows > 0) return .ozaki_moe_small;
-    if (p.has_a9_h5 and p.h5_mcg and !p.prefer_moe128 and p.rows > 0 and p.topk > 0 and p.topk <= 8 and n_slots <= a9_h5_max_slots)
-        return .a9_h5_mcg_mma;
-    if (!p.has_fast or p.rows == 0 or p.topk == 0) return .exact_twosum;
-    if (p.h5_mcg and !p.prefer_moe128 and n_slots <= a9_h5_max_slots)
-        return if (p.rows >= 2) .fast_moe_rows_h5_mcg else .fast_routed_h5mcg32;
-    if (p.rows >= 2 and n_slots * 2 <= 128) return .fast_moe_multi;
-    return if (p.rows == 1) .fast_routed_narrow else .fast_moe_v4;
-}
-
-var dispatch_log_mask: std.atomic.Value(u64) = .init(0);
-
-fn dispatchLogBit(path_id: u2, rows: u32, choice: RoutedKernelChoice) u64 {
-    const key: u6 = (@as(u6, path_id) << 4) | (@as(u6, @backingInt(choice)) << 1) | @as(u6, @intFromBool(rows > 1));
-    return @as(u64, 1) << key;
-}
-
-/// Log codebook marker and dispatched routed kernel once per `(path, choice, multi)`; skips table scan after first hit.
-pub fn logRoutedDispatch(path_tag: []const u8, path_id: u2, rows: u32, t: Tables, choice: RoutedKernelChoice, apple9_fast: bool, ozaki_small: bool) void {
-    const bit = dispatchLogBit(path_id, rows, choice);
-    if ((dispatch_log_mask.load(.monotonic) & bit) != 0) return;
-    if ((dispatch_log_mask.fetchOr(bit, .monotonic) & bit) != 0) return;
-    const prof = inspectTables(t);
-    std.log.info(
-        "dsv41 metal: routed EXL3 [{s}] rows={d} codebook={s} (mcg={d} mul1={d} inst3={d} hmask=0x{x}) kernel={s} apple9_fast={} ozaki_small={}",
-        .{ path_tag, rows, prof.codebook.label(), prof.mcg_count, prof.mul1_count, prof.inst3_count, prof.halves_mask, choice.label(), apple9_fast, ozaki_small },
-    );
 }
 
 pub const A9H5Scratch = struct { rot_bytes: usize, dn_rot_bytes: usize, gu_sums_off: usize, gu_sums_bytes: usize, dn_sums_off: usize, dn_sums_bytes: usize, plan_off: usize, total: usize };
@@ -490,16 +438,16 @@ pub const A9H5Pipelines = struct {
             loaded += 1;
             if (s.dst.simdWidth() != 32 or s.dst.maxThreads() < s.need) return error.UnsupportedExl3Simd;
         }
-        out.stats_buf = try device.buffer(24, mtl.ResourceOptions.shared);
-        @memset(out.stats_buf.contents()[0..24], 0);
+        out.stats_buf = try device.buffer(32, mtl.ResourceOptions.shared);
+        @memset(out.stats_buf.contents()[0..32], 0);
         return out;
     }
 
     pub fn deinit(p: *A9H5Pipelines) void {
         const s: [*]const u32 = @ptrCast(@alignCast(p.stats_buf.contents()));
-        if (s[0] > 0) std.log.info(
-            "dsv41 metal: a9_h5_moe multiplicity: plan_calls={d} picks={d} distinct={d} cap4_jobs={d} cap8_jobs={d} r2_8_jobs={d}",
-            .{ s[0], s[1], s[2], s[3], s[4], s[5] },
+        if (s[0] > 0 or s[1] > 0) std.log.info(
+            "dsv41 metal: a9_h5_moe multiplicity: plan_calls={d} direct_calls={d} picks={d} (direct_picks={d}) distinct={d} cap4_jobs={d} cap8_jobs={d} r2_8_jobs={d}",
+            .{ s[0], s[1], s[2], s[7], s[3], s[4], s[5], s[6] },
         );
         p.stats_buf.deinit();
         inline for (.{ "combpost", "swiglu_prerotate", "r2_8", "r1", "rotate_gu", "plan" }) |f| @field(p, f).deinit();
@@ -534,7 +482,8 @@ pub fn hybridA9H5Start(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, t: Tables
     }
     e.setPipeline(p.rotate_gu);
     bind(e, &.{ asRef(in), asRef(picks), t.gate, sc });
-    e.setValue(A9H5RotGuArgs{ .k = hidden, .slots = n_slots, .topk = topk, .experts = t.count }, 4);
+    e.setValue(A9H5RotGuArgs{ .k = hidden, .slots = n_slots, .topk = topk, .experts = t.count, .direct = @intFromBool(direct) }, 4);
+    e.setBuffer(p.stats_buf, 0, 5);
     e.dispatchGroups(.{ .width = (hidden / 128 + 3) / 4, .height = n_slots }, .{ .width = 128 });
     const gu_gate = at(sc, lay.gu_sums_off);
     return .{ .scratch = sc, .plan_ref = plan_ref, .gu_sums_gate = gu_gate, .gu_sums_up = at(gu_gate, @as(usize, n_slots) * expert_width * 4), .dn_sums = at(sc, lay.dn_sums_off), .slots = n_slots, .direct = direct };

@@ -165,11 +165,11 @@ struct TfA9H5PlanArgs { uint slots, experts, gu_n, dn_n; };
 struct TfA9H5Job { uint expert, count, rows[8]; };
 struct TfA9H5Plan { uint ind_dn[2][4]; uint ind_gu[2][4]; TfA9H5Job jobs[TF_A9H5_MAX_SLOTS]; };
 struct TfA9H5Args { uint k, n, slots, experts, direct, pad; ulong x_slot_stride, y_slot_stride; };
-struct TfA9H5RotGuArgs { uint k, slots, topk, experts; };
+struct TfA9H5RotGuArgs { uint k, slots, topk, experts, direct, pad0, pad1, pad2; };
 struct TfA9H5SwigluArgs { uint k, slots, experts, act_quant; float limit; uint weighted, pad0, pad1; };
 struct TfA9H5CombArgs { uint rows, n, picks, experts, shared_stride, y_stride, has_shared, has_hc; };
 static_assert(sizeof(TfA9H5PlanArgs) == 16 && sizeof(TfA9H5Job) == 40 && sizeof(TfA9H5Plan) == 4384, "TfA9H5Plan ABI");
-static_assert(sizeof(TfA9H5Args) == 40 && sizeof(TfA9H5RotGuArgs) == 16, "TfA9H5Args ABI");
+static_assert(sizeof(TfA9H5Args) == 40 && sizeof(TfA9H5RotGuArgs) == 32, "TfA9H5Args ABI");
 static_assert(sizeof(TfA9H5SwigluArgs) == 32 && sizeof(TfA9H5CombArgs) == 32, "TfA9H5Epilogue ABI");
 
 inline float tf_a9h5_bf(ushort x) { return as_type<float>(uint(x) << 16u); }
@@ -204,7 +204,7 @@ inline TfA9H5Walk tf_a9h5_walk(uint li) {
   return w;
 }
 
-// Exact MCG decode: masked exponents lie in {12..15}, so half(h0) + half(h1) matches FP32 sum 65536/65536.
+// MCG decode: half(h0)+half(h1) == half(float(h0)+float(h1)) for all 65,536 states (32,448 match unrounded FP32).
 inline half tf_a9h5_mcg(ushort s) {
   const uint x = ((uint(s) * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
   const half2 h = as_type<half2>(x);
@@ -316,11 +316,11 @@ template <bool R1, bool Aligned4>
     plan->ind_gu[0][0] = l0 * (a.gu_n >> 5u); plan->ind_gu[0][1] = c0; plan->ind_gu[0][2] = l0 * 2u; plan->ind_gu[0][3] = 0u;
     plan->ind_gu[1][0] = l1 * (a.gu_n >> 5u); plan->ind_gu[1][1] = c1; plan->ind_gu[1][2] = l1 * 2u; plan->ind_gu[1][3] = c0;
     atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&stats[1], v_picks, memory_order_relaxed);
-    atomic_fetch_add_explicit(&stats[2], dist, memory_order_relaxed);
-    atomic_fetch_add_explicit(&stats[3], c4, memory_order_relaxed);
-    atomic_fetch_add_explicit(&stats[4], c0 + c1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&stats[5], c1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[2], v_picks, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[3], dist, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[4], c4, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[5], c0 + c1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[6], c1, memory_order_relaxed);
   }
   if (!lead) return;
   const uint at = (b == 0u ? 0u : c0) + mine;
@@ -329,12 +329,33 @@ template <bool R1, bool Aligned4>
   plan->jobs[at].rows[4] = n4;  plan->jobs[at].rows[5] = n5; plan->jobs[at].rows[6] = n6; plan->jobs[at].rows[7] = n7;
 }
 
-// Fused gate+up input rotation: reads x[src] once per slot and emits both rotated planes without gateup_routes.
+// Fused gate+up input rotation: reads x[src] once per slot, emits both rotated planes, and logs direct R=1 stats.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_rotate_gu(
     const device ushort* x [[buffer(0)]], const device uint* picks [[buffer(1)]],
     const device TfExl3Expert* gate_desc [[buffer(2)]], device half* rotated [[buffer(3)]],
-    constant TfA9H5RotGuArgs& a [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+    constant TfA9H5RotGuArgs& a [[buffer(4)]], device atomic_uint* stats [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  if (a.direct != 0u && tg.x == 0u && tg.y == 0u && sg == 0u && lane == 0u) {
+    const uint n = min(a.slots, 8u);
+    uint vp = 0u, dist = 0u, c4 = 0u, c8 = 0u, r28 = 0u;
+    for (uint i = 0u; i < n; ++i) {
+      const uint ei = picks[i];
+      if (ei >= a.experts) continue;
+      ++vp;
+      uint bef = 0u, aft = 0u;
+      for (uint j = 0u; j < n; ++j) if (picks[j] == ei) { bef += uint(j < i); aft += uint(j > i); }
+      dist += uint(bef == 0u); c4 += uint((bef & 3u) == 0u);
+      c8 += uint((bef & 7u) == 0u); r28 += uint((bef & 7u) == 0u && aft >= 1u);
+    }
+    atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[2], vp, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[3], dist, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[4], c4, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[5], c8, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[6], r28, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[7], vp, memory_order_relaxed);
+  }
   const uint slot = tg.y, base = (tg.x * 4u + sg) * 128u;
   if (slot >= a.slots || base >= a.k) return;
   const uint ex = picks[slot];
@@ -512,7 +533,7 @@ inline void tf_a9h5_hc_post_col(float b, const device bfloat* res, const device 
   }
 }
 
-// 4-warp parallel combine + uncontracted hc_post with warp-0 parallel stable rank sort, 0 allocas.
+// 8-warp rotate_out + 4-warp parallel combine + uncontracted hc_post with warp-0 rank sort, 0 allocas.
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_a9_h5_combpost(
     const device float* sums [[buffer(0)]], const device ushort* shared_down [[buffer(1)]],
     const device uint* route_ids [[buffer(2)]], const device TfExl3Expert* down_desc [[buffer(3)]],

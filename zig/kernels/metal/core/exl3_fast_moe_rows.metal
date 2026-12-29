@@ -79,7 +79,7 @@ inline uint tf_rows_tiles(uint b) { return b < 2u ? 2u : 1u; }
                                                                    count > 2u ? r2 + s : 0u, count > 3u ? r3 + s : 0u } };
 }
 
-// Bit-exact MCG decode: masked half exponents lie in {12..15}, so half(h0) + half(h1) equals FP32 sum 65536/65536.
+// MCG decode: half(h0)+half(h1) == half(float(h0)+float(h1)) for all 65,536 states (32,448 match unrounded FP32).
 template <uint J>
 inline float tf_rows_weight(uint c0, uint c1) {
   const uint mul = TF_FAST_CTL == 1 ? 0xCBAC1FEEu : 0xCBAC1FEDu;

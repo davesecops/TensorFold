@@ -202,12 +202,12 @@ pub fn fastSumsStart(oz_s: *const x3_oz.small.Pipelines, e: mtl.ComputeEncoder, 
     return ep;
 }
 
-/// Resolve routed small-row Ozaki enablement: explicit `TF_EXL3_OZAKI_MOE_SMALL={0,1}` beats `prefill_ozaki`.
+/// Decode small-row Ozaki switch (`TF_EXL3_OZAKI_MOE_SMALL`); kernel holds <=128 slots (serve caps 8, layer 16).
 pub fn resolveMoeSmallEnabled(prefill_ozaki: bool, explicit_override: ?bool) bool {
     return explicit_override orelse prefill_ozaki;
 }
 
-/// Optional `TF_EXL3_OZAKI_MOE_SMALL={0,1}` toggle for Arm B (walk) vs Arm C (Ozaki) on h5/h6 mul1 packs.
+/// Optional `TF_EXL3_OZAKI_MOE_SMALL={0,1}` toggle for decode Arm B (walk) vs Arm C (Ozaki) on h5/h6 mul1 packs.
 pub fn readMoeSmallOverride() !?bool {
     const env = @import("sys").environment;
     comptime env.registered("TF_EXL3_OZAKI_MOE_SMALL");
@@ -221,7 +221,7 @@ pub const LoadPlan = struct {
     expose_moe_small: bool = false,
 };
 
-/// Pure chip/mode gating matrix: Apple10+ keeps CRT/B2 NAX intact; Apple9 loads only pure Metal 3.2 MoE small.
+/// Chip/mode matrix: Apple10+ =0 keeps B2 prefill (prompt_layer uses small_pipes); Apple9 =1 is decode-only.
 pub fn planLoad(tensor_units: bool, enabled: bool, tensorops_off: bool, moe_small_override: ?bool) LoadPlan {
     if (tensor_units) {
         const use_crt = enabled and tensorops_off;

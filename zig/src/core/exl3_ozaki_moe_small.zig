@@ -28,40 +28,9 @@ pub const HcPost = struct {
 };
 
 pub const WidthKind = enum { h6, h5, mixed, unsupported };
-
-const SmallArgs = extern struct {
-    k: u32,
-    n: u32,
-    rows: u32,
-    topk: u32,
-    experts: u32,
-    fused_gu: u32,
-    direct: u32,
-    pad: u32 = 0,
-    x_stride: u64,
-};
-
-const SwigluArgs = extern struct {
-    k_in: u32,
-    n_mid: u32,
-    slots: u32,
-    experts: u32,
-    limit: f32,
-    pad: u32 = 0,
-};
-
-const CombineArgs = extern struct {
-    k_mid: u32,
-    n_out: u32,
-    rows: u32,
-    topk: u32,
-    experts: u32,
-    per_group: u32,
-    write_bf16: u32,
-    has_shared: u32,
-    y_stride: u64,
-    shared_stride: u64,
-};
+const SmallArgs = extern struct { k: u32, n: u32, rows: u32, topk: u32, experts: u32, fused_gu: u32, direct: u32, pad: u32 = 0, x_stride: u64 };
+const SwigluArgs = extern struct { k_in: u32, n_mid: u32, slots: u32, experts: u32, limit: f32, pad: u32 = 0 };
+const CombineArgs = extern struct { k_mid: u32, n_out: u32, rows: u32, topk: u32, experts: u32, per_group: u32, write_bf16: u32, has_shared: u32, y_stride: u64, shared_stride: u64 };
 
 comptime {
     if (@sizeOf(SmallArgs) != 40 or @sizeOf(SwigluArgs) != 24 or @sizeOf(CombineArgs) != 48)
@@ -144,6 +113,21 @@ pub fn scratchLayout(rows: u32, hidden: u32, expert_width: u32, topk: u32) Scrat
     };
 }
 
+/// Per-instance counter block in `cum_fixup` (GPU writes `fixups` at 0; host atomically counts `small_hits` at 8).
+pub const CounterSlot = extern struct {
+    fixups: u32 = 0,
+    pad: u32 = 0,
+    small_hits: u64 = 0,
+    pub fn readFixups(c: *const CounterSlot) u32 {
+        return @atomicLoad(u32, &c.fixups, .monotonic);
+    }
+    pub fn readSmallHits(c: *const CounterSlot) u64 {
+        return @atomicLoad(u64, &c.small_hits, .monotonic);
+    }
+    pub fn noteSmallHit(c: *CounterSlot) void {
+        _ = @atomicRmw(u64, &c.small_hits, .Add, 1, .monotonic);
+    }
+};
 pub const Pipelines = struct {
     lib: mtl.Library,
     plan: mtl.Pipeline,
@@ -192,25 +176,39 @@ pub const Pipelines = struct {
         p.mul1_w_int = try device.buffer(1024 * 4, mtl.ResourceOptions.shared);
         errdefer p.mul1_w_int.deinit();
         @memcpy(p.mul1_w_int.contents()[0 .. 1024 * 4], std.mem.sliceAsBytes(w_int[0..]));
-        p.cum_fixup = try device.buffer(4, mtl.ResourceOptions.shared);
+        p.cum_fixup = try device.buffer(@sizeOf(CounterSlot), mtl.ResourceOptions.shared);
         errdefer p.cum_fixup.deinit();
-        @memset(p.cum_fixup.contents()[0..4], 0);
+        @memset(p.cum_fixup.contents()[0..@sizeOf(CounterSlot)], 0);
         p.lib = lib;
         return p;
     }
 
+    fn counters(p: *const Pipelines) *CounterSlot {
+        return @ptrCast(@alignCast(p.cum_fixup.contents()));
+    }
+
     pub fn fixupSlots(p: *const Pipelines) u32 {
-        const ptr: *const u32 = @ptrCast(@alignCast(p.cum_fixup.contents()));
-        return @atomicLoad(u32, ptr, .monotonic);
+        return p.counters().readFixups();
+    }
+
+    pub fn instanceSmallHits(p: *const Pipelines) u64 {
+        return p.counters().readSmallHits();
+    }
+
+    pub fn noteSmallHit(p: *const Pipelines) void {
+        p.counters().noteSmallHit();
     }
 
     pub fn deinit(p: *Pipelines) void {
         const fixups = p.fixupSlots();
-        const st = @import("exl3_ozaki_moe.zig").stats();
-        if (st.small_hits > 0 or fixups > 0 or st.fallbacks > 0) std.log.info(
-            "dsv41 metal: ozaki_moe_small summary: small_hits={d} fixup_slots={d} b2_hits={d} fallbacks={d}",
-            .{ st.small_hits, fixups, st.hits, st.fallbacks },
-        );
+        const inst_hits = p.instanceSmallHits();
+        if (inst_hits > 0 or fixups > 0) {
+            const st = @import("exl3_ozaki_moe.zig").stats();
+            std.log.info(
+                "dsv41 metal: ozaki_moe_small summary: inst_small_hits={d} inst_fixup_slots={d} (proc_small_hits={d} proc_b2_hits={d} proc_fallbacks={d})",
+                .{ inst_hits, fixups, st.small_hits, st.hits, st.fallbacks },
+            );
+        }
         p.cum_fixup.deinit();
         p.mul1_w_int.deinit();
         for ([_]*mtl.Pipeline{

@@ -3,6 +3,8 @@ const std = @import("std");
 const Config = @import("dsv41").config.Config;
 const lane = @import("exl3_lane.zig");
 const xe = @import("experts_exl3.zig");
+const diag = @import("exl3_routed_diag.zig");
+const x3_dec = @import("exl3_decode_lane.zig");
 const x3 = @import("exl3_proj").exl3_projection;
 const x3_fast = lane.x3_fast;
 
@@ -176,16 +178,24 @@ test "EXL3 scratch caps codebook marker inspection catches silent mul1 substitut
 }
 
 test "EXL3 scratch caps A9H5 MCG 65536-state and 256-weight walk bit-exact oracles" {
-    // Independent FP32 oracle for MCG codebook vs half(h0) + half(h1) across all 65,536 states.
+    // Independent FP32 oracle for MCG codebook vs half(h0)+half(h1): 65,536 half-rounded, 32,448 unrounded FP32.
+    var exact_f32_cnt: usize = 0;
     for (0..65536) |st_usize| {
         const st: u16 = @intCast(st_usize);
         const x: u32 = ((@as(u32, st) *% 0xCBAC1FED) & 0x8FFF8FFF) ^ 0x3B603B60;
         const h0: f16 = @bitCast(@as(u16, @truncate(x)));
         const h1: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
-        const ref_f32: f16 = @floatCast(@as(f32, h0) + @as(f32, h1));
+        const sum_f32: f32 = @as(f32, h0) + @as(f32, h1);
+        const ref_f16: f16 = @floatCast(sum_f32);
         const got = xe.a9H5Mcg(st);
-        try std.testing.expectEqual(@as(u16, @bitCast(ref_f32)), @as(u16, @bitCast(got)));
+        try std.testing.expectEqual(@as(u16, @bitCast(ref_f16)), @as(u16, @bitCast(got)));
+        if (@as(f32, got) == sum_f32) exact_f32_cnt += 1;
+        if (st == 3) {
+            try std.testing.expectEqual(@as(f32, 0.839599609375), sum_f32);
+            try std.testing.expectEqual(@as(f32, 0.83984375), @as(f32, got));
+        }
     }
+    try std.testing.expectEqual(@as(usize, 32448), exact_f32_cnt);
     // Planted negative control: wrong multiplier must diverge.
     var diffs: usize = 0;
     for (0..256) |st_usize| {
@@ -341,75 +351,57 @@ test "EXL3 scratch caps A9H5 MMA numerical parity vs FP64 oracle and dispatch se
     }
     try std.testing.expectEqualSlices(u32, &.{ 3, 5, 1, 4, 0, 2 }, &par_slots);
 
-    // Dispatch selection & scratch layout checks (disjoint regions, Apple9 vs Apple10, h5_mcg vs mul1).
+    // Scratch layout, actual bound GU/down dispatch checks (incl. QA counterexamples), and (model, codebook) dedup.
     const lay = try xe.a9H5ScratchLayout(8, 5120, 2304, 6);
-    try std.testing.expect(lay.rot_bytes <= lay.gu_sums_off);
-    try std.testing.expect(lay.dn_rot_bytes <= lay.dn_sums_off);
-    try std.testing.expect(lay.gu_sums_off + lay.gu_sums_bytes <= lay.plan_off);
-    try std.testing.expect(lay.dn_sums_off + lay.dn_sums_bytes <= lay.plan_off);
+    try std.testing.expect(lay.rot_bytes <= lay.gu_sums_off and lay.dn_rot_bytes <= lay.dn_sums_off);
+    try std.testing.expect(lay.gu_sums_off + lay.gu_sums_bytes <= lay.plan_off and lay.dn_sums_off + lay.dn_sums_bytes <= lay.plan_off);
     try std.testing.expect(lay.total <= 34_209_792);
-    try std.testing.expectEqual(xe.RoutedKernelChoice.a9_h5_mcg_mma, xe.chooseRoutedKernel(.{
-        .has_a9_h5 = true,
-        .has_ozaki_small = false,
-        .has_fast = true,
-        .h5_mcg = true,
-        .ozaki_mul1 = false,
-        .prefer_moe128 = false,
-        .rows = 8,
-        .topk = 6,
-    }));
-    // Apple10 (no a9_h5) falls back to fast_moe_rows_h5_mcg for r>=2 and fast_routed_h5mcg32 for r=1.
-    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_moe_rows_h5_mcg, xe.chooseRoutedKernel(.{
-        .has_a9_h5 = false,
-        .has_ozaki_small = false,
-        .has_fast = true,
-        .h5_mcg = true,
-        .ozaki_mul1 = false,
-        .prefer_moe128 = false,
-        .rows = 8,
-        .topk = 6,
-    }));
-    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_routed_h5mcg32, xe.chooseRoutedKernel(.{
-        .has_a9_h5 = false,
-        .has_ozaki_small = false,
-        .has_fast = true,
-        .h5_mcg = true,
-        .ozaki_mul1 = false,
-        .prefer_moe128 = false,
-        .rows = 1,
-        .topk = 6,
-    }));
-    // h5 mul1 never enters a9_h5_mcg_mma (uses multi at r=8, narrow at r=1, v4 at r=12).
-    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_moe_multi, xe.chooseRoutedKernel(.{
-        .has_a9_h5 = true,
-        .has_ozaki_small = false,
-        .has_fast = true,
-        .h5_mcg = false,
-        .ozaki_mul1 = true,
-        .prefer_moe128 = false,
-        .rows = 8,
-        .topk = 6,
-    }));
-    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_routed_narrow, xe.chooseRoutedKernel(.{
-        .has_a9_h5 = true,
-        .has_ozaki_small = false,
-        .has_fast = true,
-        .h5_mcg = false,
-        .ozaki_mul1 = true,
-        .prefer_moe128 = false,
-        .rows = 1,
-        .topk = 6,
-    }));
-    try std.testing.expectEqual(xe.RoutedKernelChoice.fast_moe_v4, xe.chooseRoutedKernel(.{
-        .has_a9_h5 = true,
-        .has_ozaki_small = false,
-        .has_fast = true,
-        .h5_mcg = false,
-        .ozaki_mul1 = true,
-        .prefer_moe128 = false,
-        .rows = 12,
-        .topk = 6,
-    }));
+
+    // Arm A direct vs indirect + Ozaki direct vs indirect (h5/h6/mixed).
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .a9_h5_moe_r1_direct, .dn = .a9_h5_moe_r1_direct }, diag.boundA9H5(1));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .a9_h5_moe_r1_r2_8, .dn = .a9_h5_moe_r1_r2_8 }, diag.boundA9H5(8));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .oz_moe_s_r1_h5_direct, .dn = .oz_moe_s_r1_h6_direct }, diag.boundOzakiSmall(1, .h5, .h6));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .oz_moe_s_mixed_indirect, .dn = .oz_moe_s_r1_h5_direct }, diag.boundOzakiSmall(1, .mixed, .h5));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .oz_moe_s_h5_indirect, .dn = .oz_moe_s_h5_indirect }, diag.boundOzakiSmall(8, .h5, .h5));
+
+    // QA Counterexample 1: hybrid h5 MCG R=1 topk=6 FAST_MOE128=1 binds routed_h5mcg32 (not narrow32).
+    var hp_r1: x3_dec.HybridPlan = undefined;
+    hp_r1.use_rows_walk = false;
+    hp_r1.use_multi = false;
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_routed_h5mcg32, .dn = .fast_routed_h5mcg32 }, diag.boundHybridRouted(hp_r1, 5120, 2304, true));
+    // QA Counterexample 2: full EXL3 R=8 fast decode (h5 MCG, prefer=false) binds fast_moe_multi (not rows).
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_multi, .dn = .fast_moe_multi }, diag.boundFastDecode(8, 5120, 2304, 6, true));
+    // Sequential fast GU != Down: R=2 topk=6 mul1 has gu_slots=24 (>=15 -> multi) vs dn_slots=12 (<15 -> narrow32).
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_multi, .dn = .fast_routed_narrow32 }, diag.boundExpertsFast(false, true, false, false, 2, 5120, 2304, 6, 34_209_792));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .fast_moe_rows, .dn = .fast_moe_rows }, diag.boundExpertsFast(false, true, true, true, 8, 5120, 2304, 6, 34_209_792));
+    try std.testing.expectEqual(diag.BoundDispatch{ .gu = .exact_twosum, .dn = .exact_twosum }, diag.boundExact());
+
+    // Direct R=1 and mixed multiplicity stats (QA case: E=384, [7,7,7,7,7,384] -> 5/1/2/1/1, plus picks[0] invalid).
+    var ds: [8]u32 = @splat(0);
+    diag.accumulateDirectStats(&.{ 7, 7, 7, 7, 7, 384 }, 384, &ds);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 5, 1, 2, 1, 1, 5 }, &ds);
+    var ds_bad0: [8]u32 = @splat(0);
+    diag.accumulateDirectStats(&.{ 384, 7, 7, 7, 7, 7 }, 384, &ds_bad0);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 5, 1, 2, 1, 1, 5 }, &ds_bad0);
+    // Mixed direct + multi-row plan stats distinguish plan_calls vs direct_calls and sum accurately.
+    diag.accumulatePlanStats(&.{ 1, 2, 1, 1, 1, 1, 3, 384 }, 384, &ds);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 12, 4, 6, 4, 2, 5 }, &ds);
+
+    // (model, codebook, halves) scoped dispatch log cache: independent models/codebooks never suppress each other.
+    var cache: diag.DispatchLogCache = .{};
+    const b_a9 = diag.boundA9H5(8);
+    const p_mcg: xe.TableProfile = .{ .codebook = .mcg, .halves_mask = 1 << 5 };
+    const p_mul1: xe.TableProfile = .{ .codebook = .mul1, .halves_mask = 1 << 5 };
+    const p_h6: xe.TableProfile = .{ .codebook = .mul1, .halves_mask = 1 << 6 };
+    try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x1111, 1, b_a9, p_mcg)));
+    try std.testing.expect(!cache.record(diag.DispatchLogCache.makeFullKey(0x1111, 1, b_a9, p_mcg)));
+    try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x2222, 1, b_a9, p_mcg)));
+    try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x1111, 1, b_a9, p_mul1)));
+    try std.testing.expect(cache.record(diag.DispatchLogCache.makeFullKey(0x1111, 1, b_a9, p_h6)));
+    // Fast-path dedup key distinguishes inst3 vs mcg even when h5_mcg=false and no_mul1=true.
+    const fk_inst3 = diag.DispatchLogCache.makeFastKey(0x1111, 0, diag.boundExact(), false, true, 0x1F, 0x1F, 0x0006);
+    const fk_mcg = diag.DispatchLogCache.makeFastKey(0x1111, 0, diag.boundExact(), false, true, 0x1F, 0x1F, 0x0106);
+    try std.testing.expect(fk_inst3 != fk_mcg);
     // Scratch layout and eligibility refusals for edge/invalid shapes and non-contiguous descriptors.
     try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(0, 5120, 2304, 6));
     try std.testing.expectError(error.BadExpertShape, xe.a9H5ScratchLayout(19, 5120, 2304, 6));

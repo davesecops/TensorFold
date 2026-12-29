@@ -1,12 +1,12 @@
 // 32-col coalesced multi-slot (R=2..8) exact int64 MoE kernels (h5/h6 mul1, pure integer ALU decode).
 
-// R=2..4: simultaneous 32-col (2 tiles pA/pB) sharing one xq load; 8 KB red_buf, 0 allocas.
+// R=2..4: simultaneous 32-col (2 tiles pA/pB) sharing one xq load; 8 KB red_buf, 0 -O3 allocas, sentinel guard.
 template <uint H, uint R, bool Aligned4>
 [[clang::always_inline]] inline void tf_ozms_multi32_loop(
     const device uchar* slot_buf, const device int* ex_buf,
     thread const TfOzMoeExpert& desc, const device TfOzMoeSmallJob* job,
     device float* sums, constant TfOzMoeSmallArgs& a,
-    threadgroup long* red_buf, uint lane, uint sg, uint nb) {
+    threadgroup long* red_buf, uint valid_mask, uint lane, uint sg, uint nb) {
   constexpr uint W = 8u;
   const uint blocks = a.k >> 4u;
   const uint b0 = (blocks * sg) / W, b1 = (blocks * (sg + 1u)) / W, xoff = 2u * (lane & 3u);
@@ -35,6 +35,7 @@ template <uint H, uint R, bool Aligned4>
     const int2 bw67 = tf_ozaki_wint_alu(tf_ozms_state<H, 3u>(d0, d1), tf_ozms_state<H, 7u>(d0, d1));
     const uint kb = bb << 4u;
     TF_OZMS_UNROLL for (uint r = 0u; r < R; ++r) {
+      if ((valid_mask & (1u << r)) == 0u) continue;
       const device int* xr = sbuf + ulong(job->slots[r]) * rk + kb;
       const int2 xa = *reinterpret_cast<const device int2*>(xr);
       const int2 xb = *reinterpret_cast<const device int2*>(xr + 8u);
@@ -70,13 +71,13 @@ template <uint H, uint R, bool Aligned4>
   }
 }
 
-// R=5..8: 2 sequential 16-col halves inside the 32-col TG (1x weight read, <=32 acc regs, 8 KB red_buf).
+// R=5..8: 2 sequential 16-col halves inside the 32-col TG (1x weight read, <=32 acc regs, 8 KB red_buf, sentinel-safe).
 template <uint H, uint R, bool Aligned4>
 [[clang::always_inline]] inline void tf_ozms_multi16x2_loop(
     const device uchar* slot_buf, const device int* ex_buf,
     thread const TfOzMoeExpert& desc, const device TfOzMoeSmallJob* job,
     device float* sums, constant TfOzMoeSmallArgs& a,
-    threadgroup long* red_buf, uint lane, uint sg, uint nb) {
+    threadgroup long* red_buf, uint valid_mask, uint lane, uint sg, uint nb) {
   constexpr uint W = 8u;
   const uint blocks = a.k >> 4u;
   const uint b0 = (blocks * sg) / W, b1 = (blocks * (sg + 1u)) / W, xoff = 2u * (lane & 3u);
@@ -99,6 +100,7 @@ template <uint H, uint R, bool Aligned4>
       const int2 w67 = tf_ozaki_wint_alu(tf_ozms_state<H, 3u>(c0, c1), tf_ozms_state<H, 7u>(c0, c1));
       const uint kb = bb << 4u;
       TF_OZMS_UNROLL for (uint r = 0u; r < R; ++r) {
+        if ((valid_mask & (1u << r)) == 0u) continue;
         const device int* xr = sbuf + ulong(job->slots[r]) * rk + kb;
         const int2 xa = *reinterpret_cast<const device int2*>(xr);
         const int2 xb = *reinterpret_cast<const device int2*>(xr + 8u);
@@ -149,15 +151,15 @@ inline void tf_ozms_multi_impl(const device uchar* slot_buf, const device int* e
   if (valid_mask == 0u) return;
   const bool aligned4 = ((reinterpret_cast<ulong>(desc.trellis) & 3ul) == 0ul) &&
                         ((desc.tile_k_stride & 3ul) == 0ul) && ((desc.tile_n_stride & 3ul) == 0ul);
-#define TF_OZMS_M32(RR)                                                                                          \
-  case RR:                                                                                                       \
-    if (aligned4) tf_ozms_multi32_loop<H, RR, true>(slot_buf, ex_buf, desc, job, sums, a, red_buf, lane, sg, nb); \
-    else tf_ozms_multi32_loop<H, RR, false>(slot_buf, ex_buf, desc, job, sums, a, red_buf, lane, sg, nb);        \
+#define TF_OZMS_M32(RR)                                                                                                      \
+  case RR:                                                                                                                   \
+    if (aligned4) tf_ozms_multi32_loop<H, RR, true>(slot_buf, ex_buf, desc, job, sums, a, red_buf, valid_mask, lane, sg, nb); \
+    else tf_ozms_multi32_loop<H, RR, false>(slot_buf, ex_buf, desc, job, sums, a, red_buf, valid_mask, lane, sg, nb);        \
     break
-#define TF_OZMS_M16(RR)                                                                                            \
-  case RR:                                                                                                         \
-    if (aligned4) tf_ozms_multi16x2_loop<H, RR, true>(slot_buf, ex_buf, desc, job, sums, a, red_buf, lane, sg, nb); \
-    else tf_ozms_multi16x2_loop<H, RR, false>(slot_buf, ex_buf, desc, job, sums, a, red_buf, lane, sg, nb);        \
+#define TF_OZMS_M16(RR)                                                                                                        \
+  case RR:                                                                                                                     \
+    if (aligned4) tf_ozms_multi16x2_loop<H, RR, true>(slot_buf, ex_buf, desc, job, sums, a, red_buf, valid_mask, lane, sg, nb); \
+    else tf_ozms_multi16x2_loop<H, RR, false>(slot_buf, ex_buf, desc, job, sums, a, red_buf, valid_mask, lane, sg, nb);        \
     break
   switch (rc) {
     TF_OZMS_M32(2u);
@@ -167,8 +169,8 @@ inline void tf_ozms_multi_impl(const device uchar* slot_buf, const device int* e
     TF_OZMS_M16(6u);
     TF_OZMS_M16(7u);
     default:
-      if (aligned4) tf_ozms_multi16x2_loop<H, 8u, true>(slot_buf, ex_buf, desc, job, sums, a, red_buf, lane, sg, nb);
-      else tf_ozms_multi16x2_loop<H, 8u, false>(slot_buf, ex_buf, desc, job, sums, a, red_buf, lane, sg, nb);
+      if (aligned4) tf_ozms_multi16x2_loop<H, 8u, true>(slot_buf, ex_buf, desc, job, sums, a, red_buf, valid_mask, lane, sg, nb);
+      else tf_ozms_multi16x2_loop<H, 8u, false>(slot_buf, ex_buf, desc, job, sums, a, red_buf, valid_mask, lane, sg, nb);
       break;
   }
 #undef TF_OZMS_M32

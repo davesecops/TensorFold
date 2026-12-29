@@ -216,6 +216,7 @@ pub fn decodeRestPostKinds(
     const hc_v = toSmallHc(hc);
     x3_oz_moe_small.encodeStageCombine(om_small, e, view(picks), down_v, view(sout), view(out), view(scratch), rows, hidden, expert_width, topk, t.count, true, hc_v);
     e.barrier();
+    om_small.noteSmallHit();
     x3_oz_moe.noteSmallHit();
 }
 
@@ -278,6 +279,7 @@ pub fn decodeHybridFinish(
     e.barrier();
     x3_oz_moe_small.encodeStageCombine(om_small, e, view(picks), down_v, view(sout), view(out), view(scratch), rows, hidden, expert_width, topk, t.count, true, toSmallHc(hc));
     e.barrier();
+    om_small.noteSmallHit();
     x3_oz_moe.noteSmallHit();
 }
 
@@ -320,6 +322,7 @@ pub fn decodeSequentialPost(
         true,
         toSmallHc(hc),
     );
+    om_small.noteSmallHit();
     x3_oz_moe.noteSmallHit();
 }
 
@@ -394,16 +397,19 @@ pub fn promptEncode(
                 // B2 OOM fallback: zero-extra-VRAM exact int64/int96 path for remaining rows (no plain FMA).
                 x3_oz_moe.noteFallback();
                 try x3_oz_moe_small.encodeRouted(&om.small_pipes, e, view(in_c), view(pk_c), view(wt_c), gate, up, down, null, view(yr_c), view(scratch), rem, hidden, expert_width, topk, t.count, limit, false, null);
+                om.small_pipes.noteSmallHit();
                 x3_oz_moe.noteSmallHit();
                 return true;
             }
             try x3_oz_moe_small.encodeRouted(&om.small_pipes, e, view(in_c), view(pk_c), view(wt_c), gate, up, down, null, view(yr_c), view(scratch), take, hidden, expert_width, topk, t.count, limit, false, null);
+            om.small_pipes.noteSmallHit();
             x3_oz_moe.noteSmallHit();
             r0 += take;
         }
         return true;
     }
     try x3_oz_moe_small.encodeRouted(&om.small_pipes, e, view(in), view(picks), view(wts), gate, up, down, null, view(yr), view(scratch), rows, hidden, expert_width, topk, t.count, limit, false, null);
+    om.small_pipes.noteSmallHit();
     x3_oz_moe.noteSmallHit();
     return true;
 }
