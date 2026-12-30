@@ -185,10 +185,7 @@ pub const A9H5Job = a9h5.A9H5Job;
 pub const A9H5Plan = a9h5.A9H5Plan;
 pub const A9H5Args = a9h5.A9H5Args;
 pub const A9H5RotGuArgs = a9h5.A9H5RotGuArgs;
-pub const A9H5SwigluArgs = a9h5.A9H5SwigluArgs;
 pub const A9H5CombArgs = a9h5.A9H5CombArgs;
-pub const SwigluGrid = a9h5.SwigluGrid;
-pub const swigluPreRotateGrid = a9h5.swigluPreRotateGrid;
 pub const A9H5Walk = a9h5.A9H5Walk;
 pub const RouteStats = a9h5.RouteStats;
 pub const a9H5Lane = a9h5.a9H5Lane;
@@ -314,7 +311,6 @@ pub const A9H5Pipelines = struct {
     rotate_gu: mtl.Pipeline,
     r1: mtl.Pipeline,
     r2_8: mtl.Pipeline,
-    swiglu_prerotate: mtl.Pipeline,
     combpost: mtl.Pipeline,
     stats_buf: mtl.Buffer,
 
@@ -330,7 +326,6 @@ pub const A9H5Pipelines = struct {
             .{ .dst = &out.rotate_gu, .name = "tf_dsv41_a9_h5_rotate_gu", .need = 128 },
             .{ .dst = &out.r1, .name = "tf_dsv41_a9_h5_moe_r1", .need = 128 },
             .{ .dst = &out.r2_8, .name = "tf_dsv41_a9_h5_moe_r2_8", .need = 128 },
-            .{ .dst = &out.swiglu_prerotate, .name = "tf_dsv41_a9_h5_swiglu_prerotate", .need = 128 },
             .{ .dst = &out.combpost, .name = "tf_dsv41_a9_h5_combpost", .need = 256 },
         };
         var loaded: usize = 0;
@@ -352,7 +347,7 @@ pub const A9H5Pipelines = struct {
             .{ s[0], s[1], s[2], s[7], s[3], s[4], s[5], s[6] },
         );
         p.stats_buf.deinit();
-        inline for (.{ "combpost", "swiglu_prerotate", "r2_8", "r1", "rotate_gu", "plan" }) |f| @field(p, f).deinit();
+        inline for (.{ "combpost", "r2_8", "r1", "rotate_gu", "plan" }) |f| @field(p, f).deinit();
     }
 };
 
@@ -408,24 +403,27 @@ fn dispatchA9H5Matmul(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, x_ref: Ref
     e.dispatchIndirect(plan_ref.buf, plan_ref.off + ind_off + 16, .{ .width = 128 });
 }
 
-/// Encode 4-SG/TG SwiGLU + act_quant + down prerotate shared by the scalar and MMA Apple9 h5 MCG lanes.
-pub fn encodeA9H5SwigluPreRotate(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, gu_sums_gate: Ref, gu_sums_up: Ref, wts: anytype, picks: Ref, t: Tables, rotated: Ref, expert_width: u32, n_slots: u32, limit: f32) void {
-    const g = swigluPreRotateGrid(expert_width, n_slots);
-    e.setPipeline(p.swiglu_prerotate);
-    bind(e, &.{ gu_sums_gate, gu_sums_up, asRef(wts), picks, t.gate, t.down, rotated });
-    e.setValue(A9H5SwigluArgs{ .k = expert_width, .slots = n_slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
-    e.dispatchGroups(.{ .width = g.grid_x, .height = g.grid_y }, .{ .width = g.threads });
+fn toView(r: Ref) exl3.View {
+    return .{ .buffer = r.buf, .offset = r.off };
 }
 
-/// Waves 4-7 after Wave 3 (closes Wave 3 with barrier): gate+up MMA -> SwiGLU+prerotate -> down MMA -> combpost.
-pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: HybridA9H5Plan, t: Tables, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) void {
+/// Waves 4-7 after Wave 3 (barrier first): gate+up MMA -> rot_swiglu_prerotate -> down MMA -> combpost.
+pub fn hybridA9H5Finish(fp: *const x3_fast.Pipelines, p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: HybridA9H5Plan, t: Tables, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) void {
     const pk = asRef(picks);
     const out_r = asRef(out);
     e.barrier();
     dispatchA9H5Matmul(p, e, hp.scratch, t.gate, pk, hp.plan_ref, hp.gu_sums_gate, .{ .k = hidden, .n = expert_width, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 0, .x_slot_stride = @as(u64, hp.slots) * hidden, .y_slot_stride = @as(u64, hp.slots) * expert_width }, @offsetOf(A9H5Plan, "ind_gu"), 2);
     e.barrier();
-    encodeA9H5SwigluPreRotate(p, e, hp.gu_sums_gate, hp.gu_sums_up, wts, pk, t, hp.scratch, expert_width, hp.slots, limit);
-    e.barrier();
+    x3_fast.encode.encodeRotSwiGLUPreRotate(fp, e, toView(hp.gu_sums_gate), toView(hp.gu_sums_up), toView(asRef(wts)), toView(pk), toView(pk), toView(t.gate), toView(t.down), toView(hp.scratch), .{
+        .rows = hp.slots,
+        .k = expert_width,
+        .weighted = 1,
+        .experts = t.count,
+        .gateup_experts = t.count * 2,
+        .up_row_off = 0,
+        .act_quant = 1,
+        .limit = limit,
+    });
     dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 1, .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
     e.barrier();
     e.setPipeline(p.combpost);
@@ -443,7 +441,7 @@ pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: Hybr
 }
 
 /// Complete standalone Apple9 h5 MCG routed MoE pass (used by FSR Part B and sequential fast fallback).
-pub fn encodeA9H5Routed(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, t: Tables, in: anytype, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, scratch: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) !void {
+pub fn encodeA9H5Routed(fp: *const x3_fast.Pipelines, p: *const A9H5Pipelines, e: mtl.ComputeEncoder, t: Tables, in: anytype, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, scratch: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) !void {
     const hp = try hybridA9H5Start(p, e, t, in, picks, scratch, rows, hidden, expert_width, topk);
-    hybridA9H5Finish(p, e, hp, t, picks, wts, shared_down, out, rows, hidden, expert_width, topk, limit, has_shared, hc);
+    hybridA9H5Finish(fp, p, e, hp, t, picks, wts, shared_down, out, rows, hidden, expert_width, topk, limit, has_shared, hc);
 }

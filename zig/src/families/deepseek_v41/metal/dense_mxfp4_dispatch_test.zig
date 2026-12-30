@@ -94,17 +94,20 @@ test "dense_mxfp4 packRaw refuses invalid FP8 codes, out-of-range scales, and un
     try std.testing.expectError(error.BadDenseMxSize, dmx.packRaw(a, &wc, &ws, 32, 32, dst[0 .. 32 * 17]));
 }
 
-test "dense_mxfp4 edge scales (0, 240, 241, 254, 255->NaN) and -0.0 match between STRIPE8 GEMV and interleaved MMA" {
+test "dense_mxfp4 edge scales (0 zero-block, 1, 32, 127, 172, 240, 241, 254) and -0.0 match between GEMV and MMA" {
     const ctx = try mx_test.parseEvalCtx(sources.dsv41.dense_mxfp4);
     var raw_w: [32 * 16]u8 align(16) = @splat(0);
     var raw_s: [32]u8 align(16) = undefined;
     var dual_buf: [32 * 33]u8 = undefined;
     var x_e0: [3 * 32]u16 = @splat(0);
     for (0..3) |r| x_e0[r * 32] = mx_test.bf16Round(1.0);
-    for ([_]u8{ 0, 127, 240, 241, 254, 255 }) |esc| {
+    for ([_]u8{ 0, 1, 32, 127, 172, 240, 241, 254 }) |esc| {
         @memset(&raw_s, esc);
+        @memset(&raw_w, 0);
         raw_w[0] = 0x08;
-        for (1..32) |col| raw_w[col * 16] = 0x02;
+        if (esc != 0) for (1..32) |col| {
+            raw_w[col * 16] = 0x02;
+        };
         dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
         var g_out: [3 * 32]u16 = undefined;
         var m_out: [3 * 32]u16 = undefined;
@@ -112,11 +115,7 @@ test "dense_mxfp4 edge scales (0, 240, 241, 254, 255->NaN) and -0.0 match betwee
         ve.run(&g_out);
         ve.use_mma = true;
         ve.run(&m_out);
-        for (g_out, m_out) |gb, mb| {
-            if (esc == 255) {
-                try std.testing.expect(std.math.isNan(mx_test.bf16Widen(gb)) and std.math.isNan(mx_test.bf16Widen(mb)));
-            } else try std.testing.expectEqual(gb, mb);
-        }
+        try std.testing.expectEqualSlices(u16, &g_out, &m_out);
     }
 }
 

@@ -1,4 +1,4 @@
-//! Default Apple9 h5 MCG routed MoE lane: K-major Arm B-mcg + rotate_gu + 128T swiglu + presorted combpost.
+//! Default Apple9 h5 MCG routed MoE lane: K-major Arm B-mcg + rotate_gu + stock rot_swiglu_prerotate + combpost.
 const std = @import("std");
 const mtl = @import("metal");
 const x3 = @import("exl3_proj").exl3_projection;
@@ -200,8 +200,16 @@ pub fn hybridFinish(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e
         dispatchMoeRows(fp, e, hp.scratch, t.gate, at(hp.rows_plan, x3_fast.moe_rows_plan_bytes), hp.gu_sums_gate, a_gu);
     }
     e.barrier();
-    xe.encodeA9H5SwigluPreRotate(a9, e, hp.gu_sums_gate, hp.gu_sums_up, wts, pk, t, hp.scratch, expert_width, hp.slots, limit);
-    e.barrier();
+    x3_fast.encode.encodeRotSwiGLUPreRotate(fp, e, view(hp.gu_sums_gate), view(hp.gu_sums_up), view(asRef(wts)), view(pk), view(pk), view(t.gate), view(t.down), view(hp.scratch), .{
+        .rows = hp.slots,
+        .k = expert_width,
+        .weighted = 1,
+        .experts = t.count,
+        .gateup_experts = t.count * 2,
+        .up_row_off = 0,
+        .act_quant = 1,
+        .limit = limit,
+    });
     const a_dn = fastArgs(expert_width, hidden, hp.slots, t.count);
     if (hp.direct) {
         dispatchH5Mcg32(fp, e, hp.scratch, t.down, pk, hp.dn_sums, a_dn);

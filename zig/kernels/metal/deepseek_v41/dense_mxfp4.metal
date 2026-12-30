@@ -16,17 +16,6 @@ inline void dmx_fp4_planes4(uint w, thread half2& a, thread half2& b, thread hal
   d = as_type<half2>(odd  & 0xff00ff00u);
 }
 
-// One 8x8 MMA step pairing two BF16 activations with two 2^-14-scaled E2M1 weights.
-__attribute__((always_inline)) inline void dmx_mma_step(
-    thread simdgroup_matrix<float, 8, 8>& dot, bfloat2 zv, half lo, half hi) {
-  simdgroup_matrix<bfloat, 8, 8> xa, wb;
-  xa.thread_elements()[0] = zv.x;
-  xa.thread_elements()[1] = zv.y;
-  wb.thread_elements()[0] = bfloat(lo);
-  wb.thread_elements()[1] = bfloat(hi);
-  simdgroup_multiply_accumulate(dot, xa, wb, dot);
-}
-
 // Fast-path E8M0 scale with 2^14 E2M1 offset folded into FP32 exponent (exact for e <= 240).
 __attribute__((always_inline)) inline float dmx_fast_scale(uchar e) {
   return as_type<float>((uint(e) + 14u) << 23u);
@@ -115,17 +104,6 @@ __attribute__((always_inline)) inline void dmx_gemv_group(
     }
   }
   DMX_UNROLL for (uint j = 0u; j < NT; ++j) dmx_gemv_scale_acc<RP>(acc[j], pv[j], sc[j]);
-}
-
-// Single-source MMA scale accumulation: exact hot fast-scale FMA for e <= 240, exact split-scale otherwise.
-__attribute__((always_inline)) inline void dmx_mma_scale_pair(thread float2& acc, float2 p, uchar2 sc) {
-  if (sc.x <= 240u && sc.y <= 240u) {
-    acc.x = fma(p.x, dmx_fast_scale(sc.x), acc.x);
-    acc.y = fma(p.y, dmx_fast_scale(sc.y), acc.y);
-  } else {
-    acc.x = dmx_scaled_fma(p.x, sc.x, acc.x);
-    acc.y = dmx_scaled_fma(p.y, sc.y, acc.y);
-  }
 }
 
 // Zero-TGSM GEMV (exact base KC=4 for K < 2048, 64T = 32 cols/TG, 512B coalesced uint4 loads).
@@ -231,48 +209,63 @@ template <uint RP, uint NT>
   }
 }
 
-// Pre-interleaved DSpark-fragment MMA (zero shuffle, zero IMUL) sharing [N/8, G, 8] scales with STRIPE8 GEMV.
+// Pre-interleaved DSpark-fragment MMA (32-bit uint indexing, inline E2M1 unpack, shared [N/8, G, 8] scales).
 template <uint NS, uint TN>
-[[kernel, max_total_threads_per_threadgroup(32u * NS)]] void tf_dsv41_dense_mx(
+[[kernel, max_total_threads_per_threadgroup(32 * NS)]] void tf_dsv41_dense_mx(
     const device bfloat2* X [[buffer(0)]], const device uint* W [[buffer(1)]],
     const device uchar2* S2 [[buffer(2)]], device bfloat2* Y [[buffer(3)]],
     constant uint4& a [[buffer(4)]], uint3 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint fm = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
-  const uint fn = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
-  const uint fn2 = fn >> 1u;
-  const uint r = tile.y * 8u + fm, G = a.x >> 5u, t0 = tile.x * TN;
-  const ulong base0 = ulong(tile.z * (a.y >> 3u) + t0) * ulong(G);
-  const device bfloat2* x = X + ulong(tile.z * a.z + min(r, a.z - 1u)) * ulong(a.x >> 1u) + fn2;
+  const uint fm = (lane / 4 & 4) + lane / 2 % 4;
+  const uint fn = (lane / 4 & 2) * 2 + lane % 2 * 2;
+  const uint fn2 = fn >> 1;
+  const uint r = tile.y * 8 + fm, G = a.x / 32;
+  const uint t0 = tile.x * TN;
+  const uint base0 = (tile.z * (a.y / 8) + t0) * G;
+  const device bfloat2* x = X + (tile.z * a.z + min(r, a.z - 1)) * (a.x / 2) + fn2;
   float2 sum[TN];
-  DMX_UNROLL for (uint t = 0u; t < TN; ++t) sum[t] = float2(0.0f);
+  _Pragma("unroll")
+  for (uint t = 0; t < TN; ++t) sum[t] = 0;
   for (uint g = sg; g < G; g += NS) {
     bfloat2 z[4];
-    DMX_UNROLL for (uint i = 0u; i < 4u; ++i) z[i] = x[ulong(g) * 16ul + 4ul * i];
+    _Pragma("unroll")
+    for (uint i = 0; i < 4; ++i) z[i] = x[g * 16 + 4 * i];
     uint words[TN];
-    uchar2 scales[TN];
-    DMX_UNROLL for (uint t = 0u; t < TN; ++t) {
-      const ulong bg = base0 + ulong(t) * ulong(G) + ulong(g);
-      words[t] = W[bg * 32ul + lane];
-      scales[t] = S2[bg * 4ul + fn2];
+    float2 scales[TN];
+    _Pragma("unroll")
+    for (uint t = 0; t < TN; ++t) {
+      const uint bg = base0 + t * G + g;
+      words[t] = W[bg * 32 + lane];
+      const uchar2 sc = S2[bg * 4 + fn2];
+      scales[t] = as_type<float2>(uint2(sc.x, sc.y) << 23);
     }
-    DMX_UNROLL for (uint t = 0u; t < TN; ++t) {
-      half2 h04, h15, h26, h37;
-      dmx_fp4_planes4(words[t], h04, h15, h26, h37);
+    _Pragma("unroll")
+    for (uint t = 0; t < TN; ++t) {
+      const uint word = words[t];
       simdgroup_matrix<float, 8, 8> dot(0.0f);
-      dmx_mma_step(dot, z[0], h04.x, h15.x);
-      dmx_mma_step(dot, z[1], h26.x, h37.x);
-      dmx_mma_step(dot, z[2], h04.y, h15.y);
-      dmx_mma_step(dot, z[3], h26.y, h37.y);
-      dmx_mma_scale_pair(sum[t], float2(dot.thread_elements()[0], dot.thread_elements()[1]), scales[t]);
+      _Pragma("unroll")
+      for (uint i = 0; i < 4; ++i) {
+        const uint b = (word >> (8 * i)) & 255u;
+        const uint m = ((b & 0x77u) * 0x00200200u) & 0x0E000E00u;
+        const uint s = ((b & 0x88u) * 0x01001000u) & 0x80008000u;
+        const half2 v = as_type<half2>(m | s) * 16384.0h;
+        simdgroup_matrix<bfloat, 8, 8> xa, wb;
+        xa.thread_elements()[0] = z[i].x;
+        xa.thread_elements()[1] = z[i].y;
+        wb.thread_elements()[0] = bfloat(v.x);
+        wb.thread_elements()[1] = bfloat(v.y);
+        simdgroup_multiply_accumulate(dot, xa, wb, dot);
+      }
+      sum[t] = fma(float2(dot.thread_elements()[0], dot.thread_elements()[1]), scales[t], sum[t]);
     }
   }
-  threadgroup float2 parts[TN * NS * 32u];
-  DMX_UNROLL for (uint t = 0u; t < TN; ++t) parts[(t * NS + sg) * 32u + lane] = sum[t];
+  threadgroup float2 parts[TN * NS * 32];
+  _Pragma("unroll")
+  for (uint t = 0; t < TN; ++t) parts[(t * NS + sg) * 32 + lane] = sum[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg < TN && r < a.z) {
-    const threadgroup float2* p = parts + sg * NS * 32u + lane;
-    Y[ulong(tile.z * a.z + r) * ulong(a.y >> 1u) + ulong(t0 + sg) * 4ul + fn2] = bfloat2(dmx_red_ns<NS>(p, 32u));
+    const threadgroup float2* p = parts + sg * NS * 32 + lane;
+    Y[(tile.z * a.z + r) * (a.y / 2) + (t0 + sg) * 4 + fn2] = bfloat2(dmx_red_ns<NS>(p, 32u));
   }
 }
 

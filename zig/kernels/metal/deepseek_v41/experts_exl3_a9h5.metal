@@ -15,11 +15,9 @@ struct TfA9H5Plan {
 };
 struct TfA9H5Args { uint k, n, slots, experts, direct, is_down; ulong x_slot_stride, y_slot_stride; };
 struct TfA9H5RotGuArgs { uint k, slots, topk, experts, direct, rows, presort_rows, pad2; };
-struct TfA9H5SwigluArgs { uint k, slots, experts, act_quant; float limit; uint weighted, pad0, pad1; };
 struct TfA9H5CombArgs { uint rows, n, picks, experts, shared_stride, y_stride, has_shared, has_hc; };
 static_assert(sizeof(TfA9H5PlanArgs) == 32 && sizeof(TfA9H5Job) == 40 && sizeof(TfA9H5Plan) == 4816, "TfA9H5Plan ABI");
-static_assert(sizeof(TfA9H5Args) == 40 && sizeof(TfA9H5RotGuArgs) == 32, "TfA9H5Args ABI");
-static_assert(sizeof(TfA9H5SwigluArgs) == 32 && sizeof(TfA9H5CombArgs) == 32, "TfA9H5Epilogue ABI");
+static_assert(sizeof(TfA9H5Args) == 40 && sizeof(TfA9H5RotGuArgs) == 32 && sizeof(TfA9H5CombArgs) == 32, "TfA9H5Args ABI");
 
 inline float tf_a9h5_bf(ushort x) { return as_type<float>(uint(x) << 16u); }
 inline ushort tf_a9h5_round_bf16(float x) {
@@ -376,75 +374,6 @@ template <typename Ptr>
       sbase[ulong(job->rows[r]) * a.n] = (red[ro] + red[256u + ro]) + (red[512u + ro] + red[768u + ro]);
     }
   }
-}
-
-[[clang::always_inline]] inline float tf_a9h5_swiglu_elem(
-    float vg, float vu, uint col, float weight, float lim, uint weighted, uint act_quant,
-    const device ushort* g_sv, const device half* g_b, uint g_s, uint g_hb,
-    const device ushort* u_sv, const device half* u_b, uint u_s, uint u_hb,
-    const device ushort* d_su, uint d_s) {
-  float go = (vg * 0.08838834764831845f) * tf_exl3_scale(g_sv, col, g_s);
-  if (g_hb != 0u) go += float(g_b[col]);
-  float uo = (vu * 0.08838834764831845f) * tf_exl3_scale(u_sv, col, u_s);
-  if (u_hb != 0u) uo += float(u_b[col]);
-  float s = tf_x3_silu(tf_x3_clip(float(bfloat(go)), -INFINITY, lim)) * tf_x3_clip(float(bfloat(uo)), -lim, lim);
-  if (weighted != 0u) s = weight * s;
-  float av;
-  if (act_quant != 0u) {
-    const float vq = float(bfloat(s));
-    const float amax = simd_max(isfinite(vq) ? fabs(vq) : 0.0f);
-    const float bad = simd_max(isfinite(vq) ? 0.0f : 1.0f);
-    const int e = tf_x3_exp(amax);
-    const float q = tf_x3_val(tf_x3_code(min(fabs(vq) * tf_x3_pow2(-e), 448.0f), signbit(vq))) * tf_x3_pow2(e);
-    av = tf_a9h5_bf(tf_a9h5_round_bf16(bad != 0.0f ? NAN : q));
-  } else {
-    av = tf_a9h5_bf(tf_a9h5_round_bf16(s));
-  }
-  return av * tf_exl3_scale(d_su, col, d_s);
-}
-
-// 4-SG/TG SwiGLU + act_quant + down prerotate: reads picks directly (no gateup_routes), hoisted descriptors, 0 allocas.
-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_swiglu_prerotate(
-    const device float* sums_gate [[buffer(0)]], const device float* sums_up [[buffer(1)]],
-    const device float* weights [[buffer(2)]], const device uint* picks [[buffer(3)]],
-    const device TfExl3Expert* gate_desc [[buffer(4)]], const device TfExl3Expert* down_desc [[buffer(5)]],
-    device half* rotated [[buffer(6)]], constant TfA9H5SwigluArgs& d [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  const uint row = tg.y;
-  if (row >= d.slots) return;
-  const uint ex = picks[row];
-  if (ex >= d.experts) return;
-  const uint base = (tg.x * 4u + sg) * 128u;
-  if (base >= d.k) return;
-  const device TfExl3Expert* gd = gate_desc + ex;
-  const device TfExl3Expert* ud = gate_desc + ex + d.experts;
-  const device TfExl3Expert* dd = down_desc + ex;
-  const device ushort* g_sv = gd->sv;
-  const device half* g_bias = gd->bias;
-  const uint g_signs = gd->sv_signs, g_has_bias = gd->has_bias;
-  const device ushort* u_sv = ud->sv;
-  const device half* u_bias = ud->bias;
-  const uint u_signs = ud->sv_signs, u_has_bias = ud->has_bias;
-  const device ushort* d_su = dd->su;
-  const uint d_signs = dd->su_signs;
-  const float weight = d.weighted != 0u ? weights[row] : 1.0f, lim = d.limit > 0.0f ? d.limit : 10.0f;
-  const ulong rb = ulong(row) * d.k + base + lane;
-  float vg0 = sums_gate[rb], vg1 = sums_gate[rb + 32u], vg2 = sums_gate[rb + 64u], vg3 = sums_gate[rb + 96u];
-  float vu0 = sums_up[rb],   vu1 = sums_up[rb + 32u],   vu2 = sums_up[rb + 64u],   vu3 = sums_up[rb + 96u];
-  tf_a9h5_hadamard(vg0, vg1, vg2, vg3, lane);
-  tf_a9h5_hadamard(vu0, vu1, vu2, vu3, lane);
-  float v0 = tf_a9h5_swiglu_elem(vg0, vu0, base + lane,       weight, lim, d.weighted, d.act_quant,
-      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
-  float v1 = tf_a9h5_swiglu_elem(vg1, vu1, base + lane + 32u, weight, lim, d.weighted, d.act_quant,
-      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
-  float v2 = tf_a9h5_swiglu_elem(vg2, vu2, base + lane + 64u, weight, lim, d.weighted, d.act_quant,
-      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
-  float v3 = tf_a9h5_swiglu_elem(vg3, vu3, base + lane + 96u, weight, lim, d.weighted, d.act_quant,
-      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
-  tf_a9h5_hadamard(v0, v1, v2, v3, lane);
-  rotated[rb] = half(v0 * 0.08838834764831845f);       rotated[rb + 32u] = half(v1 * 0.08838834764831845f);
-  rotated[rb + 64u] = half(v2 * 0.08838834764831845f); rotated[rb + 96u] = half(v3 * 0.08838834764831845f);
 }
 
 // 8-warp rotate_out + 4-warp parallel combine + uncontracted hc_post using presorted plan->row_order (4096 B TGSM).
