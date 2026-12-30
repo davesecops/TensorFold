@@ -54,7 +54,7 @@ typedef struct {
   int      bad_shape_w1;      // [W/2, H] instead of [W, H/2] (same byte length!)
   int      wrap_scale_offset; // data_offsets [2^64-513, 2^64-1] on L0 e0 w1.scale
   int      split_b_reverse;   // 0=single shard, 1=A+B forward map, 2=A+B reversed map
-  int      overlap_w3_mode;   // 1=exact duplicate of w1.weight span, 2=partial overlap with w1.weight
+  int      overlap_w3_mode;   // 1=exact dup, 2=partial overlap, 3=aliased ./shardA dup, 4=declared attn.q overlap
 } SynthCfg;
 
 static void write_shard_file(const char* path, const char* hdr_json, const uint8_t* data, size_t data_len) {
@@ -113,7 +113,7 @@ static void write_synth(
         if (cfg->bad_shape_w1 && L == 0u && e == 0u && m == 0) { sh0 = Ns[m] / 2u; sh1 = Ks[m]; }
         if (L == 0u && e == 0u && m == 0) { w1_l0_off0 = cur; w1_l0_wb = wb; }
         uint64_t wo0 = cur, wo1 = cur + wb;
-        if (cfg->overlap_w3_mode == 1 && L == 0u && e == 0u && m == 1) {
+        if ((cfg->overlap_w3_mode == 1 || cfg->overlap_w3_mode == 3) && L == 0u && e == 0u && m == 1) {
           wo0 = w1_l0_off0; wo1 = w1_l0_off0 + w1_l0_wb;
         } else if (cfg->overlap_w3_mode == 2 && L == 0u && e == 0u && m == 1) {
           wo0 = w1_l0_off0 + w1_l0_wb / 2u; wo1 = wo0 + wb;
@@ -126,8 +126,10 @@ static void write_synth(
         cur += wb;
 
         const int is_b = (cfg->split_b_reverse != 0 && L == 0u && e == 0u && m == 0);
+        const char* w_shard = is_b ? "shardB.safetensors"
+            : ((cfg->overlap_w3_mode == 3 && L == 0u && e == 0u && m == 1) ? "./shardA.safetensors" : "shardA.safetensors");
         idx_keys[n_idx] = strdup(kw);
-        idx_vals[n_idx] = strdup(is_b ? "shardB.safetensors" : "shardA.safetensors");
+        idx_vals[n_idx] = strdup(w_shard);
         n_idx++;
         if (is_b) {
           b_w1 = (uint8_t*)malloc(wb);
@@ -152,6 +154,14 @@ static void write_synth(
         if (!(L == 0u && w1_l0)) { free(wtmp); free(stmp); }
       }
     }
+  }
+  if (cfg->overlap_w3_mode == 4) {
+    hp += (size_t)snprintf(hdr_json + hp, 131072u - hp,
+        ",\"layers.0.attn.q.weight\":{\"dtype\":\"I8\",\"shape\":[%u,%u],\"data_offsets\":[%llu,%llu]}",
+        W, H / 2u, (unsigned long long)w1_l0_off0, (unsigned long long)(w1_l0_off0 + w1_l0_wb));
+    idx_keys[n_idx] = strdup("layers.0.attn.q.weight");
+    idx_vals[n_idx] = strdup("shardA.safetensors");
+    n_idx++;
   }
   snprintf(hdr_json + hp, 131072u - hp, "}");
 
@@ -502,17 +512,17 @@ static void check_round2_regressions(const char* cli, const char* tmp) {
   snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0,1 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null", cli, src, dst);
   if (run_cmd_rc(cmd) != 0) die("R2-3c: full rebuild covering all layers failed");
 
-  // R2-4 [P3]: Overlapping declared tensor spans (exact duplicate & partial overlap) rejected in --dry-run and real build.
-  for (int mode = 1; mode <= 2; ++mode) {
+  // R2-4 & R3 [P3]: Overlapping spans (exact dup, partial, aliased ./shardA, non-routed attn.q) rejected in --dry-run & build.
+  for (int mode = 1; mode <= 4; ++mode) {
     char osrc[4096], odst[4096];
     snprintf(osrc, sizeof(osrc), "%s/ov_src_%d", tmp, mode); mkdir(osrc, 0755);
     snprintf(odst, sizeof(odst), "%s/ov_dst_%d", tmp, mode);
     SynthCfg ov = { .num_layers = 1u, .E = 1u, .H = 128u, .W = 128u, .overlap_w3_mode = mode };
     write_synth(osrc, &ov, NULL, NULL, NULL, NULL, NULL, NULL);
     snprintf(cmd, sizeof(cmd), "%s --src %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 --dry-run >/dev/null 2>&1", cli, osrc);
-    if (run_cmd_rc(cmd) == 0) die("R2-4: overlapping tensor spans passed --dry-run");
+    if (run_cmd_rc(cmd) == 0) die("R2-4/R3: overlapping tensor spans passed --dry-run");
     snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null 2>&1", cli, osrc, odst);
-    if (run_cmd_rc(cmd) == 0) die("R2-4: overlapping tensor spans passed real build");
+    if (run_cmd_rc(cmd) == 0) die("R2-4/R3: overlapping tensor spans passed real build");
   }
 }
 

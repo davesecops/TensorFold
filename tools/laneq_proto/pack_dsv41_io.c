@@ -15,9 +15,25 @@
 
 typedef struct {
   char*    name;
-  uint32_t shard_idx;
+  uint32_t shard_idx; // raw shard-string index during parse, then physical routed shard index (or UINT32_MAX)
+  uint8_t  is_routed;
   uint8_t  resolved;
 } WmBinding;
+
+typedef struct {
+  char*    name;
+  dev_t    dev;
+  ino_t    ino;
+  uint8_t  has_routed;
+  uint8_t  has_stat;
+  uint32_t phys_idx;
+} RawShard;
+
+typedef struct {
+  RawShard* items;
+  size_t    count;
+  size_t    cap;
+} RawShardList;
 
 typedef struct {
   WmBinding* items;
@@ -41,7 +57,7 @@ static void wm_free(WmTable* wm) {
   memset(wm, 0, sizeof(*wm));
 }
 
-static int wm_add(WmTable* wm, const char* name, uint32_t shard_idx) {
+static int wm_add(WmTable* wm, const char* name, uint32_t shard_idx, uint8_t is_routed) {
   if (wm->count == wm->cap) {
     size_t nc = (wm->cap == 0u) ? 1024u : (wm->cap * 2u);
     WmBinding* ni = (WmBinding*)realloc(wm->items, nc * sizeof(WmBinding));
@@ -53,6 +69,7 @@ static int wm_add(WmTable* wm, const char* name, uint32_t shard_idx) {
   if (!dup) return -1;
   wm->items[wm->count].name = dup;
   wm->items[wm->count].shard_idx = shard_idx;
+  wm->items[wm->count].is_routed = is_routed;
   wm->items[wm->count].resolved = 0u;
   wm->count++;
   return 0;
@@ -90,9 +107,42 @@ static WmBinding* wm_find(WmTable* wm, const char* name) {
   return NULL;
 }
 
-static int store_add_shard(LqSafeStore* st, const char* name, uint32_t* idx_out) {
+static void raw_shards_free(RawShardList* rs) {
+  if (!rs) return;
+  for (size_t i = 0; i < rs->count; ++i) free(rs->items[i].name);
+  free(rs->items);
+  memset(rs, 0, sizeof(*rs));
+}
+
+static int raw_shards_add(RawShardList* rs, const char* name, uint8_t is_routed, uint32_t* idx_out) {
+  for (size_t i = 0; i < rs->count; ++i) {
+    if (strcmp(rs->items[i].name, name) == 0) {
+      if (is_routed) rs->items[i].has_routed = 1u;
+      *idx_out = (uint32_t)i;
+      return 0;
+    }
+  }
+  if (rs->count == rs->cap) {
+    size_t nc = (rs->cap == 0u) ? 16u : (rs->cap * 2u);
+    RawShard* ni = (RawShard*)realloc(rs->items, nc * sizeof(RawShard));
+    if (!ni) return -1;
+    rs->items = ni;
+    rs->cap = nc;
+  }
+  char* dup = strdup(name);
+  if (!dup) return -1;
+  size_t n = rs->count++;
+  memset(&rs->items[n], 0, sizeof(rs->items[n]));
+  rs->items[n].name = dup;
+  rs->items[n].has_routed = is_routed;
+  rs->items[n].phys_idx = UINT32_MAX;
+  *idx_out = (uint32_t)n;
+  return 0;
+}
+
+static int store_add_phys_shard(LqSafeStore* st, dev_t* devs, ino_t* inos, const RawShard* r, uint32_t* idx_out) {
   for (size_t i = 0; i < st->num_shards; ++i) {
-    if (strcmp(st->shard_names[i], name) == 0) {
+    if (devs[i] == r->dev && inos[i] == r->ino) {
       *idx_out = (uint32_t)i;
       return 0;
     }
@@ -104,9 +154,11 @@ static int store_add_shard(LqSafeStore* st, const char* name, uint32_t* idx_out)
   int* nf = (int*)realloc(st->shard_fds, (n + 1u) * sizeof(int));
   if (!nf) return -1;
   st->shard_fds = nf;
-  st->shard_names[n] = strdup(name);
+  st->shard_names[n] = strdup(r->name);
   st->shard_fds[n] = -1;
   if (!st->shard_names[n]) return -1;
+  devs[n] = r->dev;
+  inos[n] = r->ino;
   st->num_shards = n + 1u;
   *idx_out = (uint32_t)n;
   return 0;
@@ -127,36 +179,21 @@ static int cmp_byte_span(const void* a, const void* b) {
   return 0;
 }
 
-static int check_shard_no_overlap(
-    const LqSafeStore* st, size_t start_idx, uint32_t shard_idx, char* err, size_t err_cap) {
-  const size_t count = st->num_entries - start_idx;
-  if (count < 2u) return 0;
-  LqByteSpan* spans = (LqByteSpan*)malloc(count * sizeof(LqByteSpan));
-  if (!spans) { snprintf(err, err_cap, "OOM checking shard spans"); return -1; }
-  size_t n = 0u;
-  for (size_t i = start_idx; i < st->num_entries; ++i) {
-    if (st->entries[i].nbytes == 0ull) continue;
-    spans[n].off0 = st->entries[i].file_off;
-    spans[n].off1 = st->entries[i].file_off + st->entries[i].nbytes;
-    n++;
-  }
-  if (n >= 2u) {
-    qsort(spans, n, sizeof(LqByteSpan), cmp_byte_span);
-    for (size_t i = 1u; i < n; ++i) {
-      if (spans[i - 1u].off1 > spans[i].off0) {
-        free(spans);
-        snprintf(err, err_cap, "overlapping tensor byte ranges in shard %s", st->shard_names[shard_idx]);
-        return -1;
-      }
+static int check_spans_no_overlap(
+    LqByteSpan* spans, size_t n_spans, const char* shard_name, char* err, size_t err_cap) {
+  if (n_spans < 2u) return 0;
+  qsort(spans, n_spans, sizeof(LqByteSpan), cmp_byte_span);
+  for (size_t i = 1u; i < n_spans; ++i) {
+    if (spans[i - 1u].off1 > spans[i].off0) {
+      snprintf(err, err_cap, "overlapping tensor byte ranges in shard %s", shard_name);
+      return -1;
     }
   }
-  free(spans);
   return 0;
 }
 
 static int store_parse_shard_header(
     LqSafeStore* st, uint32_t shard_idx, WmTable* wm, size_t* cap_entries, char* err, size_t err_cap) {
-  const size_t start_entries = st->num_entries;
   char path[4096];
   int npath = snprintf(path, sizeof(path), "%s/%s", st->base_dir, st->shard_names[shard_idx]);
   if (npath < 0 || (size_t)npath >= sizeof(path)) { snprintf(err, err_cap, "shard path too long"); return -1; }
@@ -184,19 +221,21 @@ static int store_parse_shard_header(
   if (lq_pread_all(fd, htxt, (size_t)hlen, 8ull) != 0) { free(htxt); snprintf(err, err_cap, "read header failed"); return -1; }
   htxt[hlen] = '\0';
 
+  LqByteSpan* spans = NULL;
+  size_t n_spans = 0u, cap_spans = 0u;
   LqJScan j = { htxt, (size_t)hlen, 0u };
   lq_j_ws(&j);
-  if (j.p >= j.n || j.s[j.p++] != '{') { free(htxt); snprintf(err, err_cap, "bad shard json"); return -1; }
+  if (j.p >= j.n || j.s[j.p++] != '{') { snprintf(err, err_cap, "bad shard json"); goto hdr_fail; }
   lq_j_ws(&j);
   if (j.p < j.n && j.s[j.p] == '}') { free(htxt); return 0; }
 
   char key[512];
   for (;;) {
-    if (lq_j_str(&j, key, sizeof(key)) != 0) { free(htxt); snprintf(err, err_cap, "bad tensor key"); return -1; }
+    if (lq_j_str(&j, key, sizeof(key)) != 0) { snprintf(err, err_cap, "bad tensor key"); goto hdr_fail; }
     lq_j_ws(&j);
-    if (j.p >= j.n || j.s[j.p++] != ':') { free(htxt); snprintf(err, err_cap, "expected :"); return -1; }
+    if (j.p >= j.n || j.s[j.p++] != ':') { snprintf(err, err_cap, "expected :"); goto hdr_fail; }
     if (strcmp(key, "__metadata__") == 0) {
-      if (lq_j_skip(&j, 1) != 0) { free(htxt); snprintf(err, err_cap, "bad __metadata__"); return -1; }
+      if (lq_j_skip(&j, 1) != 0) { snprintf(err, err_cap, "bad __metadata__"); goto hdr_fail; }
     } else {
       LqTensorEntry ent;
       memset(&ent, 0, sizeof(ent));
@@ -204,95 +243,117 @@ static int store_parse_shard_header(
       uint64_t off0 = 0ull, off1 = 0ull;
       int has_dt = 0, has_sh = 0, has_off = 0;
       lq_j_ws(&j);
-      if (j.p >= j.n || j.s[j.p++] != '{') { free(htxt); snprintf(err, err_cap, "bad tensor meta"); return -1; }
+      if (j.p >= j.n || j.s[j.p++] != '{') { snprintf(err, err_cap, "bad tensor meta"); goto hdr_fail; }
       for (;;) {
         char fk[64];
-        if (lq_j_str(&j, fk, sizeof(fk)) != 0) { free(htxt); snprintf(err, err_cap, "bad meta field"); return -1; }
+        if (lq_j_str(&j, fk, sizeof(fk)) != 0) { snprintf(err, err_cap, "bad meta field"); goto hdr_fail; }
         lq_j_ws(&j);
-        if (j.p >= j.n || j.s[j.p++] != ':') { free(htxt); snprintf(err, err_cap, "expected :"); return -1; }
+        if (j.p >= j.n || j.s[j.p++] != ':') { snprintf(err, err_cap, "expected :"); goto hdr_fail; }
         if (strcmp(fk, "dtype") == 0) {
-          if (lq_j_str(&j, ent.dtype, sizeof(ent.dtype)) != 0) { free(htxt); snprintf(err, err_cap, "bad dtype"); return -1; }
+          if (lq_j_str(&j, ent.dtype, sizeof(ent.dtype)) != 0) { snprintf(err, err_cap, "bad dtype"); goto hdr_fail; }
           has_dt = 1;
         } else if (strcmp(fk, "shape") == 0) {
           lq_j_ws(&j);
-          if (j.p >= j.n || j.s[j.p++] != '[') { free(htxt); snprintf(err, err_cap, "bad shape"); return -1; }
+          if (j.p >= j.n || j.s[j.p++] != '[') { snprintf(err, err_cap, "bad shape"); goto hdr_fail; }
           lq_j_ws(&j);
           ent.rank = 0u;
           if (j.p < j.n && j.s[j.p] == ']') { j.p++; }
           else {
             for (;;) {
               uint64_t dv = 0ull;
-              if (lq_j_u64(&j, &dv) != 0) { free(htxt); snprintf(err, err_cap, "bad shape dim"); return -1; }
+              if (lq_j_u64(&j, &dv) != 0) { snprintf(err, err_cap, "bad shape dim"); goto hdr_fail; }
               if (ent.rank < 4u) ent.shape[ent.rank] = dv;
               ent.rank++;
               lq_j_ws(&j);
-              if (j.p >= j.n) { free(htxt); return -1; }
+              if (j.p >= j.n) goto hdr_fail;
               if (j.s[j.p] == ']') { j.p++; break; }
-              if (j.s[j.p++] != ',') { free(htxt); return -1; }
+              if (j.s[j.p++] != ',') goto hdr_fail;
             }
           }
           has_sh = 1;
         } else if (strcmp(fk, "data_offsets") == 0) {
           lq_j_ws(&j);
-          if (j.p >= j.n || j.s[j.p++] != '[') { free(htxt); snprintf(err, err_cap, "bad data_offsets"); return -1; }
-          if (lq_j_u64(&j, &off0) != 0) { free(htxt); return -1; }
+          if (j.p >= j.n || j.s[j.p++] != '[') { snprintf(err, err_cap, "bad data_offsets"); goto hdr_fail; }
+          if (lq_j_u64(&j, &off0) != 0) goto hdr_fail;
           lq_j_ws(&j);
-          if (j.p >= j.n || j.s[j.p++] != ',') { free(htxt); return -1; }
-          if (lq_j_u64(&j, &off1) != 0) { free(htxt); return -1; }
+          if (j.p >= j.n || j.s[j.p++] != ',') goto hdr_fail;
+          if (lq_j_u64(&j, &off1) != 0) goto hdr_fail;
           lq_j_ws(&j);
-          if (j.p >= j.n || j.s[j.p++] != ']') { free(htxt); return -1; }
+          if (j.p >= j.n || j.s[j.p++] != ']') goto hdr_fail;
           has_off = 1;
         } else {
-          if (lq_j_skip(&j, 2) != 0) { free(htxt); return -1; }
+          if (lq_j_skip(&j, 2) != 0) goto hdr_fail;
         }
         lq_j_ws(&j);
-        if (j.p >= j.n) { free(htxt); return -1; }
+        if (j.p >= j.n) goto hdr_fail;
         if (j.s[j.p] == '}') { j.p++; break; }
-        if (j.s[j.p++] != ',') { free(htxt); return -1; }
+        if (j.s[j.p++] != ',') goto hdr_fail;
       }
       if (!has_dt || !has_sh || !has_off || off0 > off1 || off1 > data_len) {
-        free(htxt);
         snprintf(err, err_cap, "invalid metadata/offsets for %s", key);
-        return -1;
+        goto hdr_fail;
       }
-      // Bind each expert tensor strictly from its weight_map-declared shard (ignoring shadow copies).
-      if (strstr(key, ".ffn.experts.") != NULL) {
-        WmBinding* b = wm_find(wm, key);
-        if (b && b->shard_idx == shard_idx) {
-          if (b->resolved) {
-            free(htxt);
-            snprintf(err, err_cap, "duplicate tensor %s in shard %s", key, st->shard_names[shard_idx]);
-            return -1;
+      // Track ALL declared tensors (routed + non-routed) mapped to this physical shard; ignore undeclared shadow copies.
+      WmBinding* b = wm_find(wm, key);
+      if (b && b->shard_idx == shard_idx) {
+        if (b->resolved) {
+          snprintf(err, err_cap, "duplicate tensor %s in shard %s", key, st->shard_names[shard_idx]);
+          goto hdr_fail;
+        }
+        b->resolved = 1u;
+        if (off1 > off0) {
+          if (n_spans == cap_spans) {
+            size_t nc = (cap_spans == 0u) ? 256u : (cap_spans * 2u);
+            LqByteSpan* ns = (LqByteSpan*)realloc(spans, nc * sizeof(LqByteSpan));
+            if (!ns) { snprintf(err, err_cap, "OOM growing spans"); goto hdr_fail; }
+            spans = ns;
+            cap_spans = nc;
           }
+          spans[n_spans].off0 = data_start + off0;
+          spans[n_spans].off1 = data_start + off1;
+          n_spans++;
+        }
+        if (b->is_routed) {
           if (st->num_entries == *cap_entries) {
             size_t nc = (*cap_entries == 0u) ? 1024u : (*cap_entries * 2u);
             LqTensorEntry* ne = (LqTensorEntry*)realloc(st->entries, nc * sizeof(LqTensorEntry));
-            if (!ne) { free(htxt); snprintf(err, err_cap, "OOM growing entries"); return -1; }
+            if (!ne) { snprintf(err, err_cap, "OOM growing entries"); goto hdr_fail; }
             st->entries = ne;
             *cap_entries = nc;
           }
           ent.name = strdup(key);
-          if (!ent.name) { free(htxt); snprintf(err, err_cap, "OOM key"); return -1; }
+          if (!ent.name) { snprintf(err, err_cap, "OOM key"); goto hdr_fail; }
           ent.file_off = data_start + off0;
           ent.nbytes = off1 - off0;
           st->entries[st->num_entries++] = ent;
-          b->resolved = 1u;
         }
       }
     }
     lq_j_ws(&j);
-    if (j.p >= j.n) { free(htxt); return -1; }
+    if (j.p >= j.n) goto hdr_fail;
     if (j.s[j.p] == '}') { j.p++; break; }
-    if (j.s[j.p++] != ',') { free(htxt); return -1; }
+    if (j.s[j.p++] != ',') goto hdr_fail;
   }
   free(htxt);
-  return check_shard_no_overlap(st, start_entries, shard_idx, err, err_cap);
+  int ov_rc = check_spans_no_overlap(spans, n_spans, st->shard_names[shard_idx], err, err_cap);
+  free(spans);
+  return ov_rc;
+
+hdr_fail:
+  free(spans);
+  free(htxt);
+  if (err[0] == '\0') snprintf(err, err_cap, "malformed shard header %s", path);
+  return -1;
 }
 
 int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
   memset(st, 0, sizeof(*st));
   WmTable wm;
+  RawShardList rs;
   memset(&wm, 0, sizeof(wm));
+  memset(&rs, 0, sizeof(rs));
+  dev_t* phys_devs = NULL;
+  ino_t* phys_inos = NULL;
 
   st->base_dir = strdup(dir);
   if (!st->base_dir) { snprintf(err, err_cap, "OOM"); goto fail; }
@@ -338,13 +399,12 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
           lq_j_ws(&j);
           if (j.p >= j.n || j.s[j.p++] != ':') { free(txt); goto fail; }
           if (lq_j_str(&j, vbuf, sizeof(vbuf)) != 0) { free(txt); snprintf(err, err_cap, "bad wm val"); goto fail; }
-          if (strstr(kbuf, ".ffn.experts.") != NULL) {
-            uint32_t sidx = 0u;
-            if (store_add_shard(st, vbuf, &sidx) != 0 || wm_add(&wm, kbuf, sidx) != 0) {
-              free(txt);
-              snprintf(err, err_cap, "OOM shards/bindings");
-              goto fail;
-            }
+          uint8_t is_routed = (strstr(kbuf, ".ffn.experts.") != NULL) ? 1u : 0u;
+          uint32_t ridx = 0u;
+          if (raw_shards_add(&rs, vbuf, is_routed, &ridx) != 0 || wm_add(&wm, kbuf, ridx, is_routed) != 0) {
+            free(txt);
+            snprintf(err, err_cap, "OOM shards/bindings");
+            goto fail;
           }
           lq_j_ws(&j);
           if (j.p >= j.n) { free(txt); goto fail; }
@@ -361,10 +421,51 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
     if (j.s[j.p++] != ',') { free(txt); goto fail; }
   }
   free(txt);
-  if (!found_wm || st->num_shards == 0u || wm.count == 0u) {
+  if (!found_wm || rs.count == 0u || wm.count == 0u) {
     snprintf(err, err_cap, "no expert shards in index");
     goto fail;
   }
+
+  // Group shard strings by physical file identity (st_dev, st_ino) so aliased paths share one shard & overlap check.
+  phys_devs = (dev_t*)calloc(rs.count, sizeof(dev_t));
+  phys_inos = (ino_t*)calloc(rs.count, sizeof(ino_t));
+  if (!phys_devs || !phys_inos) { snprintf(err, err_cap, "OOM phys shards"); goto fail; }
+  for (size_t i = 0; i < rs.count; ++i) {
+    char spath[4096];
+    int sn = snprintf(spath, sizeof(spath), "%s/%s", st->base_dir, rs.items[i].name);
+    if (sn < 0 || (size_t)sn >= sizeof(spath)) { snprintf(err, err_cap, "shard path too long"); goto fail; }
+    struct stat ssb;
+    if (stat(spath, &ssb) == 0) {
+      rs.items[i].dev = ssb.st_dev;
+      rs.items[i].ino = ssb.st_ino;
+      rs.items[i].has_stat = 1u;
+    } else if (rs.items[i].has_routed) {
+      snprintf(err, err_cap, "cannot stat routed shard %s", spath);
+      goto fail;
+    }
+    if (rs.items[i].has_routed) {
+      if (store_add_phys_shard(st, phys_devs, phys_inos, &rs.items[i], &rs.items[i].phys_idx) != 0) {
+        snprintf(err, err_cap, "OOM shards");
+        goto fail;
+      }
+    }
+  }
+  if (st->num_shards == 0u) { snprintf(err, err_cap, "no expert shards in index"); goto fail; }
+  for (size_t i = 0; i < rs.count; ++i) {
+    if (!rs.items[i].has_routed && rs.items[i].has_stat) {
+      for (size_t p = 0; p < st->num_shards; ++p) {
+        if (phys_devs[p] == rs.items[i].dev && phys_inos[p] == rs.items[i].ino) {
+          rs.items[i].phys_idx = (uint32_t)p;
+          break;
+        }
+      }
+    }
+  }
+  free(phys_devs); phys_devs = NULL;
+  free(phys_inos); phys_inos = NULL;
+  for (size_t i = 0; i < wm.count; ++i) wm.items[i].shard_idx = rs.items[wm.items[i].shard_idx].phys_idx;
+  raw_shards_free(&rs);
+
   if (wm_build_index(&wm, err, err_cap) != 0) goto fail;
 
   size_t cap_entries = 0u;
@@ -372,7 +473,7 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
     if (store_parse_shard_header(st, (uint32_t)i, &wm, &cap_entries, err, err_cap) != 0) goto fail;
   }
   for (size_t i = 0; i < wm.count; ++i) {
-    if (!wm.items[i].resolved) {
+    if (wm.items[i].shard_idx != UINT32_MAX && !wm.items[i].resolved) {
       snprintf(err, err_cap, "declared tensor %s missing from shard %s",
                wm.items[i].name, st->shard_names[wm.items[i].shard_idx]);
       goto fail;
@@ -394,6 +495,9 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
   return 0;
 
 fail:
+  free(phys_devs);
+  free(phys_inos);
+  raw_shards_free(&rs);
   wm_free(&wm);
   lq_store_close(st);
   return -1;
