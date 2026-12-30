@@ -112,13 +112,15 @@ at 1/2/3–4/5–8/9–16 rows including the anchor. Neither log retains exact p
 B1 priced a pass at 5.887 ms and 1/2/3/4 verify rows at 19.850/23.416/27.181/29.833 ms.
 With `TF_DSV41_DEPTH_JOINT=2`, one slot still uses `Depth.chooseFor`. Its recent rate includes
 4 ms host plus 0.095 ms per 1024 context tokens. ForeSpark and code expansion apply elsewhere.
-Depth 7 is a ceiling. Splash's VerifyBudget prices survival from recent outcomes and step costs.
+The hybrid EXL3 pack permits eight rows, so automatic Hybrid Spark stays off.
+Lookup copies remain enabled. Depth 7 is a ceiling. Splash's VerifyBudget prices survival from recent outcomes and step costs.
 Both TensorFold confidence and draft temperature scales were 1. The tail reports the winning
 share **after** keyed noise. At share 1/32 even a perfect match history used to price at most
 3/32, too little to buy the second row at the B1 one-token rate. Trimming also hid later matches.
 
 With split sampled calibration enabled, one-slot DSpine2 cost mode without Hybrid Spark learns
-conditional matches by position and share band. A fully accepted chain's target bonus tests
+conditional matches by position and share band. The target temperature selects the calibration
+table even when a draft temperature override makes the proposal greedy. A fully accepted chain's target bonus tests
 the next held proposal without billing another verify row. A miss ends the evidence.
 The 40-round CPU case in `draft/lanes_test.zig` deliberately alternates third-draft matches.
 It moves from 80/80 to 99/119 accepted/verified, or 3.000 to 3.475 tokens per round excluding prefill.
@@ -134,4 +136,9 @@ Splash's BF16 draft scoring. The receipts cannot isolate these numerical effects
 At each accepted prefix the verifier emits its own keyed target pick, either via a matching draft
 or as the bonus on disagreement. These disjoint cases sum to the target probability for every token,
 including with target filtering. Verify the live effect with paired output hashes, step time and OPSI.
-Capture `TF_DSV41_ACCEPT_LOG=1` in a separate diagnostic run to compare proposed and priced depths.
+For diagnostics set `TF_DSV41_ACCEPT_LOG=depth.jsonl` with a fresh writable path per run.
+At one slot, pair each `choose` only with the immediately following `commit` for that round and slot.
+Standalone plain and lookup commits can reuse the last round number. The logger runs before stop
+and budget cuts. Compare `most` with `k`, raw `conf` with `q`,
+and verified matches (`keep - 1`) with `next_match`, when present. That boolean records whether
+the first omitted draft matched the bonus. It gives evidence for one more position only.

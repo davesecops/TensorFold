@@ -171,12 +171,22 @@ pub const Policy = struct {
         return null;
     }
 
+    /// A full chain's bonus tests one more held draft. Reject tree, padded and skipped rows.
+    fn nextMatch(st: *const ln.St, c: lt.Commit) ?bool {
+        if (!st.shown_set or !c.drafted or c.parents != null or c.path.len != c.rows) return null;
+        const j = st.shown.items.len;
+        if (j == 0 or j + 1 != c.rows or j >= st.mtp_n or !(st.conf[j] > 0)) return null;
+        return st.held[j] == c.bonus;
+    }
+
     fn commit(ptr: *anyopaque, c: lt.Commit) anyerror!void {
         const p = self(ptr);
         const st = p.owner.state(c.stream) orelse return;
         defer st.shown_set = false;
         @import("lanes_autoskip.zig").observeCommit(p.owner, c);
-        acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
+        const cal = p.depth.calFor(streamSampled(c.stream.sampling));
+        const next = if (cal.race != null) nextMatch(st, c) else null;
+        acclog.commit(st.slot, c, next);
         if (!st.shown_set or !c.drafted) {
             try p.depth.record(st.slot, c.rows, c.path.len, null);
             p.depth.bonus(st.slot, c.bonus);
@@ -189,11 +199,9 @@ pub const Policy = struct {
         }
         if (!any_sib) {
             try p.depth.record(st.slot, c.rows, c.path.len, null);
-            // On a full chain the bonus tests the first unverified draft for free. Never add it to kept rows.
-            const j = c.rows - 1;
-            if (j > 0 and c.parents == null and c.path.len == c.rows and j == st.shown.items.len and j < st.mtp_n) {
-                const cal = p.depth.calFor(streamSampled(c.stream.sampling));
-                if (cal.race) |*r| r.observe(j, st.conf[j], st.held[j] == c.bonus);
+            if (next) |matched| {
+                const j = st.shown.items.len;
+                cal.race.?.observe(j, st.conf[j], matched);
             }
             p.depth.bonus(st.slot, c.bonus);
             return;
@@ -212,3 +220,27 @@ pub const Policy = struct {
         p.depth.bonus(st.slot, c.bonus);
     }
 };
+
+test "dspine2 race learns the next match only on a complete nonempty chain with a live proposal" {
+    const gpa = std.testing.allocator;
+    var st: ln.St = .{ .slot = 0, .shown_set = true, .mtp_n = 2, .n = 2 };
+    defer st.shown.deinit(gpa);
+    try st.shown.append(gpa, 0);
+    st.held[1] = 7;
+    st.conf[1] = 0.125;
+    var c: lt.Commit = .{ .stream = undefined, .drafted = true, .parents = null, .rows = 2, .path = &.{ 0, 1 }, .bonus = 7 };
+    try std.testing.expectEqual(true, Policy.nextMatch(&st, c).?);
+    c.bonus = 8;
+    try std.testing.expectEqual(false, Policy.nextMatch(&st, c).?);
+    c.path = &.{0};
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    c.path = &.{ 0, 1 };
+    c.parents = &.{ -1, 0 };
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    c.parents = null;
+    st.conf[1] = 0;
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    st.conf[1] = 0.125;
+    st.mtp_n = 1;
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+}

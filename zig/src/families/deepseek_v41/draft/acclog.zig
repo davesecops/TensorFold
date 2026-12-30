@@ -51,9 +51,11 @@ pub fn choose(windows: usize, rows: u64, others: u64, asks: []const Ask) void {
     put(w.buffered());
 }
 
-pub fn commit(slot: u32, rows: u32, keep: usize, drafted: bool, finished: bool, generated: usize, max_new: u32) void {
+pub fn commit(slot: u32, c: @import("lanes").trim.Commit, next_match: ?bool) void {
     if (!on()) return;
     var w = std.Io.Writer.fixed(&buf);
-    w.print("{{\"ev\":\"commit\",\"r\":{d},\"t\":{d},\"slot\":{d},\"rows\":{d},\"keep\":{d},\"drafted\":{},\"finished\":{},\"generated\":{d},\"max_new\":{d}}}\n", .{ round, nowNs(), slot, rows, keep, drafted, finished, generated, max_new }) catch return;
+    w.print("{{\"ev\":\"commit\",\"r\":{d},\"t\":{d},\"slot\":{d},\"rows\":{d},\"keep\":{d},\"drafted\":{},\"finished\":{},\"generated\":{d},\"max_new\":{d}", .{ round, nowNs(), slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new }) catch return;
+    if (next_match) |matched| w.print(",\"next_match\":{}", .{matched}) catch return;
+    w.writeAll("}\n") catch return;
     put(w.buffered());
 }

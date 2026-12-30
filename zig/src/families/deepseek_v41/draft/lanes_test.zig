@@ -330,14 +330,28 @@ test "draft_temp_adapt preserves exact serial parity at T>0 with spec active" {
     }
 }
 
+// Wave 4.2 B1 logged rows 1–4, 6 and 8. Interpolate 5 and 7 for the synthetic eight-row window.
+const B1 = struct {
+    verify: [8]f64 = .{ 19.850, 23.416, 27.181, 29.833, 33.2, 36.6, 39.55, 42.5 },
+    const sampling: lanes.Sampling = .{ .temperature = 1, .seed = 42, .top_k = 0, .top_p = 1 };
+    const settings: depth.Settings = .{ .cap = 7, .sampled_cal = true, .joint = 2, .host_ms = 4, .ctx_ms_per_k = 0.095, .forespark = true, .code_accept = true };
+
+    fn costs(b: *B1) costs_mod.Costs {
+        return .{ .verify = &b.verify, .draft = 5.887 };
+    }
+};
+
 test "dspine2 race learns a frequent keyed match even when the winning share stays small" {
-    var verify = [_]f64{ 19.850, 23.416, 27.181, 29.833 };
-    const CaseMode = struct { race: bool = true, slots: u32 = 1, split: bool = true, hybrid: bool = false, sampled: bool = true };
-    for ([_]CaseMode{ .{}, .{ .race = false }, .{ .slots = 2 }, .{ .split = false }, .{ .hybrid = true }, .{ .sampled = false } }, 0..) |mode, i| {
-        var p = try @import("policy.zig").Policy.init(gpa, .{ .verify = &verify, .draft = 5.887 }, .{
+    var b: B1 = .{};
+    const CaseMode = struct { expected: usize = 0, race: bool = true, slots: u32 = 1, split: bool = true, hybrid: bool = false, sampled: bool = true };
+    for ([_]CaseMode{ .{ .expected = 1 }, .{ .race = false }, .{ .slots = 2 }, .{ .split = false }, .{ .hybrid = true }, .{ .sampled = false } }) |mode| {
+        var settings = B1.settings;
+        settings.sampled_cal = mode.split;
+        settings.hybrid.enabled = mode.hybrid;
+        var p = try @import("policy.zig").Policy.init(gpa, b.costs(), .{
             .shape = .{ .block = 8, .sampled_race = mode.race },
             .slots = mode.slots,
-            .depth = .{ .joint = 2, .host_ms = 4, .ctx_ms_per_k = 0.095, .cap = 7, .sampled_cal = mode.split, .hybrid = .{ .enabled = mode.hybrid } },
+            .depth = settings,
         });
         defer p.deinit();
         // With shared noise, even identical distributions can have a winner with just 1/32 of the mass.
@@ -348,7 +362,24 @@ test "dspine2 race learns a frequent keyed match even when the winning share sta
         try p.depth.record(0, 1, 1, null);
         p.depth.bonus(0, 7);
         try p.depth.chooseJoint(&.{a}, 0, 0, true, &k);
-        try std.testing.expectEqual(@as(usize, @intFromBool(i == 0)), k[0]);
+        try std.testing.expectEqual(mode.expected, k[0]);
+        if (mode.expected == 0) continue;
+        // Reuse the slot for a greedy miss, then resume sampling without cross-training either regime.
+        const share = a.conf[0];
+        const learned = p.depth.calForConst(true).q(0, share);
+        p.depth.reset(0);
+        try std.testing.expectEqual(share, p.depth.calForConst(false).q(0, share));
+        var greedy = a;
+        greedy.sampled = false;
+        try p.depth.chooseJoint(&.{greedy}, 0, 0, true, &k);
+        try std.testing.expectEqual(0, k[0]);
+        try p.depth.record(0, 1, 1, null);
+        p.depth.bonus(0, 8);
+        p.depth.reset(0);
+        try std.testing.expect(p.depth.calForConst(false).q(0, share) < share);
+        try std.testing.expectEqual(learned, p.depth.calForConst(true).q(0, share));
+        try p.depth.chooseJoint(&.{a}, 0, 0, true, &k);
+        try std.testing.expectEqual(1, k[0]);
     }
 }
 
@@ -377,19 +408,19 @@ const RacePass = struct {
 test "dspine2 race learns the trimmed frontier from bonus draws and counts only verified matches" {
     const model = try twin.Twin.init(gpa, .{ .block = 8 }, 1);
     defer model.deinit();
-    const smp: lanes.Sampling = .{ .seed = 42, .temperature = 1, .top_p = 1 };
+    const smp = B1.sampling;
     const want = try model.serial(0, &p1, 192, smp, null);
     defer gpa.free(want);
-    var verify = [_]f64{ 19.850, 23.416, 27.181, 29.833, 33.2, 36.6, 39.55, 42.5 };
+    var b: B1 = .{};
     for ([_]bool{ false, true }) |race| {
         var probe: RacePass = .{ .serial = want };
         var nd: @import("drive.zig").NoDraft = .{};
         var vt = nd.pass().vtable.*;
         vt.propose = RacePass.propose;
-        const x = try ln.Lanes.init(gpa, model.target(), .{ .ptr = &probe, .vtable = &vt }, .{ .verify = &verify, .draft = 5.887 }, .{
+        const x = try ln.Lanes.init(gpa, model.target(), .{ .ptr = &probe, .vtable = &vt }, b.costs(), .{
             .shape = .{ .block = 8, .sampled_race = race },
             .slots = 1,
-            .depth = .{ .cap = 7, .sampled_cal = true, .joint = 2, .host_ms = 4, .ctx_ms_per_k = 0.095, .forespark = true, .code_accept = true },
+            .depth = B1.settings,
         });
         defer x.deinit();
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -416,7 +447,7 @@ test "dspine2 race learns the trimmed frontier from bonus draws and counts only 
 
 test "dspine2 race preserves the serial target for greedy, full, nucleus and filtered draws" {
     const dims: twin.Dims = .{ .block = 8, .bigram = 4, .head = 0.35 };
-    for ([_]?lanes.Sampling{ null, .{ .temperature = 1, .seed = 42 }, hot, warm }) |smp| {
+    for ([_]?lanes.Sampling{ null, B1.sampling, hot, warm }) |smp| {
         const cases = [_]Case{.{ .prompt = &p1, .sampling = smp, .max_new = 96 }};
         const r = try run(&cases, .{ .sampled_race = true, .dims = dims, .slots = 1, .joint = 2, .spec = true, .spec_nucleus = true, .depth = .{ .cap = 7, .sampled_cal = true } });
         defer r.deinit();
@@ -435,7 +466,8 @@ test "dspine2 race binary keyed rejection preserves the exact residual and targe
         const e0 = -@log(lanes.sampling.uniform(seed, 837, 0));
         const e1 = -@log(lanes.sampling.uniform(seed, 837, 1));
         try std.testing.expectEqual(quartile, @as(usize, @intFromFloat(4 * e0 / (e0 + e1))));
-        const smp: lanes.Sampling = .{ .temperature = 1, .seed = seed };
+        var smp = B1.sampling;
+        smp.seed = seed;
         const draft: u32 = @intCast(try lanes.sampling.choose(gpa, &.{ log3, 0 }, &.{ 0, 1 }, 837, smp));
         const target: u32 = @intCast(try lanes.sampling.choose(gpa, &.{ 0, log3 }, &.{ 0, 1 }, 837, smp));
         const path = try lanes.accept.acceptPath(gpa, &.{ 2, draft }, &.{ -1, 0 }, &.{ target, 2 });
