@@ -403,18 +403,31 @@ template <typename Ptr>
   return av * tf_exl3_scale(d_su, col, d_s);
 }
 
-// 1-SG/TG SwiGLU + act_quant + down prerotate: reads picks directly, zero wasted tail SGs, 0 allocas.
-[[kernel, max_total_threads_per_threadgroup(32)]] void tf_dsv41_a9_h5_swiglu_prerotate(
+// 4-SG/TG SwiGLU + act_quant + down prerotate: reads picks directly (no gateup_routes), hoisted descriptors, 0 allocas.
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_swiglu_prerotate(
     const device float* sums_gate [[buffer(0)]], const device float* sums_up [[buffer(1)]],
     const device float* weights [[buffer(2)]], const device uint* picks [[buffer(3)]],
     const device TfExl3Expert* gate_desc [[buffer(4)]], const device TfExl3Expert* down_desc [[buffer(5)]],
     device half* rotated [[buffer(6)]], constant TfA9H5SwigluArgs& d [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-  const uint row = tg.y, base = tg.x * 128u;
-  if (row >= d.slots || base >= d.k) return;
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tptg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint row = tg.y;
+  if (row >= d.slots) return;
   const uint ex = picks[row];
   if (ex >= d.experts) return;
-  const device TfExl3Expert* gd = gate_desc + ex, * ud = gate_desc + ex + d.experts, * dd = down_desc + ex;
+  const uint base = (tg.x * (tptg.x / 32u) + sg) * 128u;
+  if (base >= d.k) return;
+  const device TfExl3Expert* gd = gate_desc + ex;
+  const device TfExl3Expert* ud = gate_desc + ex + d.experts;
+  const device TfExl3Expert* dd = down_desc + ex;
+  const device ushort* g_sv = gd->sv;
+  const device half* g_bias = gd->bias;
+  const uint g_signs = gd->sv_signs, g_has_bias = gd->has_bias;
+  const device ushort* u_sv = ud->sv;
+  const device half* u_bias = ud->bias;
+  const uint u_signs = ud->sv_signs, u_has_bias = ud->has_bias;
+  const device ushort* d_su = dd->su;
+  const uint d_signs = dd->su_signs;
   const float weight = d.weighted != 0u ? weights[row] : 1.0f, lim = d.limit > 0.0f ? d.limit : 10.0f;
   const ulong rb = ulong(row) * d.k + base + lane;
   float vg0 = sums_gate[rb], vg1 = sums_gate[rb + 32u], vg2 = sums_gate[rb + 64u], vg3 = sums_gate[rb + 96u];
@@ -422,13 +435,13 @@ template <typename Ptr>
   tf_a9h5_hadamard(vg0, vg1, vg2, vg3, lane);
   tf_a9h5_hadamard(vu0, vu1, vu2, vu3, lane);
   float v0 = tf_a9h5_swiglu_elem(vg0, vu0, base + lane,       weight, lim, d.weighted, d.act_quant,
-      gd->sv, gd->bias, gd->sv_signs, gd->has_bias, ud->sv, ud->bias, ud->sv_signs, ud->has_bias, dd->su, dd->su_signs);
+      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
   float v1 = tf_a9h5_swiglu_elem(vg1, vu1, base + lane + 32u, weight, lim, d.weighted, d.act_quant,
-      gd->sv, gd->bias, gd->sv_signs, gd->has_bias, ud->sv, ud->bias, ud->sv_signs, ud->has_bias, dd->su, dd->su_signs);
+      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
   float v2 = tf_a9h5_swiglu_elem(vg2, vu2, base + lane + 64u, weight, lim, d.weighted, d.act_quant,
-      gd->sv, gd->bias, gd->sv_signs, gd->has_bias, ud->sv, ud->bias, ud->sv_signs, ud->has_bias, dd->su, dd->su_signs);
+      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
   float v3 = tf_a9h5_swiglu_elem(vg3, vu3, base + lane + 96u, weight, lim, d.weighted, d.act_quant,
-      gd->sv, gd->bias, gd->sv_signs, gd->has_bias, ud->sv, ud->bias, ud->sv_signs, ud->has_bias, dd->su, dd->su_signs);
+      g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs);
   tf_a9h5_hadamard(v0, v1, v2, v3, lane);
   rotated[rb] = half(v0 * 0.08838834764831845f);       rotated[rb + 32u] = half(v1 * 0.08838834764831845f);
   rotated[rb + 64u] = half(v2 * 0.08838834764831845f); rotated[rb + 96u] = half(v3 * 0.08838834764831845f);

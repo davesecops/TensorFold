@@ -1,11 +1,11 @@
-//! CPU-only dispatch geometry, alignment routing, base-order parity, and PipelinesOf unwind tests.
+//! CPU-only dual-layout dispatch geometry, alignment routing, base-order parity, OOM unwind, and PipelinesOf tests.
 const std = @import("std");
 const sources = @import("kernel_sources");
 const dmx = @import("dense_mxfp4.zig");
 const named = @import("dsv41").named_mxfp4;
 const mx_test = @import("dense_mxfp4_test.zig");
 
-test "dense_mxfp4 dispatch geometry: r<=2 STRIPE8 GEMV and r>=3 NS/TN register-shuffle MMA across DSV4.1" {
+test "dense_mxfp4 dispatch geometry: r<=2 STRIPE8 GEMV and r>=3 interleaved MMA across DSV4.1" {
     const shapes = [_]struct {
         k: u32,
         n: u32,
@@ -19,31 +19,32 @@ test "dense_mxfp4 dispatch geometry: r<=2 STRIPE8 GEMV and r>=3 NS/TN register-s
         want_mma_gx: u32,
         want_mma_t: u32,
     }{
-        .{ .k = 5120, .n = 512, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r2 = .g16_c8_r2, .want_gemv_gx = 64, .want_gemv_t = 128, .want_mma = .m16_c8, .want_mma_gx = 64, .want_mma_t = 512 }, // wkv
-        .{ .k = 5120, .n = 1280, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r2 = .g16_c8_r2, .want_gemv_gx = 160, .want_gemv_t = 128, .want_mma = .m16_c16, .want_mma_gx = 80, .want_mma_t = 512 }, // wq_a
-        .{ .k = 5120, .n = 2304, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 144, .want_gemv_t = 128, .want_mma = .m16_c16, .want_mma_gx = 144, .want_mma_t = 512 }, // shared.w1/w3
-        .{ .k = 2304, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 320, .want_gemv_t = 128, .want_mma = .m16_c16, .want_mma_gx = 320, .want_mma_t = 512 }, // shared.w2
-        .{ .k = 8192, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 320, .want_gemv_t = 128, .want_mma = .m16_c16, .want_mma_gx = 320, .want_mma_t = 512 }, // wo_b
-        .{ .k = 1280, .n = 4096, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r2 = .g4_r2, .want_gemv_gx = 128, .want_gemv_t = 64, .want_mma = .m4_c32, .want_mma_gx = 128, .want_mma_t = 128 }, // ix_wq_b
-        .{ .k = 4096, .n = 1024, .g = 8, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 64, .want_gemv_t = 128, .want_mma = .m16_c16, .want_mma_gx = 64, .want_mma_t = 512 }, // wo_a
-        .{ .k = 1280, .n = 32768, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r2 = .g4_r2, .want_gemv_gx = 1024, .want_gemv_t = 64, .want_mma = .m4_c32, .want_mma_gx = 1024, .want_mma_t = 128 }, // wq_b
-        .{ .k = 6144, .n = 25600, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 1600, .want_gemv_t = 128, .want_mma = .m16_c16, .want_mma_gx = 1600, .want_mma_t = 512 }, // engram.wkv
+        .{ .k = 5120, .n = 512, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r2 = .g16_c8_r2, .want_gemv_gx = 64, .want_gemv_t = 128, .want_mma = .mx16_1, .want_mma_gx = 64, .want_mma_t = 512 }, // wkv
+        .{ .k = 5120, .n = 1280, .g = 1, .want_kc = 16, .want_r1 = .g16_c8_r1, .want_r2 = .g16_c8_r2, .want_gemv_gx = 160, .want_gemv_t = 128, .want_mma = .mx16_2, .want_mma_gx = 80, .want_mma_t = 512 }, // wq_a
+        .{ .k = 5120, .n = 2304, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 144, .want_gemv_t = 128, .want_mma = .mx16_2, .want_mma_gx = 144, .want_mma_t = 512 }, // shared.w1/w3
+        .{ .k = 2304, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 320, .want_gemv_t = 128, .want_mma = .mx16_2, .want_mma_gx = 320, .want_mma_t = 512 }, // shared.w2
+        .{ .k = 8192, .n = 5120, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 320, .want_gemv_t = 128, .want_mma = .mx16_2, .want_mma_gx = 320, .want_mma_t = 512 }, // wo_b
+        .{ .k = 1280, .n = 4096, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r2 = .g4_r2, .want_gemv_gx = 128, .want_gemv_t = 64, .want_mma = .mx4_4, .want_mma_gx = 128, .want_mma_t = 128 }, // ix_wq_b
+        .{ .k = 4096, .n = 1024, .g = 8, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 64, .want_gemv_t = 128, .want_mma = .mx16_2, .want_mma_gx = 64, .want_mma_t = 512 }, // wo_a
+        .{ .k = 1280, .n = 32768, .g = 1, .want_kc = 4, .want_r1 = .g4_r1, .want_r2 = .g4_r2, .want_gemv_gx = 1024, .want_gemv_t = 64, .want_mma = .mx4_4, .want_mma_gx = 1024, .want_mma_t = 128 }, // wq_b
+        .{ .k = 6144, .n = 25600, .g = 1, .want_kc = 16, .want_r1 = .g16_c16_r1, .want_r2 = .g16_c16_r2, .want_gemv_gx = 1600, .want_gemv_t = 128, .want_mma = .mx16_2, .want_mma_gx = 1600, .want_mma_t = 512 }, // engram.wkv
     };
     for (shapes) |s| {
         for (1..17) |r_usize| {
             const r: u32 = @intCast(r_usize);
             for ([_]bool{ true, false }) |align16| {
                 const dr = try dmx.planDispatch(r, s.k, s.n, s.g, align16);
-                // Logical KC must stay pinned to base order (4 if K<2048 else 16) across every row count and alignment.
                 try std.testing.expectEqual(s.want_kc, dr.kc);
                 try std.testing.expectEqual(s.g, dr.grid_z);
                 if (r <= 2 and align16) {
                     try std.testing.expectEqual(if (r == 1) s.want_r1 else s.want_r2, dr.kernel);
+                    try std.testing.expect(!dr.kernel.isMma());
                     try std.testing.expectEqual(s.want_gemv_gx, dr.grid_x);
                     try std.testing.expectEqual(@as(u32, 1), dr.grid_y);
                     try std.testing.expectEqual(s.want_gemv_t, dr.threads);
                 } else {
                     try std.testing.expectEqual(s.want_mma, dr.kernel);
+                    try std.testing.expect(dr.kernel.isMma());
                     try std.testing.expectEqual(s.want_mma_gx, dr.grid_x);
                     try std.testing.expectEqual((r + 7) / 8, dr.grid_y);
                     try std.testing.expectEqual(s.want_mma_t, dr.threads);
@@ -53,29 +54,36 @@ test "dense_mxfp4 dispatch geometry: r<=2 STRIPE8 GEMV and r>=3 NS/TN register-s
     }
     // Pin exact K=2048, MMA total_n=1024, and GEMV total_n=1536 thresholds (both g=1 and grouped g>1).
     try std.testing.expectEqual(dmx.Kernel.g4_r2, (try dmx.planDispatch(2, 2016, 1024, 1, true)).kernel);
-    try std.testing.expectEqual(dmx.Kernel.m4_c32, (try dmx.planDispatch(3, 2016, 1024, 1, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.mx4_4, (try dmx.planDispatch(3, 2016, 1024, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.g16_c8_r2, (try dmx.planDispatch(2, 2048, 1536, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.g16_c16_r2, (try dmx.planDispatch(2, 2048, 1568, 1, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.g16_c8_r2, (try dmx.planDispatch(2, 2048, 512, 3, true)).kernel);
     try std.testing.expectEqual(dmx.Kernel.g16_c16_r2, (try dmx.planDispatch(2, 2048, 512, 4, true)).kernel);
-    try std.testing.expectEqual(dmx.Kernel.m16_c8, (try dmx.planDispatch(3, 2048, 992, 1, true)).kernel);
-    try std.testing.expectEqual(dmx.Kernel.m16_c16, (try dmx.planDispatch(3, 2048, 1024, 1, true)).kernel);
-    try std.testing.expectEqual(dmx.Kernel.m16_c8, (try dmx.planDispatch(3, 2048, 256, 3, true)).kernel);
-    try std.testing.expectEqual(dmx.Kernel.m16_c16, (try dmx.planDispatch(3, 2048, 256, 4, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.mx16_1, (try dmx.planDispatch(3, 2048, 992, 1, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.mx16_2, (try dmx.planDispatch(3, 2048, 1024, 1, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.mx16_1, (try dmx.planDispatch(3, 2048, 256, 3, true)).kernel);
+    try std.testing.expectEqual(dmx.Kernel.mx16_2, (try dmx.planDispatch(3, 2048, 256, 4, true)).kernel);
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(0, 5120, 512, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(17, 5120, 512, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 5120, 16, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 16, 512, 1, true));
     try std.testing.expectError(error.BadDenseMxShape, dmx.planDispatch(1, 5120, 512, 0, true));
     try std.testing.expectError(error.Overflow, dmx.bytes(std.math.maxInt(u32) - 31, 64));
+    // Verify exact 33/32-byte dual-layout sizing (16B STRIPE8 + 16B interleaved + 1B shared scale per 32 elems).
+    try std.testing.expectEqual(@as(usize, (5120 * 2304 / 32) * 33), try dmx.bytes(5120, 2304));
 }
 
-test "dense_mxfp4 packRaw refuses invalid FP8 codes and out-of-range scales on non-zero blocks" {
+test "dense_mxfp4 packRaw refuses invalid FP8 codes, out-of-range scales, and unwinds OOM cleanly" {
     const a = std.testing.allocator;
     var wc: [32 * 32]u8 = @splat(0);
     var ws: [1]u8 = .{127};
-    var dst: [32 * 17]u8 = undefined;
+    var dst: [32 * 33]u8 = undefined;
     try dmx.packRaw(a, &wc, &ws, 32, 32, &dst);
+    // OOM on both pair.w (index 0) and pair.s (index 1) allocations must unwind with zero leaks.
+    for ([_]usize{ 0, 1 }) |fail_idx| {
+        var fail_a = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        try std.testing.expectError(error.OutOfMemory, dmx.packRaw(fail_a.allocator(), &wc, &ws, 32, 32, &dst));
+    }
     wc[0] = 0x7F;
     try std.testing.expectError(error.BadDenseMxCode, dmx.packRaw(a, &wc, &ws, 32, 32, &dst));
     wc[0] = 0x38;
@@ -83,7 +91,33 @@ test "dense_mxfp4 packRaw refuses invalid FP8 codes and out-of-range scales on n
     try std.testing.expectError(error.BadDenseMxScale, dmx.packRaw(a, &wc, &ws, 32, 32, &dst));
     ws[0] = 10;
     try std.testing.expectError(error.BadDenseMxScale, dmx.packRaw(a, &wc, &ws, 32, 32, &dst));
-    try std.testing.expectError(error.BadDenseMxSize, dmx.packRaw(a, &wc, &ws, 32, 32, dst[0..16]));
+    try std.testing.expectError(error.BadDenseMxSize, dmx.packRaw(a, &wc, &ws, 32, 32, dst[0 .. 32 * 17]));
+}
+
+test "dense_mxfp4 edge scales (0, 240, 241, 254, 255->NaN) and -0.0 match between STRIPE8 GEMV and interleaved MMA" {
+    const ctx = try mx_test.parseEvalCtx(sources.dsv41.dense_mxfp4);
+    var raw_w: [32 * 16]u8 align(16) = @splat(0);
+    var raw_s: [32]u8 align(16) = undefined;
+    var dual_buf: [32 * 33]u8 = undefined;
+    var x_e0: [3 * 32]u16 = @splat(0);
+    for (0..3) |r| x_e0[r * 32] = mx_test.bf16Round(1.0);
+    for ([_]u8{ 0, 127, 240, 241, 254, 255 }) |esc| {
+        @memset(&raw_s, esc);
+        raw_w[0] = 0x08;
+        for (1..32) |col| raw_w[col * 16] = 0x02;
+        dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
+        var g_out: [3 * 32]u16 = undefined;
+        var m_out: [3 * 32]u16 = undefined;
+        var ve: mx_test.EvalView = .{ .x_bf16 = &x_e0, .packed_buf = &dual_buf, .rows = 3, .k = 32, .n = 32, .groups = 1, .kc = 4, .use_mma = false, .ctx = ctx };
+        ve.run(&g_out);
+        ve.use_mma = true;
+        ve.run(&m_out);
+        for (g_out, m_out) |gb, mb| {
+            if (esc == 255) {
+                try std.testing.expect(std.math.isNan(mx_test.bf16Widen(gb)) and std.math.isNan(mx_test.bf16Widen(mb)));
+            } else try std.testing.expectEqual(gb, mb);
+        }
+    }
 }
 
 test "dense_mxfp4 base reduction parity: all 7 served shapes and r=1..16 match base KC order and FP64 (0x3b81)" {
@@ -140,10 +174,7 @@ test "dense_mxfp4 base reduction parity: all 7 served shapes and r=1..16 match b
             for ([_]bool{ true, false }) |align16| {
                 const plan = try dmx.planDispatch(rows, fx.k, fx.n, fx.groups, align16);
                 try std.testing.expectEqual(base_kc, plan.kc);
-                const use_mma = switch (plan.kernel) {
-                    .m4_c32, .m16_c8, .m16_c16 => true,
-                    else => false,
-                };
+                const use_mma = plan.kernel.isMma();
                 try std.testing.expectEqual(rows > 2 or !align16, use_mma);
                 const base_v: mx_test.EvalView = .{ .x_bf16 = x, .packed_buf = packed_bytes, .rows = rows, .k = fx.k, .n = fx.n, .groups = fx.groups, .kc = base_kc, .use_mma = true, .ctx = ctx };
                 var got_v = base_v;
@@ -249,7 +280,7 @@ const FakeMetal = struct {
     };
 };
 
-test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on load failure and encodes exact buffers" {
+test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on load failure and encodes exact dual buffers" {
     const FakePipes = dmx.PipelinesOf(FakeMetal);
 
     // Inject library build failure: zero leaks.
@@ -259,9 +290,11 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
 
-    // Every Zig Kernel enum symbol must match its exact live DMX_K template instantiation 1-to-1.
+    // Every Zig Kernel symbol must match its live DMX_K template instantiation 1-to-1; no dead Option C symbols.
     const k_vals = std.enums.values(dmx.Kernel);
     try std.testing.expectEqual(k_vals.len, std.mem.count(u8, sources.dsv41.dense_mxfp4, "DMX_K(\""));
+    for ([_][]const u8{ "tf_dsv41_dense_mx_m4_c32", "tf_dsv41_dense_mx_m16_c8", "tf_dsv41_dense_mx_m16_c16" }) |dead|
+        try std.testing.expect(std.mem.indexOf(u8, sources.dsv41.dense_mxfp4, dead) == null);
     for (k_vals) |kv| {
         const tmpl: []const u8 = switch (kv) {
             .g4_r1 => "tf_dsv41_dense_mx_g4<1>",
@@ -270,9 +303,9 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
             .g16_c8_r2 => "tf_dsv41_dense_mx_g16<2, 1>",
             .g16_c16_r1 => "tf_dsv41_dense_mx_g16<1, 2>",
             .g16_c16_r2 => "tf_dsv41_dense_mx_g16<2, 2>",
-            .m4_c32 => "tf_dsv41_dense_mx_m<4, 4>",
-            .m16_c8 => "tf_dsv41_dense_mx_m<16, 1>",
-            .m16_c16 => "tf_dsv41_dense_mx_m<16, 2>",
+            .mx4_4 => "tf_dsv41_dense_mx<4, 4>",
+            .mx16_1 => "tf_dsv41_dense_mx<16, 1>",
+            .mx16_2 => "tf_dsv41_dense_mx<16, 2>",
         };
         var needle_buf: [96]u8 = undefined;
         const needle = try std.fmt.bufPrint(&needle_buf, "DMX_K(\"{s}\", {s})", .{ kv.symbol(), tmpl });
@@ -290,7 +323,7 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
         try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
     }
 
-    // Clean retry succeeds and encodes grouped wo_a (k=4096, n=1024, g=8) at r=1,2 (GEMV) and r=3,4,8,16 (MMA).
+    // Clean retry encodes grouped wo_a (k=4096, n=1024, g=8) at r=1,2 (GEMV) and r=3..16 (interleaved MMA).
     FakeMetal.reset();
     const pipes = try FakePipes.load(.{});
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
@@ -299,16 +332,18 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     const k: u32 = 4096;
     const n: u32 = 1024;
     const g: u32 = 8;
+    const w_bytes: usize = (@as(usize, k) * n * g) / 2;
     const view_bytes = try dmx.bytes(k, n * g);
     const x_buf: FakeMetal.Buffer = .{ .id = 0x100000, .len = 16 * g * k * 2 + 64 };
     const v_buf: FakeMetal.Buffer = .{ .id = 0x200000, .len = view_bytes + 256 };
     const y_buf: FakeMetal.Buffer = .{ .id = 0x300000, .len = 16 * g * n * 2 + 64 };
 
+    // r=1,2 aligned: STRIPE8 GEMV reads W_stripe at view.off and shared scales S at view.off + 2 * w_bytes.
     try pipes.encode(.{}, .{ .buf = x_buf, .off = 16 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 1, k, n, g);
     try std.testing.expectEqualStrings("tf_dsv41_dense_mx_g16_c16_r1", FakeMetal.last.pipeline);
     try std.testing.expectEqual(@as(usize, x_buf.id + 16), FakeMetal.last.buffers[0]);
     try std.testing.expectEqual(@as(usize, v_buf.id + 256), FakeMetal.last.buffers[1]);
-    try std.testing.expectEqual(@as(usize, v_buf.id + 256 + (@as(usize, k) * n * g) / 2), FakeMetal.last.buffers[2]);
+    try std.testing.expectEqual(@as(usize, v_buf.id + 256 + 2 * w_bytes), FakeMetal.last.buffers[2]);
     try std.testing.expectEqual(@as(usize, y_buf.id + 12), FakeMetal.last.buffers[3]);
     try std.testing.expectEqual([4]u32{ k, n, 1, 0 }, FakeMetal.last.args);
     try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
@@ -316,27 +351,33 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
 
     try pipes.encode(.{}, .{ .buf = x_buf, .off = 16 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 2, k, n, g);
     try std.testing.expectEqualStrings("tf_dsv41_dense_mx_g16_c16_r2", FakeMetal.last.pipeline);
+    try std.testing.expectEqual(@as(usize, v_buf.id + 256), FakeMetal.last.buffers[1]);
+    try std.testing.expectEqual(@as(usize, v_buf.id + 256 + 2 * w_bytes), FakeMetal.last.buffers[2]);
     try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
     try std.testing.expectEqual(FakeMetal.Size.of(128, 1, 1), FakeMetal.last.threads);
 
-    // 4-byte-only aligned X offset safely routes to bit-equal KC=16 register-shuffle MMA without uint4 misalignment.
+    // 4-byte-only aligned X offset safely routes to bit-equal KC=16 interleaved MMA (W_inter at +w_bytes, same S).
     try pipes.encode(.{}, .{ .buf = x_buf, .off = 4 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 12 }, 1, k, n, g);
-    try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_c16", FakeMetal.last.pipeline);
+    try std.testing.expectEqualStrings("tf_dsv41_dense_mx16_2", FakeMetal.last.pipeline);
     try std.testing.expectEqual(@as(usize, x_buf.id + 4), FakeMetal.last.buffers[0]);
+    try std.testing.expectEqual(@as(usize, v_buf.id + 256 + w_bytes), FakeMetal.last.buffers[1]);
+    try std.testing.expectEqual(@as(usize, v_buf.id + 256 + 2 * w_bytes), FakeMetal.last.buffers[2]);
     try std.testing.expectEqual(FakeMetal.Size.of(64, 1, 8), FakeMetal.last.groups);
     try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
 
-    // r=3..16 route to NS=16, TN=2 register-shuffle MMA with grid_y=(rows+7)/8 across all verify widths.
+    // r=3..16 route to NS=16, TN=2 interleaved MMA reading W_inter (+w_bytes) and shared S (+2*w_bytes).
     for (3..17) |r_usize| {
         const rows: u32 = @intCast(r_usize);
         try pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, rows, k, n, g);
-        try std.testing.expectEqualStrings("tf_dsv41_dense_mx_m16_c16", FakeMetal.last.pipeline);
+        try std.testing.expectEqualStrings("tf_dsv41_dense_mx16_2", FakeMetal.last.pipeline);
+        try std.testing.expectEqual(@as(usize, v_buf.id + 256 + w_bytes), FakeMetal.last.buffers[1]);
+        try std.testing.expectEqual(@as(usize, v_buf.id + 256 + 2 * w_bytes), FakeMetal.last.buffers[2]);
         try std.testing.expectEqual([4]u32{ k, n, rows, 0 }, FakeMetal.last.args);
         try std.testing.expectEqual(FakeMetal.Size.of(64, (rows + 7) / 8, 8), FakeMetal.last.groups);
         try std.testing.expectEqual(FakeMetal.Size.of(512, 1, 1), FakeMetal.last.threads);
     }
 
-    // Mode toggle back to r=1 GEMV; misaligned and truncated buffers must return exact errors with zero dispatches.
+    // Mode toggle back to r=1 GEMV; misaligned and truncated buffers (incl. single-layout size) return exact errors.
     try pipes.encode(.{}, .{ .buf = x_buf, .off = 16 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g);
     try std.testing.expectEqualStrings("tf_dsv41_dense_mx_g16_c16_r1", FakeMetal.last.pipeline);
     const before_err = FakeMetal.dispatches;

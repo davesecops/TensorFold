@@ -328,7 +328,7 @@ pub const A9H5Pipelines = struct {
             .{ .dst = &out.rotate_gu, .name = "tf_dsv41_a9_h5_rotate_gu", .need = 128 },
             .{ .dst = &out.r1, .name = "tf_dsv41_a9_h5_moe_r1", .need = 128 },
             .{ .dst = &out.r2_8, .name = "tf_dsv41_a9_h5_moe_r2_8", .need = 128 },
-            .{ .dst = &out.swiglu_prerotate, .name = "tf_dsv41_a9_h5_swiglu_prerotate", .need = 32 },
+            .{ .dst = &out.swiglu_prerotate, .name = "tf_dsv41_a9_h5_swiglu_prerotate", .need = 128 },
             .{ .dst = &out.combpost, .name = "tf_dsv41_a9_h5_combpost", .need = 256 },
         };
         var loaded: usize = 0;
@@ -416,7 +416,7 @@ pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: Hybr
     e.setPipeline(p.swiglu_prerotate);
     bind(e, &.{ hp.gu_sums_gate, hp.gu_sums_up, asRef(wts), pk, t.gate, t.down, hp.scratch });
     e.setValue(A9H5SwigluArgs{ .k = expert_width, .slots = hp.slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
-    e.dispatchGroups(.{ .width = expert_width / 128, .height = hp.slots }, .{ .width = 32 });
+    e.dispatchGroups(.{ .width = (expert_width / 128 + 3) / 4, .height = hp.slots }, .{ .width = 128 });
     e.barrier();
     dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 1, .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
     e.barrier();

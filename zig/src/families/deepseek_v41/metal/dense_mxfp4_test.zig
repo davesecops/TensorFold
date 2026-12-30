@@ -1,4 +1,4 @@
-//! CPU-only bit-exact E2M1 bit-plane, E8M0 scale, MMA shuffle, STRIPE8 layout, and base parity tests.
+//! CPU-only bit-exact E2M1 bit-plane, E8M0 scale, dual-layout STRIPE8/interleaved MMA, and parity tests.
 const std = @import("std");
 const sources = @import("kernel_sources");
 const dmx = @import("dense_mxfp4.zig");
@@ -14,9 +14,8 @@ const e2m1_ref = [16]f64{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1
 const PlaneExpr = struct { mag: u32, mag_by: i8, sign: u32, sign_by: i8 };
 const Extract = struct { odd: bool, mask: u32, shl: u5 };
 const Planes = struct { even: PlaneExpr, odd: PlaneExpr, out: [4]Extract };
-const PairSpec = struct { nib_mask: u32, hi_shl: u5, mag_mask: u32, mag_shl: u5, sign_mask: u32, sign_shl: u5 };
 const ScaleSpec = struct { max_fast: u8, fold_exp: u8, exp_shift: u5, nan_code: u8, exp_bias: i32, div_k: i32, bias1: i32, bias2: i32 };
-const MmaShuffle = struct { fn2_shr: u5, fm_shl: u5, l0_shl: u5, l1_off: usize, scale_tile: ?usize };
+const MmaSpec = struct { fn2_shr: u5, step_idx: [4][2]u8, scale_tile: ?usize };
 
 fn hasAll(src: []const u8, needles: []const []const u8) bool {
     for (needles) |needle| if (std.mem.indexOf(u8, src, needle) == null) return false;
@@ -106,26 +105,6 @@ fn evalPlanes(w: u32, pl: Planes) [8]u16 {
     return out;
 }
 
-fn parseKernelPair(src: []const u8) !PairSpec {
-    const body = fnBody(src, "inline half2 dmx_fp4_pair(") catch return error.BadUnpackLine;
-    const nib = try parseHexMask(body, "(w0 >> sh) & 0x");
-    const nib1 = try parseHexMask(body, "(w1 >> sh) & 0x");
-    if (nib.mask != nib1.mask) return error.BadUnpackLine;
-    const hi_shl: u5 = @intCast(try parseIntAfter(nib1.rest, ") << ", 'u'));
-    const mag = try parseHexMask(body, "(b & 0x");
-    const mag_shl: u5 = @intCast(try parseIntAfter(mag.rest, ") << ", 'u'));
-    const sign = try parseHexMask(mag.rest, "(b & 0x");
-    const sign_shl: u5 = @intCast(try parseIntAfter(sign.rest, ") << ", 'u'));
-    return .{ .nib_mask = nib.mask, .hi_shl = hi_shl, .mag_mask = mag.mask, .mag_shl = mag_shl, .sign_mask = sign.mask, .sign_shl = sign_shl };
-}
-
-/// Evaluate parsed `dmx_fp4_pair` into two f16 bit patterns for nibbles at shift `sh` of (w0, w1).
-fn evalPair(w0: u32, w1: u32, sh: u5, ps: PairSpec) [2]u16 {
-    const b = ((w0 >> sh) & ps.nib_mask) | (((w1 >> sh) & ps.nib_mask) << ps.hi_shl);
-    const h = ((b & ps.mag_mask) << ps.mag_shl) | ((b & ps.sign_mask) << ps.sign_shl);
-    return .{ @truncate(h), @truncate(h >> 16) };
-}
-
 /// Independent reference: magic-multiply E2M1 pair decode (2^-14 scaled f16 bits).
 fn refPairHalves(b: u32) [2]u16 {
     const mags = ((b & 0x77) *% 0x00200200) & 0x0E000E00;
@@ -150,9 +129,14 @@ fn parseIntAfter(src: []const u8, needle: []const u8, stop_ch: u8) !i32 {
     return try std.fmt.parseInt(i32, src[at..end], 10);
 }
 
+fn parsePlaneToken(tok: []const u8) !u8 {
+    const names = [8][]const u8{ "h04.x", "h15.x", "h26.x", "h37.x", "h04.y", "h15.y", "h26.y", "h37.y" };
+    for (names, 0..) |nm, idx| if (std.mem.eql(u8, tok, nm)) return @intCast(idx);
+    return error.BadMmaLine;
+}
+
 /// Parse single-source hot scale fold, full cold split-scale formula, and verify no kernel duplicates raw `<< 23u`.
 fn parseKernelScale(src: []const u8) !ScaleSpec {
-    // Reject any inline raw exponent shift outside dmx_fast_scale (1) and dmx_scaled_fma split-scale (2).
     if (std.mem.count(u8, src, "<< 23u") != 3) return error.BadScaleLine;
     const fast_body = fnBody(src, "inline float dmx_fast_scale(") catch return error.BadScaleLine;
     const fold_exp = try parseIntAfter(fast_body, "(uint(e) + ", 'u');
@@ -167,7 +151,6 @@ fn parseKernelScale(src: []const u8) !ScaleSpec {
     const bias1 = try parseIntAfter(cold_body, "uint(d1 + ", ')');
     const bias2 = try parseIntAfter(cold_body, "uint(d - d1 + ", ')');
 
-    // Pin shared GEMV hot scaling path across both g4 and g16 kernels.
     const gemv_sc = fnBody(src, "inline void dmx_gemv_scale_acc(") catch return error.BadScaleLine;
     if (try parseIntAfter(gemv_sc, "if (sc <= ", 'u') != max_fast or
         !hasAll(gemv_sc, &.{ "dmx_fast_scale(sc)", "fma(pv[r], sf, acc[r])", "dmx_scaled_fma(pv[r], sc, acc[r])" }))
@@ -183,33 +166,48 @@ fn parseKernelScale(src: []const u8) !ScaleSpec {
     return .{ .max_fast = @intCast(max_fast), .fold_exp = @intCast(fold_exp), .exp_shift = @intCast(exp_shift), .nan_code = @intCast(nan_code), .exp_bias = exp_bias, .div_k = div_k, .bias1 = bias1, .bias2 = bias2 };
 }
 
-/// Parse live register-shuffle MMA lane/fn2 mapping, scale-tile binding, store address, and K-loop guards.
-fn parseMmaShuffle(src: []const u8, max_fast: u8) !MmaShuffle {
-    const sc_body = fnBody(src, "inline void dmx_mma_scale_pair(") catch return error.BadShuffleLine;
-    if ((parseIntAfter(sc_body, "sc.x <= ", 'u') catch return error.BadShuffleLine) != max_fast or
-        (parseIntAfter(sc_body, "sc.y <= ", 'u') catch return error.BadShuffleLine) != max_fast or
+/// Parse live pre-interleaved MMA kernel: zero shuffle, bit-plane step bindings, scale-tile binding, store address.
+fn parseMmaInterleaved(src: []const u8, max_fast: u8) !MmaSpec {
+    const sc_body = fnBody(src, "inline void dmx_mma_scale_pair(") catch return error.BadMmaLine;
+    if ((parseIntAfter(sc_body, "sc.x <= ", 'u') catch return error.BadMmaLine) != max_fast or
+        (parseIntAfter(sc_body, "sc.y <= ", 'u') catch return error.BadMmaLine) != max_fast or
         !hasAll(sc_body, &.{ "acc.x = fma(p.x, dmx_fast_scale(sc.x), acc.x);", "acc.y = fma(p.y, dmx_fast_scale(sc.y), acc.y);", "acc.x = dmx_scaled_fma(p.x, sc.x, acc.x);", "acc.y = dmx_scaled_fma(p.y, sc.y, acc.y);" }))
-        return error.BadShuffleLine;
-    const red4 = fnBody(src, "dmx_red_ns<4u>(") catch return error.BadShuffleLine;
-    const red16 = fnBody(src, "dmx_red_ns<16u>(") catch return error.BadShuffleLine;
+        return error.BadMmaLine;
+    const step_body = fnBody(src, "inline void dmx_mma_step(") catch return error.BadMmaLine;
+    if (!hasAll(step_body, &.{ "xa.thread_elements()[0] = zv.x;", "xa.thread_elements()[1] = zv.y;", "wb.thread_elements()[0] = bfloat(lo);", "wb.thread_elements()[1] = bfloat(hi);", "simdgroup_multiply_accumulate(dot, xa, wb, dot);" }))
+        return error.BadMmaLine;
+    const red4 = fnBody(src, "dmx_red_ns<4u>(") catch return error.BadMmaLine;
+    const red16 = fnBody(src, "dmx_red_ns<16u>(") catch return error.BadMmaLine;
     if (!hasAll(red4, &.{"return dmx_red4(p, stride);"}) or !hasAll(red16, &.{"return dmx_red16(p, stride);"}))
-        return error.BadShuffleLine;
-    const kb = fnBody(src, "void tf_dsv41_dense_mx_m(") catch return error.BadShuffleLine;
-    if (std.mem.indexOf(u8, kb, "simdgroup_barrier") != null) return error.BadShuffleLine;
-    if (!hasAll(kb, &.{ "fm = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);", "fn = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);", "r = tile.y * 8u + fm", "t0 = tile.x * TN;", "base0 = ulong(tile.z * (a.y >> 3u) + t0) * ulong(G);", "* ulong(a.x >> 1u) + fn2;", "threadgroup float2 parts[", "parts[(t * NS + sg) * 32u + lane] = sum[t];", "if (sg < TN && r < a.z)", "Y[ulong(tile.z * a.z + r) * ulong(a.y >> 1u) + ulong(t0 + sg) * 4ul + fn2] = bfloat2(dmx_red_ns<NS>(p, 32u));" })) return error.BadShuffleLine;
-    const kloop = fnBody(kb, "for (uint g = sg; g < G; g += NS)") catch return error.BadShuffleLine;
-    if (std.mem.indexOf(u8, kloop, "threadgroup") != null or std.mem.indexOf(u8, kloop, "barrier") != null) return error.BadShuffleLine;
-    if (!hasAll(kloop, &.{ "base0 + ulong(t) * ulong(G) + ulong(g)", "words[t] = W[bg * 32ul + lane];", "scales[t] = S2[bg * 4ul + fn2];", "word = words[t];", "simd_shuffle(word, l0 + s)", "simd_shuffle(word, l1 + s)", "dmx_fp4_pair(w0, w1, fm_sh)" })) return error.BadShuffleLine;
+        return error.BadMmaLine;
+    const kb = fnBody(src, "void tf_dsv41_dense_mx(") catch return error.BadMmaLine;
+    if (std.mem.indexOf(u8, kb, "simd_shuffle") != null or std.mem.indexOf(u8, kb, "simdgroup_barrier") != null)
+        return error.BadMmaLine;
+    if (!hasAll(kb, &.{ "fm = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);", "fn = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);", "r = tile.y * 8u + fm", "t0 = tile.x * TN;", "base0 = ulong(tile.z * (a.y >> 3u) + t0) * ulong(G);", "* ulong(a.x >> 1u) + fn2;", "threadgroup float2 parts[", "parts[(t * NS + sg) * 32u + lane] = sum[t];", "if (sg < TN && r < a.z)", "Y[ulong(tile.z * a.z + r) * ulong(a.y >> 1u) + ulong(t0 + sg) * 4ul + fn2] = bfloat2(dmx_red_ns<NS>(p, 32u));" }))
+        return error.BadMmaLine;
+    const kloop = fnBody(kb, "for (uint g = sg; g < G; g += NS)") catch return error.BadMmaLine;
+    if (std.mem.indexOf(u8, kloop, "threadgroup") != null or std.mem.indexOf(u8, kloop, "barrier") != null)
+        return error.BadMmaLine;
+    if (!hasAll(kloop, &.{ "base0 + ulong(t) * ulong(G) + ulong(g)", "words[t] = W[bg * 32ul + lane];", "scales[t] = S2[bg * 4ul + fn2];", "dmx_fp4_planes4(words[t], h04, h15, h26, h37);" }))
+        return error.BadMmaLine;
+    var step_idx: [4][2]u8 = undefined;
+    for (0..4) |s| {
+        var hdr_buf: [32]u8 = undefined;
+        const hdr = try std.fmt.bufPrint(&hdr_buf, "dmx_mma_step(dot, z[{d}], ", .{s});
+        if (std.mem.count(u8, kloop, hdr) != 1) return error.BadMmaLine;
+        const at = std.mem.indexOf(u8, kloop, hdr).? + hdr.len;
+        const comma = std.mem.indexOfPos(u8, kloop, at, ", ") orelse return error.BadMmaLine;
+        const close = std.mem.indexOfPos(u8, kloop, comma + 2, ");") orelse return error.BadMmaLine;
+        step_idx[s][0] = try parsePlaneToken(kloop[at..comma]);
+        step_idx[s][1] = try parsePlaneToken(kloop[comma + 2 .. close]);
+    }
     const sc_call = "dmx_mma_scale_pair(sum[t], float2(dot.thread_elements()[0], dot.thread_elements()[1]), scales[";
-    const sc_at = (std.mem.indexOf(u8, kloop, sc_call) orelse return error.BadShuffleLine) + sc_call.len;
-    const sc_end = std.mem.indexOfPos(u8, kloop, sc_at, "]);") orelse return error.BadShuffleLine;
+    const sc_at = (std.mem.indexOf(u8, kloop, sc_call) orelse return error.BadMmaLine) + sc_call.len;
+    const sc_end = std.mem.indexOfPos(u8, kloop, sc_at, "]);") orelse return error.BadMmaLine;
     const sc_tok = kloop[sc_at..sc_end];
-    const scale_tile: ?usize = if (std.mem.eql(u8, sc_tok, "t")) null else std.fmt.parseInt(usize, sc_tok, 10) catch return error.BadShuffleLine;
-    const fn2_shr: u5 = @intCast(parseIntAfter(kb, "fn2 = fn >> ", 'u') catch return error.BadShuffleLine);
-    const fm_shl: u5 = @intCast(parseIntAfter(kb, "fm_sh = fm << ", 'u') catch return error.BadShuffleLine);
-    const l0_shl: u5 = @intCast(parseIntAfter(kb, "l0 = fn << ", 'u') catch return error.BadShuffleLine);
-    const l1_off: usize = @intCast(parseIntAfter(kb, "l1 = l0 + ", 'u') catch return error.BadShuffleLine);
-    return .{ .fn2_shr = fn2_shr, .fm_shl = fm_shl, .l0_shl = l0_shl, .l1_off = l1_off, .scale_tile = scale_tile };
+    const scale_tile: ?usize = if (std.mem.eql(u8, sc_tok, "t")) null else std.fmt.parseInt(usize, sc_tok, 10) catch return error.BadMmaLine;
+    const fn2_shr: u5 = @intCast(parseIntAfter(kb, "fn2 = fn >> ", 'u') catch return error.BadMmaLine);
+    return .{ .fn2_shr = fn2_shr, .step_idx = step_idx, .scale_tile = scale_tile };
 }
 
 fn scaledFmaWith(p: f32, e: u8, acc: f32, spec: ScaleSpec) f32 {
@@ -256,20 +254,6 @@ fn firstPlaneMismatch(pl: Planes) ?u32 {
     return null;
 }
 
-fn firstPairMismatch(ps: PairSpec) ?u32 {
-    for (0..8) |slot| {
-        const sh: u5 = @intCast(slot * 4);
-        for (0..256) |bv| {
-            const w0: u32 = (0xA5A5A5A5 & ~(@as(u32, 0xF) << sh)) | (@as(u32, @intCast(bv & 0xF)) << sh);
-            const w1: u32 = (0x5A5A5A5A & ~(@as(u32, 0xF) << sh)) | (@as(u32, @intCast((bv >> 4) & 0xF)) << sh);
-            const got = evalPair(w0, w1, sh, ps);
-            const want = refPairHalves(@intCast(bv));
-            if (got[0] != want[0] or got[1] != want[1]) return (@as(u32, @intCast(slot)) << 8) | @as(u32, @intCast(bv));
-        }
-    }
-    return null;
-}
-
 fn replaceOnce(a: std.mem.Allocator, src: []const u8, from: []const u8, to: []const u8) ![]u8 {
     const out = try std.mem.replaceOwned(u8, a, src, from, to);
     errdefer a.free(out);
@@ -286,14 +270,14 @@ fn reduceChains(chains: [16]f32, kc: u32) f32 {
     };
 }
 
-pub const EvalCtx = struct { pl: Planes, pair: PairSpec, sc: ScaleSpec, shuf: MmaShuffle };
+pub const EvalCtx = struct { pl: Planes, sc: ScaleSpec, mma: MmaSpec };
 
 pub fn parseEvalCtx(src: []const u8) !EvalCtx {
     const sc = try parseKernelScale(src);
-    return .{ .pl = try parseKernelPlanes(src), .pair = try parseKernelPair(src), .sc = sc, .shuf = try parseMmaShuffle(src, sc.max_fast) };
+    return .{ .pl = try parseKernelPlanes(src), .sc = sc, .mma = try parseMmaInterleaved(src, sc.max_fast) };
 }
 
-/// Bundled STRIPE8 host evaluation view for GEMV and register-shuffle MMA parity checks.
+/// Dual-layout host evaluator for STRIPE8 GEMV (`[0..w)`) and interleaved MMA (`[w..2w)`) sharing `[2w..)` scales.
 pub const EvalView = struct {
     x_bf16: []const u16,
     packed_buf: []const u8,
@@ -309,18 +293,17 @@ pub const EvalView = struct {
         const g_cnt = v.k / 32;
         const n_tiles = v.n / 8;
         const w_bytes = @as(usize, v.groups) * v.n * v.k / 2;
-        const w_buf = v.packed_buf[0..w_bytes];
-        const s_buf = v.packed_buf[w_bytes..];
+        const w_stripe = v.packed_buf[0..w_bytes];
+        const w_inter = v.packed_buf[w_bytes .. 2 * w_bytes];
+        const s_buf = v.packed_buf[2 * w_bytes ..];
         const t_in_g = col / 8;
         const t8 = gz * n_tiles + t_in_g;
         const sub = col % 8;
         const fn_col = sub & ~@as(usize, 1);
         const is_hi = (sub & 1) != 0;
-        const fn2 = fn_col >> v.ctx.shuf.fn2_shr;
-        const l0 = fn_col << v.ctx.shuf.l0_shl;
-        const l1 = l0 + v.ctx.shuf.l1_off;
+        const fn2 = fn_col >> v.ctx.mma.fn2_shr;
         const tn: usize = if (v.kc == 4) 4 else if (@as(u64, v.n) * v.groups < 1024) 1 else 2;
-        const sc_t8 = gz * n_tiles + (if (v.ctx.shuf.scale_tile) |st| (t_in_g - (t_in_g % tn)) + st else t_in_g);
+        const sc_t8 = gz * n_tiles + (if (v.ctx.mma.scale_tile) |st| (t_in_g - (t_in_g % tn)) + st else t_in_g);
         var chains: [16]f32 = @splat(0.0);
         for (0..v.kc) |c| {
             var acc: f32 = 0.0;
@@ -330,19 +313,22 @@ pub const EvalView = struct {
                 var p: f32 = 0.0;
                 if (v.use_mma) {
                     const bg32 = (t8 * g_cnt + g) * 32;
+                    // Replay DSpark 8x8 MMA lane coords: lane (fm, fn_col) holds word for (k=8*s+fm, fn_col+{0,1}).
                     for (0..4) |s| {
-                        const w0 = std.mem.readInt(u32, w_buf[(bg32 + ((l0 + s) & 31)) * 4 ..][0..4], .little);
-                        const w1 = std.mem.readInt(u32, w_buf[(bg32 + ((l1 + s) & 31)) * 4 ..][0..4], .little);
+                        const plane_i = v.ctx.mma.step_idx[s][@intFromBool(is_hi)];
                         for (0..8) |fm| {
-                            const sh: u5 = @intCast((fm << v.ctx.shuf.fm_shl) & 31);
-                            const w_f32: f32 = @floatCast(@as(f16, @bitCast(evalPair(w0, w1, sh, v.ctx.pair)[@intFromBool(is_hi)])));
+                            // Invert fm=((lane>>2)&4)|((lane>>1)&3), fn=((lane>>1)&4)|((lane&1)<<1).
+                            const lane = ((fm & 4) << 2) | ((fn_col & 4) << 1) | ((fm & 3) << 1) | ((fn_col >> 1) & 1);
+                            const word = std.mem.readInt(u32, w_inter[(bg32 + lane) * 4 ..][0..4], .little);
+                            const hs = evalPlanes(word, v.ctx.pl);
+                            const w_f32: f32 = @floatCast(@as(f16, @bitCast(hs[plane_i])));
                             p = @mulAdd(f32, bf16Widen(v.x_bf16[(gz * v.rows + r) * v.k + g * 32 + s * 8 + fm]), bf16Widen(bf16Round(w_f32)), p);
                         }
                     }
                     acc = scaledFmaWith(p, s_buf[(sc_t8 * g_cnt + g) * 8 + ((fn2 * 2 + @intFromBool(is_hi)) & 7)], acc, v.ctx.sc);
                 } else {
                     for (0..4) |u| {
-                        const hs = evalPlanes(std.mem.readInt(u32, w_buf[blk * 16 + u * 4 ..][0..4], .little), v.ctx.pl);
+                        const hs = evalPlanes(std.mem.readInt(u32, w_stripe[blk * 16 + u * 4 ..][0..4], .little), v.ctx.pl);
                         for (0..8) |j| {
                             const w_f32: f32 = @floatCast(@as(f16, @bitCast(hs[j])));
                             p = @mulAdd(f32, bf16Widen(v.x_bf16[(gz * v.rows + r) * v.k + g * 32 + u * 8 + j]), w_f32, p);
@@ -356,13 +342,13 @@ pub const EvalView = struct {
         return bf16Round(reduceChains(chains, v.kc));
     }
 
-    fn run(v: EvalView, out_bf16: []u16) void {
+    pub fn run(v: EvalView, out_bf16: []u16) void {
         for (0..v.groups) |gz| for (0..v.rows) |r| for (0..v.n) |col| {
             out_bf16[(gz * v.rows + r) * v.n + col] = v.elem(gz, r, col);
         };
     }
 
-    /// Replay tf_dsv41_dense_mx_m per-lane S2 reads, scale-tile binding, and Y pair stores with write counts.
+    /// Replay tf_dsv41_dense_mx per-lane S2 reads, scale-tile binding, and Y pair stores with write counts.
     fn replayMmaStore(v: EvalView, out_bf16: []u16, pair_writes: []u32) void {
         @memset(out_bf16, 0xFFFF);
         @memset(pair_writes, 0);
@@ -374,7 +360,7 @@ pub const EvalView = struct {
             const fn_col = ((lane >> 1) & 4) | ((lane & 1) << 1);
             const r = ty * 8 + fm;
             if (r >= v.rows) continue;
-            const fn2 = fn_col >> v.ctx.shuf.fn2_shr;
+            const fn2 = fn_col >> v.ctx.mma.fn2_shr;
             const t_tile = tx * tn + sg;
             const pair_idx = (tz * v.rows + r) * (v.n / 2) + t_tile * 4 + fn2;
             if (pair_idx < pair_writes.len) {
@@ -386,26 +372,26 @@ pub const EvalView = struct {
     }
 };
 
-test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, and live mutation controls" {
+test "dense_mxfp4 source: register-only E2M1, zero-shuffle interleaved MMA, and live mutation controls" {
     const a = std.testing.allocator;
     const src = sources.dsv41.dense_mxfp4;
-    for ([_][]const u8{ "0x00200200u", "0x01001000u", "16384.0h", "dmx_stage8", "simdgroup_barrier" }) |banned|
+    for ([_][]const u8{ "0x00200200u", "0x01001000u", "16384.0h", "dmx_stage8", "simdgroup_barrier", "dmx_fp4_pair", "tf_dsv41_dense_mx_m" }) |banned|
         try std.testing.expect(std.mem.indexOf(u8, src, banned) == null);
     try std.testing.expect(std.mem.indexOf(u8, src, "#pragma clang fp contract(off)") != null);
 
     const ctx = try parseEvalCtx(src);
     try std.testing.expectEqual(@as(?u32, null), firstPlaneMismatch(ctx.pl));
-    try std.testing.expectEqual(@as(?u32, null), firstPairMismatch(ctx.pair));
     try std.testing.expectEqual(@as(?u16, null), firstScaleMismatch(ctx.pl, ctx.sc));
 
-    // Distinct consecutive column weights and scales via real packRaw prove GEMV == register-shuffle MMA.
+    // Distinct consecutive column weights and scales via real packRaw prove STRIPE8 GEMV == interleaved MMA.
     var wc: [32 * 32]u8 = @splat(0);
     var ws: [1]u8 = .{127};
     const col_fp8 = [_]u8{ 0x38, 0x40, 0x48, 0x50, 0x3c, 0x44, 0x4c, 0x54 };
     for (0..32) |col| wc[col * 32] = col_fp8[(col + col / 8) % col_fp8.len];
-    var packed_32: [32 * 17]u8 = undefined;
+    var packed_32: [32 * 33]u8 = undefined;
     try dmx.packRaw(a, &wc, &ws, 32, 32, &packed_32);
-    try std.testing.expect(packed_32[32 * 16] != packed_32[32 * 16 + 1] and packed_32[32 * 16] != packed_32[32 * 16 + 8]);
+    const sc_off = 32 * 32;
+    try std.testing.expect(packed_32[sc_off] != packed_32[sc_off + 1] and packed_32[sc_off] != packed_32[sc_off + 8]);
     var x_ones: [32]u16 = @splat(bf16Round(1.0));
     var got_gemv: [32]u16 = undefined;
     var got_mma: [32]u16 = undefined;
@@ -425,27 +411,25 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, and live mut
     defer a.free(m2b);
     try std.testing.expectError(error.BadScaleLine, parseKernelScale(m2b));
 
-    // Live-shader MMA shuffle offset and dmx_fp4_pair shift mutations must break parity / unpack checks.
-    const m3 = try replaceOnce(a, src, "l1 = l0 + 4u", "l1 = l0 + 0u");
+    // Live-shader MMA plane-swap mutation must break GEMV == interleaved MMA parity.
+    const m3 = try replaceOnce(a, src, "dmx_mma_step(dot, z[0], h04.x, h15.x);", "dmx_mma_step(dot, z[0], h15.x, h04.x);");
     defer a.free(m3);
-    v32.ctx.shuf = try parseMmaShuffle(m3, ctx.sc.max_fast);
+    v32.ctx.mma = try parseMmaInterleaved(m3, ctx.sc.max_fast);
     var bad_mma: [32]u16 = undefined;
     v32.run(&bad_mma);
     try std.testing.expect(!std.mem.eql(u16, &got_gemv, &bad_mma));
-    const m5 = try replaceOnce(a, src, "(b & 0x00070007u) << 9u", "(b & 0x00070007u) << 8u");
-    defer a.free(m5);
-    try std.testing.expect(firstPairMismatch(try parseKernelPair(m5)) != null);
 
-    // Live-shader parser-rejecting mutations (scale swap, K-loop TGSM, dropped S2 fn2, tile-0 word) must fail.
+    // Live-shader parser-rejecting mutations (scale swap, K-loop shuffle/TGSM, dropped S2 fn2, tile-0 word) must fail.
     for ([_][2][]const u8{
         .{ "dmx_fast_scale(sc.x)", "dmx_fast_scale(sc.y)" },
         .{ "bfloat2 z[4];", "threadgroup bfloat tmp[8]; bfloat2 z[4];" },
+        .{ "words[t] = W[bg * 32ul + lane];", "words[t] = simd_shuffle(W[bg * 32ul + lane], lane);" },
         .{ "S2[bg * 4ul + fn2]", "S2[bg * 4ul]" },
-        .{ "word = words[t];", "word = words[0];" },
+        .{ "dmx_fp4_planes4(words[t],", "dmx_fp4_planes4(words[0]," },
     }) |pair| {
         const mut = try replaceOnce(a, src, pair[0], pair[1]);
         defer a.free(mut);
-        try std.testing.expectError(error.BadShuffleLine, parseMmaShuffle(mut, ctx.sc.max_fast));
+        try std.testing.expectError(error.BadMmaLine, parseMmaInterleaved(mut, ctx.sc.max_fast));
     }
 
     // K=N=32, r=3, X=e0, W[:,0]=+1 with distinct stripe scales 127/128/129/130 -> 1/2/4/8 and 1 write/pair.
@@ -455,29 +439,31 @@ test "dense_mxfp4 source: register-only E2M1, zero K-loop TGSM MMA, and live mut
         raw_w[col * 16] = 0x02;
         raw_s[col] = @intCast(127 + col / 8);
     }
-    var stripe_buf: [32 * 17]u8 = undefined;
-    dmx.packStripe8(.{ .w = &raw_w, .s = &raw_s }, &stripe_buf, 32, 32);
+    var dual_buf: [32 * 33]u8 = undefined;
+    dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
+    // Verify shared [N/8, G, 8] scale buffer matches STRIPE8 scale order byte-for-byte (no duplicate scale buffer).
+    for (0..4) |tile| for (0..8) |sub| try std.testing.expectEqual(raw_s[tile * 8 + sub], dual_buf[32 * 32 + tile * 8 + sub]);
     var x_e0: [3 * 32]u16 = @splat(0);
     for (0..3) |r| x_e0[r * 32] = bf16Round(1.0);
     var store_out: [3 * 32]u16 = undefined;
     var pair_writes: [3 * 16]u32 = undefined;
-    var vm: EvalView = .{ .x_bf16 = &x_e0, .packed_buf = &stripe_buf, .rows = 3, .k = 32, .n = 32, .groups = 1, .kc = 4, .use_mma = true, .ctx = ctx };
+    var vm: EvalView = .{ .x_bf16 = &x_e0, .packed_buf = &dual_buf, .rows = 3, .k = 32, .n = 32, .groups = 1, .kc = 4, .use_mma = true, .ctx = ctx };
     vm.replayMmaStore(&store_out, &pair_writes);
     for (pair_writes) |w| try std.testing.expectEqual(@as(u32, 1), w);
     const want_stripes = [4]u16{ bf16Round(1.0), bf16Round(2.0), bf16Round(4.0), bf16Round(8.0) };
     for (0..3) |r| for (0..4) |st| try std.testing.expectEqual(want_stripes[st], store_out[r * 32 + st * 8]);
 
-    // QA P3 negative control 1: scales[t] -> scales[0] collapses stripe leaders to 1/1/1/1.
+    // Negative control 1: scales[t] -> scales[0] collapses stripe leaders to 1/1/1/1.
     const m8 = try replaceOnce(a, src, "scales[t]);", "scales[0]);");
     defer a.free(m8);
-    vm.ctx.shuf = try parseMmaShuffle(m8, ctx.sc.max_fast);
+    vm.ctx.mma = try parseMmaInterleaved(m8, ctx.sc.max_fast);
     vm.replayMmaStore(&store_out, &pair_writes);
     for (0..3) |r| for (0..4) |st| try std.testing.expectEqual(bf16Round(1.0), store_out[r * 32 + st * 8]);
 
-    // QA P3 negative control 2: fn2 = fn >> 1u -> fn >> 2u double-writes 24 pairs and skips 24 pairs.
+    // Negative control 2: fn2 = fn >> 1u -> fn >> 2u double-writes 24 pairs and skips 24 pairs.
     const m9 = try replaceOnce(a, src, "fn2 = fn >> 1u", "fn2 = fn >> 2u");
     defer a.free(m9);
-    vm.ctx.shuf = try parseMmaShuffle(m9, ctx.sc.max_fast);
+    vm.ctx.mma = try parseMmaInterleaved(m9, ctx.sc.max_fast);
     vm.replayMmaStore(&store_out, &pair_writes);
     try std.testing.expectEqual(@as(usize, 24), std.mem.count(u32, &pair_writes, &.{0}));
     try std.testing.expectEqual(@as(usize, 24), std.mem.count(u32, &pair_writes, &.{2}));
@@ -516,11 +502,10 @@ test "dense_mxfp4 unpack: all 256 byte pairs, signed zeros, E8M0 0..255, and fau
     bad_cap.max_fast = 241;
     try std.testing.expect(firstScaleMismatch(pl, bad_cap) != null);
     try std.testing.expectError(error.BadUnpackLine, parseKernelPlanes("inline void dmx_fp4_planes4(uint w) {}"));
-    try std.testing.expectError(error.BadUnpackLine, parseKernelPair("inline half2 dmx_fp4_pair(uint w0, uint w1, uint sh) {}"));
     try std.testing.expectError(error.BadScaleLine, parseKernelScale("inline float dmx_scaled_fma() {}"));
 }
 
-test "dense_mxfp4 STRIPE8 pack and dot-product parity across KCs, groups, and tail group counts" {
+test "dense_mxfp4 dual-layout pack and dot-product parity across KCs, groups, and tail group counts" {
     const a = std.testing.allocator;
     const ctx = try parseEvalCtx(sources.dsv41.dense_mxfp4);
     const cases = [_]struct { k: u32, n: u32, groups: u32, kc: u32 }{
@@ -581,12 +566,24 @@ test "dense_mxfp4 STRIPE8 pack and dot-product parity across KCs, groups, and ta
                     try std.testing.expectEqual(bf16Widen(want), bf16Widen(got));
             };
         }
+        // Corrupt shared scales, STRIPE8 codes, and interleaved codes independently to prove every slice matters.
+        const w_bytes = @as(usize, total_n) * tc.k / 2;
         var ev_full: EvalView = .{ .x_bf16 = x, .packed_buf = packed_bytes, .rows = rows, .k = tc.k, .n = tc.n, .groups = tc.groups, .kc = tc.kc, .use_mma = false, .ctx = ctx };
         packed_bytes[packed_bytes.len - 1] ^= 0x04;
         ev_full.run(gemv_out);
         try std.testing.expect(!std.mem.eql(u16, gemv_out, ref_out));
+        ev_full.use_mma = true;
+        ev_full.run(mma_out);
+        try std.testing.expect(!std.mem.eql(u16, mma_out, ref_out));
         packed_bytes[packed_bytes.len - 1] ^= 0x04;
-        packed_bytes[@as(usize, total_n) * tc.k / 2 - 1] ^= 0x07;
+
+        packed_bytes[w_bytes - 1] ^= 0x07;
+        ev_full.use_mma = false;
+        ev_full.run(gemv_out);
+        try std.testing.expect(!std.mem.eql(u16, gemv_out, ref_out));
+        packed_bytes[w_bytes - 1] ^= 0x07;
+
+        packed_bytes[2 * w_bytes - 1] ^= 0x07;
         ev_full.use_mma = true;
         ev_full.run(mma_out);
         try std.testing.expect(!std.mem.eql(u16, mma_out, ref_out));

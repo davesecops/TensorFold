@@ -1,4 +1,4 @@
-//! Wave 4 default Apple9 h5 MCG routed MoE lane: 0-alloca scalar-SSA r1..r4 + neighbor-shuffle + presorted combpost.
+//! Wave 4.1 default Apple9 h5 MCG routed MoE lane: K-major Arm B-mcg + rotate_gu + 128T swiglu + presorted combpost.
 const std = @import("std");
 const mtl = @import("metal");
 const x3 = @import("exl3_proj").exl3_projection;
@@ -203,7 +203,7 @@ pub fn hybridFinish(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e
     e.setPipeline(a9.swiglu_prerotate);
     bind(e, &.{ hp.gu_sums_gate, hp.gu_sums_up, asRef(wts), pk, t.gate, t.down, hp.scratch });
     e.setValue(xe.A9H5SwigluArgs{ .k = expert_width, .slots = hp.slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
-    e.dispatchGroups(.{ .width = expert_width / 128, .height = hp.slots }, .{ .width = 32 });
+    e.dispatchGroups(.{ .width = (expert_width / 128 + 3) / 4, .height = hp.slots }, .{ .width = 128 });
     e.barrier();
     const a_dn = fastArgs(expert_width, hidden, hp.slots, t.count);
     if (hp.direct) {

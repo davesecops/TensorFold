@@ -1,4 +1,4 @@
-// DeepSeek-V4.1 native MXFP4 decode: register-only E2M1, r<=2 STRIPE8 GEMV, and zero-K-TGSM register-shuffle MMA.
+// DeepSeek-V4.1 native MXFP4 decode: register-only E2M1, r<=2 STRIPE8 GEMV, and r>=3 interleaved MMA.
 #include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
@@ -16,10 +16,15 @@ inline void dmx_fp4_planes4(uint w, thread half2& a, thread half2& b, thread hal
   d = as_type<half2>(odd  & 0xff00ff00u);
 }
 
-// Two E2M1 nibbles at shift `sh` of (w0, w1) as a half2 scaled by 2^-14 (zero IMUL, preserves -0.0).
-__attribute__((always_inline)) inline half2 dmx_fp4_pair(uint w0, uint w1, uint sh) {
-  const uint b = ((w0 >> sh) & 0xFu) | (((w1 >> sh) & 0xFu) << 16u);
-  return as_type<half2>(((b & 0x00070007u) << 9u) | ((b & 0x00080008u) << 12u));
+// One 8x8 MMA step pairing two BF16 activations with two 2^-14-scaled E2M1 weights.
+__attribute__((always_inline)) inline void dmx_mma_step(
+    thread simdgroup_matrix<float, 8, 8>& dot, bfloat2 zv, half lo, half hi) {
+  simdgroup_matrix<bfloat, 8, 8> xa, wb;
+  xa.thread_elements()[0] = zv.x;
+  xa.thread_elements()[1] = zv.y;
+  wb.thread_elements()[0] = bfloat(lo);
+  wb.thread_elements()[1] = bfloat(hi);
+  simdgroup_multiply_accumulate(dot, xa, wb, dot);
 }
 
 // Fast-path E8M0 scale with 2^14 E2M1 offset folded into FP32 exponent (exact for e <= 240).
@@ -226,16 +231,16 @@ template <uint RP, uint NT>
   }
 }
 
-// Zero-K-TGSM register-shuffle STRIPE8 MMA with NS/TN geometry and exact base KC=4/16 reduction order.
+// Pre-interleaved DSpark-fragment MMA (zero shuffle, zero IMUL) sharing [N/8, G, 8] scales with STRIPE8 GEMV.
 template <uint NS, uint TN>
-[[kernel, max_total_threads_per_threadgroup(32u * NS)]] void tf_dsv41_dense_mx_m(
+[[kernel, max_total_threads_per_threadgroup(32u * NS)]] void tf_dsv41_dense_mx(
     const device bfloat2* X [[buffer(0)]], const device uint* W [[buffer(1)]],
     const device uchar2* S2 [[buffer(2)]], device bfloat2* Y [[buffer(3)]],
     constant uint4& a [[buffer(4)]], uint3 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint fm = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
   const uint fn = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
-  const uint fn2 = fn >> 1u, fm_sh = fm << 2u, l0 = fn << 2u, l1 = l0 + 4u;
+  const uint fn2 = fn >> 1u;
   const uint r = tile.y * 8u + fm, G = a.x >> 5u, t0 = tile.x * TN;
   const ulong base0 = ulong(tile.z * (a.y >> 3u) + t0) * ulong(G);
   const device bfloat2* x = X + ulong(tile.z * a.z + min(r, a.z - 1u)) * ulong(a.x >> 1u) + fn2;
@@ -243,7 +248,7 @@ template <uint NS, uint TN>
   DMX_UNROLL for (uint t = 0u; t < TN; ++t) sum[t] = float2(0.0f);
   for (uint g = sg; g < G; g += NS) {
     bfloat2 z[4];
-    DMX_UNROLL for (uint s = 0u; s < 4u; ++s) z[s] = x[ulong(g) * 16ul + 4ul * s];
+    DMX_UNROLL for (uint i = 0u; i < 4u; ++i) z[i] = x[ulong(g) * 16ul + 4ul * i];
     uint words[TN];
     uchar2 scales[TN];
     DMX_UNROLL for (uint t = 0u; t < TN; ++t) {
@@ -252,19 +257,13 @@ template <uint NS, uint TN>
       scales[t] = S2[bg * 4ul + fn2];
     }
     DMX_UNROLL for (uint t = 0u; t < TN; ++t) {
-      const uint word = words[t];
+      half2 h04, h15, h26, h37;
+      dmx_fp4_planes4(words[t], h04, h15, h26, h37);
       simdgroup_matrix<float, 8, 8> dot(0.0f);
-      DMX_UNROLL for (uint s = 0u; s < 4u; ++s) {
-        const uint w0 = simd_shuffle(word, l0 + s);
-        const uint w1 = simd_shuffle(word, l1 + s);
-        const bfloat2 bv = bfloat2(dmx_fp4_pair(w0, w1, fm_sh));
-        simdgroup_matrix<bfloat, 8, 8> xa, wb;
-        xa.thread_elements()[0] = z[s].x;
-        xa.thread_elements()[1] = z[s].y;
-        wb.thread_elements()[0] = bv.x;
-        wb.thread_elements()[1] = bv.y;
-        simdgroup_multiply_accumulate(dot, xa, wb, dot);
-      }
+      dmx_mma_step(dot, z[0], h04.x, h15.x);
+      dmx_mma_step(dot, z[1], h26.x, h37.x);
+      dmx_mma_step(dot, z[2], h04.y, h15.y);
+      dmx_mma_step(dot, z[3], h26.y, h37.y);
       dmx_mma_scale_pair(sum[t], float2(dot.thread_elements()[0], dot.thread_elements()[1]), scales[t]);
     }
   }
@@ -283,6 +282,6 @@ DMX_K("tf_dsv41_dense_mx_g16_c8_r1", tf_dsv41_dense_mx_g16<1, 1>)
 DMX_K("tf_dsv41_dense_mx_g16_c8_r2", tf_dsv41_dense_mx_g16<2, 1>)
 DMX_K("tf_dsv41_dense_mx_g16_c16_r1", tf_dsv41_dense_mx_g16<1, 2>)
 DMX_K("tf_dsv41_dense_mx_g16_c16_r2", tf_dsv41_dense_mx_g16<2, 2>)
-DMX_K("tf_dsv41_dense_mx_m4_c32", tf_dsv41_dense_mx_m<4, 4>)
-DMX_K("tf_dsv41_dense_mx_m16_c8", tf_dsv41_dense_mx_m<16, 1>)
-DMX_K("tf_dsv41_dense_mx_m16_c16", tf_dsv41_dense_mx_m<16, 2>)
+DMX_K("tf_dsv41_dense_mx4_4", tf_dsv41_dense_mx<4, 4>)
+DMX_K("tf_dsv41_dense_mx16_1", tf_dsv41_dense_mx<16, 1>)
+DMX_K("tf_dsv41_dense_mx16_2", tf_dsv41_dense_mx<16, 2>)

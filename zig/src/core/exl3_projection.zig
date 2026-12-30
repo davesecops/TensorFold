@@ -41,13 +41,11 @@ pub const Matrix = struct {
         try shape(m.k, m.n);
         if (m.width.halves < 2 or m.width.halves > 16 or
             (m.width.isHalf() and ((m.codebook != .mul1 and m.codebook != .mcg) or m.width.halves > 7))) return error.UnsupportedExl3Width;
-        const tb = m.tileBytes();
-        const ns = m.nStride();
-        const ks = try m.kStride();
-        if (ns < tb or ns % 2 != 0 or ks < tb or ks % 2 != 0) return error.InvalidExl3Stride;
-        const k_major = if (std.math.mul(usize, m.n / 16, ns)) |rb| ks >= rb else |_| false;
-        const n_major = if (std.math.mul(usize, m.k / 16, ks)) |cb| ns >= cb else |_| false;
-        if (!k_major and !n_major) return error.InvalidExl3Stride;
+        const row_bytes = try std.math.mul(usize, m.n / 16, m.nStride());
+        const k_stride = if (m.tile_k_stride == 0) row_bytes else m.tile_k_stride;
+        if (m.nStride() < m.tileBytes() or m.nStride() % 2 != 0 or
+            k_stride < row_bytes or k_stride % 2 != 0)
+            return error.InvalidExl3Stride;
     }
 
     pub fn tileBytes(m: Matrix) usize {

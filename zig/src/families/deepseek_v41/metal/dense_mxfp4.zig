@@ -1,4 +1,4 @@
-//! Per-layer MXFP4 decode views (STRIPE8 coalesced layout, bit-plane E2M1 GEMV/MMA). Release projections stay valid.
+//! Per-layer dual-layout MXFP4 decode views (STRIPE8 GEMV + interleaved MMA, shared scales). Release views stay valid.
 const std = @import("std");
 const mtl = @import("metal");
 const weights = @import("weights.zig");
@@ -14,9 +14,9 @@ pub const Kernel = enum(u8) {
     g16_c8_r2,
     g16_c16_r1,
     g16_c16_r2,
-    m4_c32,
-    m16_c8,
-    m16_c16,
+    mx4_4,
+    mx16_1,
+    mx16_2,
 
     pub fn symbol(k: Kernel) [:0]const u8 {
         return switch (k) {
@@ -26,9 +26,16 @@ pub const Kernel = enum(u8) {
             .g16_c8_r2 => "tf_dsv41_dense_mx_g16_c8_r2",
             .g16_c16_r1 => "tf_dsv41_dense_mx_g16_c16_r1",
             .g16_c16_r2 => "tf_dsv41_dense_mx_g16_c16_r2",
-            .m4_c32 => "tf_dsv41_dense_mx_m4_c32",
-            .m16_c8 => "tf_dsv41_dense_mx_m16_c8",
-            .m16_c16 => "tf_dsv41_dense_mx_m16_c16",
+            .mx4_4 => "tf_dsv41_dense_mx4_4",
+            .mx16_1 => "tf_dsv41_dense_mx16_1",
+            .mx16_2 => "tf_dsv41_dense_mx16_2",
+        };
+    }
+
+    pub fn isMma(k: Kernel) bool {
+        return switch (k) {
+            .mx4_4, .mx16_1, .mx16_2 => true,
+            else => false,
         };
     }
 };
@@ -44,7 +51,7 @@ pub const Dispatch = struct {
     threads: u32,
 };
 
-/// Select exact base KC (4 if K < 2048 else 16): GEMV for 1..2 16B-aligned rows, register-shuffle MMA otherwise.
+/// Select exact base KC (4 if K < 2048 else 16): STRIPE8 GEMV for 1..2 16B-aligned rows, interleaved MMA otherwise.
 pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Dispatch {
     if (groups == 0 or groups > 65535 or rows == 0 or rows > 16 or n == 0 or n % 32 != 0 or k == 0 or k % 32 != 0)
         return error.BadDenseMxShape;
@@ -65,12 +72,12 @@ pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Di
     }
     const grid_y = (rows + 7) / 8;
     if (kc == 4) {
-        return .{ .kernel = .m4_c32, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = 128 };
+        return .{ .kernel = .mx4_4, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = 128 };
     }
     if (total_n < 1024) {
-        return .{ .kernel = .m16_c8, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
+        return .{ .kernel = .mx16_1, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
     }
-    return .{ .kernel = .m16_c16, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
+    return .{ .kernel = .mx16_2, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
 }
 
 pub fn PipelinesOf(comptime M: type) type {
@@ -99,17 +106,18 @@ pub fn PipelinesOf(comptime M: type) type {
             for (p.pipes) |pipe| pipe.deinit();
         }
 
-        /// For grouped wo_a the scales start after *all* groups' codes.
+        /// Dual view: [0..count/2) STRIPE8 codes, [count/2..count) interleaved codes, [count..+count/32) shared scales.
         pub fn encode(p: @This(), e: M.ComputeEncoder, x: BufRef, view: BufRef, y: BufRef, rows: u32, k: u32, n: u32, groups: u32) !void {
             const plan = try planDispatch(rows, k, n, groups, (x.off % 16) == 0);
             const count = try std.math.mul(u32, try std.math.mul(u32, k, n), groups);
+            const w_bytes: usize = @as(usize, count) / 2;
             try shape.span(x.off, x.buf.length(), @as(usize, groups) * rows * k * 2, 4);
-            try shape.span(view.off, view.buf.length(), @as(usize, count / 32) * 17, 16);
+            try shape.span(view.off, view.buf.length(), @as(usize, count / 32) * 33, 16);
             try shape.span(y.off, y.buf.length(), @as(usize, groups) * rows * n * 2, 4);
             e.setPipeline(p.pipes[@backingInt(plan.kernel)]);
             e.setBuffer(x.buf, x.off, 0);
-            e.setBuffer(view.buf, view.off, 1);
-            e.setBuffer(view.buf, view.off + count / 2, 2);
+            e.setBuffer(view.buf, view.off + if (plan.kernel.isMma()) w_bytes else 0, 1);
+            e.setBuffer(view.buf, view.off + 2 * w_bytes, 2);
             e.setBuffer(y.buf, y.off, 3);
             e.setValue([4]u32{ k, n, rows, 0 }, 4);
             e.dispatchGroups(M.Size.of(plan.grid_x, plan.grid_y, plan.grid_z), M.Size.of(plan.threads, 1, 1));
@@ -122,35 +130,33 @@ pub const Pipelines = PipelinesOf(mtl);
 pub fn bytes(k: u32, n: u32) !usize {
     if (n == 0 or n % 32 != 0 or k == 0 or k % 32 != 0) return error.BadDenseMxShape;
     const count = try std.math.mul(u32, n, k);
-    return @as(usize, count / 32) * 17;
+    return @as(usize, count / 32) * 33;
 }
 
-/// Transpose row-major 1x32 MXFP4 pairs into STRIPE8 blocks: [N/8, G, 8] uint4 codes then [N/8, G, 8] E8M0 scales.
-pub fn packStripe8(pair: named.QuantPair, dst: []u8, n: usize, k: usize) void {
+/// Transpose row-major 1x32 MXFP4 codes into STRIPE8 blocks: [N/8, G, 8] uint4 codes (16B each).
+pub fn packStripe8Codes(w_src: []const u8, dst_w: []u8, n: usize, k: usize) void {
     std.debug.assert(n > 0 and n % 8 == 0 and k > 0 and k % 32 == 0);
-    std.debug.assert(pair.w.len == n * k / 2 and pair.s.len == n * k / 32 and dst.len >= pair.w.len + pair.s.len);
+    std.debug.assert(w_src.len == n * k / 2 and dst_w.len >= w_src.len);
     const Job = struct {
-        pair: named.QuantPair,
+        src: []const u8,
         dst: []u8,
         groups: usize,
 
         fn run(j: @This(), start: usize, end: usize) void {
-            const w_len = j.pair.w.len;
             for (start..end) |tile| {
                 const col0 = tile * 8;
                 for (0..j.groups) |g| {
                     const blk = (tile * j.groups + g) * 8;
                     for (0..8) |sub| {
                         const src_blk = (col0 + sub) * j.groups + g;
-                        @memcpy(j.dst[(blk + sub) * 16 ..][0..16], j.pair.w[src_blk * 16 ..][0..16]);
-                        j.dst[w_len + blk + sub] = j.pair.s[src_blk];
+                        @memcpy(j.dst[(blk + sub) * 16 ..][0..16], j.src[src_blk * 16 ..][0..16]);
                     }
                 }
             }
         }
     };
     const tiles = n / 8;
-    const job: Job = .{ .pair = pair, .dst = dst, .groups = k / 32 };
+    const job: Job = .{ .src = w_src, .dst = dst_w, .groups = k / 32 };
     const workers = @min(tiles, 16);
     var threads: [16]?std.Thread = @splat(null);
     for (1..workers) |i| threads[i] = std.Thread.spawn(.{}, Job.run, .{ job, tiles * i / workers, tiles * (i + 1) / workers }) catch null;
@@ -158,7 +164,17 @@ pub fn packStripe8(pair: named.QuantPair, dst: []u8, n: usize, k: usize) void {
     for (1..workers) |i| if (threads[i]) |t| t.join() else job.run(tiles * i / workers, tiles * (i + 1) / workers);
 }
 
-/// Validate and requantize raw FP8 block slices into STRIPE8 MXFP4 decode storage.
+/// Pack dual-layout decode view: STRIPE8 codes, tq.interleave codes, and one shared [N/8, G, 8] E8M0 scale buffer.
+pub fn packDual(pair: named.QuantPair, dst: []u8, n: usize, k: usize) void {
+    std.debug.assert(n > 0 and n % 8 == 0 and k > 0 and k % 32 == 0);
+    const w_len = n * k / 2;
+    const s_len = n * k / 32;
+    std.debug.assert(pair.w.len == w_len and pair.s.len == s_len and dst.len >= 2 * w_len + s_len);
+    packStripe8Codes(pair.w, dst[0..w_len], n, k);
+    tq.interleave(pair, dst[w_len .. 2 * w_len + s_len], n, k);
+}
+
+/// Validate and requantize raw FP8 block slices into dual-layout MXFP4 decode storage.
 pub fn packRaw(a: std.mem.Allocator, codes: []const u8, scales: []const u8, k: u32, n: u32, dst: []u8) !void {
     const size = try bytes(k, n);
     if (dst.len != size) return error.BadDenseMxSize;
@@ -178,10 +194,10 @@ pub fn packRaw(a: std.mem.Allocator, codes: []const u8, scales: []const u8, k: u
     const pair = try named.quantFp8BlockToMxfp4(a, codes, scales, n, k);
     defer a.free(pair.w);
     defer a.free(pair.s);
-    packStripe8(pair, dst, n, k);
+    packDual(pair, dst, n, k);
 }
 
-/// Requantize one FP8 block matrix at a time into STRIPE8 decode storage.
+/// Requantize one FP8 block matrix at a time into dual-layout decode storage.
 pub fn pack(a: std.mem.Allocator, w: weights.Fp8, dst: []u8) !void {
     const size = try bytes(w.k, w.n);
     if (dst.len != size) return error.BadDenseMxSize;

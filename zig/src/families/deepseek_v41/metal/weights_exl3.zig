@@ -18,7 +18,7 @@ pub const Descriptor = x3.ExpertDescriptor;
 const align_x3: u32 = 2;
 
 /// A group queued in the arena or a mapped shard: its tensors, K x N, width in half-bits, codebook and scale format.
-pub const Placed = struct { trellis: Place, su: Place, sv: Place, marker: ?Place, book: Book, k: u32, n: u32, halves: u16, signs: bool, n_major: bool = false };
+pub const Placed = struct { trellis: Place, su: Place, sv: Place, marker: ?Place, book: Book, k: u32, n: u32, halves: u16, signs: bool };
 
 /// A block's dense linears by the forward's names; T is a queued group, then its Matrix.
 pub fn Dense(comptime T: type) type {
@@ -203,7 +203,6 @@ fn viewOf(p: Place, arena: mtl.Buffer) x3.View {
 /// The group as the kernels read it, over the arena and the shards its tensors were placed in.
 pub fn matrix(p: Placed, arena: mtl.Buffer) Matrix {
     const sf: x3.ScaleFormat = if (p.signs) .packed_signs else .f16;
-    const tb: usize = @as(usize, p.halves) * 16;
     return .{
         .trellis = viewOf(p.trellis, arena),
         .suh = viewOf(p.su, arena),
@@ -214,55 +213,6 @@ pub fn matrix(p: Placed, arena: mtl.Buffer) Matrix {
         .codebook = p.book,
         .suh_format = sf,
         .svh_format = sf,
-        .tile_k_stride = if (p.n_major) tb else 0,
-        .tile_n_stride = if (p.n_major) (@as(usize, p.k) / 16) * tb else 0,
-    };
-}
-
-/// Transposes K-major `[K/16, N/16, tb]` trellises to N-strip-major `[N/16, K/16, tb]` in K64 x N256 blocks.
-pub fn transposeTrellisNMajor(dst: []u8, src: []const u8, k_tiles: usize, n_tiles: usize, tile_bytes: usize) void {
-    const total = k_tiles * n_tiles * tile_bytes;
-    std.debug.assert(dst.len == total and src.len == total);
-    const k_blk: usize = 4; // K64 = 4 x K16 tiles (320 B contiguous strip at h5)
-    const n_blk: usize = 16; // N256 = 16 x N16 tiles
-    var bn0: usize = 0;
-    while (bn0 < n_tiles) : (bn0 += n_blk) {
-        const bn1 = @min(bn0 + n_blk, n_tiles);
-        var bk0: usize = 0;
-        while (bk0 < k_tiles) : (bk0 += k_blk) {
-            const bk1 = @min(bk0 + k_blk, k_tiles);
-            for (bn0..bn1) |bn| {
-                const dst_base = (bn * k_tiles + bk0) * tile_bytes;
-                for (bk0..bk1) |bk| {
-                    const src_off = (bk * n_tiles + bn) * tile_bytes;
-                    @memcpy(dst[dst_base + (bk - bk0) * tile_bytes ..][0..tile_bytes], src[src_off..][0..tile_bytes]);
-                }
-            }
-        }
-    }
-}
-
-/// Transposes arena-backed routed expert trellises in-place to N-strip-major via one temporary scratch buffer.
-pub fn transposeExpertsNMajor(a: std.mem.Allocator, ex: [][3]Placed, arena_bytes: []u8) !void {
-    var max_bytes: usize = 0;
-    for (ex) |e| for (e) |g| {
-        if (g.trellis.buf != null) continue;
-        const nbytes = (@as(usize, g.k) / 16) * (@as(usize, g.n) / 16) * (@as(usize, g.halves) * 16);
-        if (nbytes > max_bytes) max_bytes = nbytes;
-    };
-    if (max_bytes == 0) return;
-    const tmp = try a.alloc(u8, max_bytes);
-    defer a.free(tmp);
-    for (ex) |*e| for (e) |*g| {
-        if (g.trellis.buf != null) continue;
-        const kt = @as(usize, g.k) / 16;
-        const nt = @as(usize, g.n) / 16;
-        const tb = @as(usize, g.halves) * 16;
-        const nbytes = kt * nt * tb;
-        const dst = arena_bytes[g.trellis.off..][0..nbytes];
-        @memcpy(tmp[0..nbytes], dst);
-        transposeTrellisNMajor(dst, tmp[0..nbytes], kt, nt, tb);
-        g.n_major = true;
     };
 }
 
@@ -394,7 +344,6 @@ pub fn loadRoutedOnly(a: std.mem.Allocator, io: std.Io, device: mtl.Device, exl3
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
     for (ex) |e| for (e) |g| try checkMarker(g, arena.contents()[0..l.size]);
-    try transposeExpertsNMajor(a, ex, arena.contents()[0..l.size]);
     const table = try device.buffer(@max(tableBytes(count), 256), mtl.ResourceOptions.shared_untracked);
     errdefer table.deinit();
     const all = table.slice(Descriptor, 3 * count);
