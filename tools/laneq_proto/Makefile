@@ -17,7 +17,7 @@ BENCH_HDRS := laneq_abi.h laneq_codec.h bench/bench_cli.h bench/bench_loader.h b
 
 .PHONY: all clean test air
 
-all: $(BUILD)/liblaneq_codec.dylib $(BUILD)/laneq_metal32.metallib $(BUILD)/laneq_metal40.metallib $(BUILD)/laneq_bench test
+all: $(BUILD)/liblaneq_codec.dylib $(BUILD)/laneq_metal32.metallib $(BUILD)/laneq_metal40.metallib $(BUILD)/laneq_bench $(BUILD)/pack_dsv41_laneq3 test
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -59,11 +59,18 @@ $(BUILD)/test_bench_host: $(BUILD)/laneq_bench tests/test_bench_host.cpp $(BENCH
 	$(CXX) $(CXXFLAGS) -lpthread $(BUILD)/laneq_common.o $(BUILD)/laneq2p6.o $(BUILD)/laneq3p0.o $(BUILD)/laneq_oracles.o \
 		$(BUILD)/bench_cli.o $(BUILD)/bench_loader.o tests/test_bench_host.cpp -o $@
 
-test: $(BUILD)/laneq_bench $(BUILD)/test_laneq2p6 $(BUILD)/test_laneq3p0 $(BUILD)/test_adversarial $(BUILD)/test_bench_host | $(BUILD)
+$(BUILD)/pack_dsv41_laneq3: laneq_common.c laneq3p0.c pack_dsv41_io.c pack_dsv41_laneq3.c laneq_abi.h laneq_codec.h laneq_pack_abi.h pack_dsv41_io.h | $(BUILD)
+	$(CC) $(CFLAGS) -lpthread laneq_common.c laneq3p0.c pack_dsv41_io.c pack_dsv41_laneq3.c -o $@
+
+$(BUILD)/test_pack_dsv41_laneq3: laneq_common.c laneq3p0.c pack_dsv41_io.c tests/test_pack_dsv41_laneq3.c laneq_abi.h laneq_codec.h laneq_pack_abi.h pack_dsv41_io.h | $(BUILD)
+	$(CC) $(CFLAGS) -lpthread laneq_common.c laneq3p0.c pack_dsv41_io.c tests/test_pack_dsv41_laneq3.c -o $@
+
+test: $(BUILD)/laneq_bench $(BUILD)/pack_dsv41_laneq3 $(BUILD)/test_laneq2p6 $(BUILD)/test_laneq3p0 $(BUILD)/test_adversarial $(BUILD)/test_bench_host $(BUILD)/test_pack_dsv41_laneq3 | $(BUILD)
 	$(BUILD)/test_laneq2p6
 	$(BUILD)/test_laneq3p0
 	$(BUILD)/test_adversarial
 	$(BUILD)/test_bench_host
+	$(BUILD)/test_pack_dsv41_laneq3 $(BUILD)/pack_dsv41_laneq3
 	$(PYTHON) -O tests/test_host_concurrency.py $(BUILD)/test_bench_host
 	$(BUILD)/laneq_bench --cpu-selftest
 	$(PYTHON) -O tests/test_safetensors_strict.py

@@ -20,4 +20,5 @@ pub const records = head ++ @import("dsv41_fold_records.zig").records ++ @import
     @import("dsv41_exl3_fast_decode_records.zig").records ++
     @import("dsv41_exl3_exact_records.zig").records ++
     @import("dsv41_dense_mx_records.zig").records ++
+    @import("dsv41_laneq3_records.zig").records ++
     @import("dsv41_ozaki_records.zig").records;

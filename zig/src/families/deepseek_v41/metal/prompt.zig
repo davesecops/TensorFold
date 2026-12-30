@@ -151,6 +151,10 @@ pub const Prompt = struct {
         try p.s.initExl3(device, bytes);
     }
 
+    pub fn initLaneQ3(p: *Prompt, device: mtl.Device, c: *const Config) !void {
+        try p.s.initLaneQ3(device, c);
+    }
+
     pub fn deinit(p: *Prompt) void {
         Chunk.releaseAll(&p.last);
         p.s.deinit();
@@ -430,19 +434,7 @@ pub const Prompt = struct {
 
     /// After the decoder waits, copy the final row's rounded taps between the two shared buffers.
     fn publishTaps(p: *const Prompt, c: *const Config, slot: *const kv.Slot) void {
-        const targets = c.dspark_targets.items();
-        if (p.taps == 0 or targets.len == 0) return;
-        const width = targets.len * c.hidden;
-        const all = p.tapRows(c);
-        const last = all[all.len - width ..];
-        const slot_taps = slot.taps orelse return;
-        const dst = slot_taps.slice(u16, width);
-        for (targets, 0..) |layer, t| {
-            // The decoder writes only the first entry naming each layer it runs.
-            if (layer < p.d or layer >= c.layers or std.mem.indexOfScalar(u32, targets[0..t], layer) != null) continue;
-            const col = t * c.hidden;
-            @memcpy(dst[col..][0..c.hidden], last[col..][0..c.hidden]);
-        }
+        pe.publishTaps(c, p.d, p.taps, p.tapRows(c), slot.taps);
     }
 
     /// The first position layer L's window keys (k) or whole rows (o) start at, for a prompt ending at n.
@@ -524,42 +516,7 @@ pub const Prompt = struct {
             ran = L + 1;
         }
         if (ran == c.layers) {
-            if (slot.dspine2_l40) |l40_dst| {
-                const t0 = @max(a, n - p.taps);
-                if (t0 < b) {
-                    try ch.room(env.queue);
-                    const mark_ds2 = ch.used();
-                    const last = (c.layers - p.d) % 2;
-                    const l40_at = plus(whole(l40_dst), @as(usize, t0 - (n - p.taps)) * H * 2);
-                    cl.hcpre(env.p, ch.e, x.at(bb.streams[last], t0, 8 * H), x.at(bb.pres[last], t0, 16), bb.hf, b - t0, H);
-                    ch.e.barrier();
-                    g.rmsnorm(&env.p.glue, ch.e, bb.hf, env.model.top.norm, l40_at, b - t0, H, c.eps);
-                    ch.e.barrier();
-                    ch.spent(mark_ds2);
-                }
-            }
-            const h0 = @max(a, n - p.head);
-            if (h0 < b) {
-                try ch.room(env.queue);
-                const mark = ch.used();
-                const last = (c.layers - p.d) % 2;
-                const hr = plus(bb.hf, @as(usize, h0 - (n - p.head)) * H * 2);
-                const hn = plus(bb.hfn, @as(usize, h0 - (n - p.head)) * H * 2);
-                const lg = plus(bb.logits, @as(usize, h0 - (n - p.head)) * c.vocab * 4);
-                cl.hcpre(env.p, ch.e, x.at(bb.streams[last], h0, 8 * H), x.at(bb.pres[last], h0, 16), hr, b - h0, H);
-                ch.e.barrier();
-                g.rmsnorm(&env.p.glue, ch.e, hr, env.model.top.norm, hn, b - h0, H, c.eps);
-                ch.e.barrier();
-                if (env.model.top.head_x3) |m| {
-                    try x.x3Proj(ch.e, m, hn, lg, b - h0, true);
-                } else if (env.model.top.quant_head) |h| {
-                    try h.encode(ch.e, hn, lg, b - h0);
-                } else if (env.model.top.head_lbf11 != null and env.p.lbf11 != null and (b - h0) <= 8) {
-                    env.p.lbf11.?.encode(ch.e, hn.buf, hn.off, env.model.top.head_lbf11.?, lg.buf, lg.off, b - h0, H, c.vocab, 0, 0, 1, true, false);
-                } else try g.mv(&env.p.glue, ch.e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
-                ch.e.barrier();
-                ch.spent(mark);
-            }
+            try pe.encodeDecoderTail(&x, env, bb, slot, ch, p.d, p.taps, p.head, a, b, n);
         }
     }
 

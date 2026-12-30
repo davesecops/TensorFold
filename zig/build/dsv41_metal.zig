@@ -235,6 +235,11 @@ pub fn hostSteps(b: *std.Build) void {
     const tfq_step = b.step("test-dsv41-tfq-moe-host", "DeepSeek-V4.1 Metal: native TFQ shard descriptor, detection, Args ABI, and entrypoint analysis");
     tfq_step.dependOn(&tfq_moe_run.step);
     tfq_step.dependOn(&tfq_compile.step);
+    const lq3_dbg = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{ "laneq3", "dsv41 metal prompt", "engram map" } }));
+    const lq3_safe = b.addRunArtifact(b.addTest(.{ .root_module = p_safe.pkg, .filters = &.{"laneq3"} }));
+    const lq3_step = b.step("test-dsv41-laneq3-host", "DeepSeek-V4.1 Metal: LaneQ-3.0 ABI, F_NOCACHE roundtrip, planner, decode/MMA oracle (Debug and ReleaseSafe)");
+    lq3_step.dependOn(&lq3_dbg.step);
+    lq3_step.dependOn(&lq3_safe.step);
     const mv_dir = "zig/src/core/";
     const fake = b.createModule(.{ .root_source_file = b.path(mv_dir ++ "metal_mv_fake_metal.zig"), .target = b.graph.host });
     const mv = b.createModule(.{ .root_source_file = b.path(mv_dir ++ "metal_mv.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "kernel_sources", .module = sources } } });

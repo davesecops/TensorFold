@@ -18,7 +18,16 @@ pub const FsrSource = struct {
     read: *const fn (*anyopaque) ?Status.FsrCache,
 };
 
-pub const Memory = struct { active: u64 = 0, cache: u64 = 0, peak: u64 = 0, pinned: u64 = 0, limit: ?u64 = null };
+pub const Memory = struct {
+    active: u64 = 0,
+    cache: u64 = 0,
+    peak: u64 = 0,
+    pinned: u64 = 0,
+    limit: ?u64 = null,
+    routed_pack: ?[]const u8 = null,
+    routed_pack_dir: ?[]const u8 = null,
+    routed_pack_bytes: u64 = 0,
+};
 
 /// A backend's own memory counts for LaneHost; read from HTTP threads, so it must not touch the GPU.
 pub const MemorySource = struct {

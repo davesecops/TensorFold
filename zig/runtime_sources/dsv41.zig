@@ -30,6 +30,7 @@ pub fn add(s: *Set, device: mtl.Device) !void {
         try s.raw("deepseek-v41", "prefill_fused", ks.prefill_fused);
     }
     try s.raw("deepseek-v41", "tfq6", ks.tfq6);
+    try s.raw("deepseek-v41", "laneq3p0_routed", ks.laneq3p0_routed);
     for ([_][2]u32{ .{ 256, 8 }, .{ 128, 4 } }) |shape|
         try s.rawFrom("deepseek-v41", "route", &.{ks.route}, try @import("../src/families/deepseek_v41/metal/pipelines.zig").routeSource(s.a, shape[0], shape[1]));
 }

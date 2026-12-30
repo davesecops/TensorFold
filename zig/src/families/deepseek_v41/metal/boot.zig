@@ -167,22 +167,28 @@ pub const Boot = struct {
         if (exl3_exact_on and c.format != .exl3) std.log.warn("dsv41 metal: TF_DSV41_EXL3_EXACT=1 does nothing for a {s} pack", .{@tagName(c.format)});
         const apple9_fast = try environment.read(bool, "TF_EXL3_APPLE9_FAST", false);
         const hybrid_exl3_dir = try environment.path("TF_DSV41_HYBRID_EXL3_DIR", environment.Process.get(.{}, "TF_DSV41_HYBRID_EXL3_DIR"));
+        const laneq3_dir = try environment.path("TF_DSV41_LANEQ_DIR", environment.Process.get(.{}, "TF_DSV41_LANEQ_DIR"));
+        const laneq3_prefill_mma = try @import("laneq3_lane.zig").prefillMmaEnabled();
         if (hybrid_exl3_dir != null) {
             if (c.format != .release_fp8) return error.HybridRequiresReleaseFp8;
             if (tail) return error.HybridTailUnsupported;
             if (o.bound != null) return error.HybridBoundUnsupported;
         }
-        b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .prefill_ozaki = prefill_ozaki, .ozaki_moe_small = ozaki_moe_small, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on, .exl3_exact = exl3_exact_on, .nax_turbo = o.nax_turbo, .apple9_fast = apple9_fast, .load_x3 = hybrid_exl3_dir != null });
+        try validateLaneQOptions(laneq3_dir, hybrid_exl3_dir, false, c.format, tail, o.bound != null);
+        if (laneq3_dir) |ld| try @import("weights_laneq3.zig").validateDir(io, ld, c, first_layer);
+        b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .prefill_ozaki = prefill_ozaki, .ozaki_moe_small = ozaki_moe_small, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on, .exl3_exact = exl3_exact_on, .nax_turbo = o.nax_turbo, .apple9_fast = apple9_fast, .load_x3 = hybrid_exl3_dir != null, .load_laneq3 = laneq3_dir != null, .laneq3_prefill_mma = laneq3_prefill_mma });
         errdefer b.p.deinit();
         var pack = if (o.bound) |bn| try host.pack.Pack.openBound(a, io, bn) else try host.pack.Pack.open(a, io, dir);
         defer pack.deinit();
         const has_tfq6 = try @import("weights_tfq6.zig").detectActive(io, dir, c, first_layer, o.bound != null);
         if (has_tfq6 and hybrid_exl3_dir != null) return error.HybridTfq6Conflict;
+        try validateLaneQOptions(laneq3_dir, hybrid_exl3_dir, has_tfq6, c.format, tail, o.bound != null);
         if (has_tfq6) try b.p.enableTfq6(b.device);
         var exl3_pack: ?host.pack.Pack = if (hybrid_exl3_dir) |d| try host.pack.Pack.open(a, io, d) else null;
         defer if (exl3_pack) |*ep| ep.deinit();
         if (hybrid_exl3_dir) |d| std.log.info("dsv41 metal: hybrid native-FP8 dense + EXL3 routed experts from {s}", .{d});
-        b.w = try model_weights.Model.loadRangeHybrid(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6, if (exl3_pack) |*ep| ep else null);
+        if (laneq3_dir) |d| std.log.info("dsv41 metal: hybrid native-FP8 dense + LaneQ-3.0 routed experts from {s} (prefill_mma={s})", .{ d, if (laneq3_prefill_mma) "on" else "off" });
+        b.w = try model_weights.Model.loadRangeHybridLaneQ(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6, if (exl3_pack) |*ep| ep else null, laneq3_dir);
         errdefer b.w.deinit();
         // TF_DSV41_EXL3_EXACT: the tensor-unit copies are made before the pool is sized, so `fits` counts them
         if (b.p.x3) |*xp| try exact_dense.repackModel(a, b.device, xp, b.w.layers, b.w.top.head_x3, if (b.w.resident) |*r| r.follow() else null, "backbone");
@@ -204,6 +210,7 @@ pub const Boot = struct {
         errdefer b.s.deinit();
         if (has_tfq6) try b.s.initTfq6(b.device, c);
         if (hybrid_exl3_dir != null) try b.s.initExl3(b.device, c);
+        if (laneq3_dir != null) try b.s.initLaneQ3(b.device, c);
         const kv_reserve = estimatedKvBytes(c, slots, limit, ps);
         const lookup = if (tail) null else try b.engram(io, dir, &pack, o, kv_reserve);
         errdefer b.closeEngram();
@@ -219,7 +226,7 @@ pub const Boot = struct {
         var seat_buf: [256]u8 = undefined;
         const seats = pool.seatWords(&seat_buf, slots, limit, ps, pool_bufs.bytesPerBlock(c));
         const draft_label: []const u8 = if (b.ds2 != null) "DSpine2-b8 on" else if (b.ds != null) "DSpark on" else "drafts off";
-        std.log.info("dsv41 metal: layers {d}..{d} ({d} shards, {d} MiB mapped, {d} MiB copied), {s}, {s}", .{ first_layer, c.layers - 1, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, draft_label });
+        std.log.info("dsv41 metal: layers {d}..{d} ({d} shards, {d} MiB mapped, {d} MiB copied, laneq3={d}L/{d} MiB), {s}, {s}", .{ first_layer, c.layers - 1, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, r.laneq3_layers, r.laneq3_bytes >> 20, seats, draft_label });
         const replay = try @import("prefill_mode.zig").read();
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
@@ -232,7 +239,7 @@ pub const Boot = struct {
         const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .dspine2 = if (b.ds2) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = cache_bytes, .engram_ram_bytes = if (b.st_rows) |sr| sr.totalRamBytes() else null, .prompt = blk: {
             const pc = defaultPromptChunk(b.p.xnax != null, mtl.ResidencySet.totalRam() orelse 0, limit);
             break :blk .{ .chunk = pc.chunk, .seg = pc.seg, .solo_chunk = solo_chunk, .replay = replay };
-        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = narrow_block, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null or b.ds2 != null, o.bound, hybrid_exl3_dir, dspine2_dir) });
+        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = narrow_block, .round_prof = o.round_prof, .front_timing = front_timing, .laneq3_dir = laneq3_dir, .laneq3_bytes = r.laneq3_bytes, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null or b.ds2 != null, o.bound, hybrid_exl3_dir, laneq3_dir, dspine2_dir) });
         front_owned = false;
         return served;
     }
@@ -274,18 +281,8 @@ pub const Boot = struct {
     }
 
     /// What a stored cost table is specific to: the chip, the config, the weight index and whether DSpark is loaded.
-    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8, dspine2_dir: ?[]const u8) !u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.span(device.name()));
-        h.update(&.{@intFromBool(drafts)});
-        if (hybrid_exl3_dir) |hd| {
-            h.update("hybrid_exl3:");
-            h.update(hd);
-        }
-        if (dspine2_dir) |dd| {
-            h.update("dspine2:");
-            h.update(dd);
-        }
+    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8, laneq3_dir: ?[]const u8, dspine2_dir: ?[]const u8) !u64 {
+        var h = identityHasher(std.mem.span(device.name()), drafts, hybrid_exl3_dir, laneq3_dir, dspine2_dir);
         if (bound) |bn| {
             const cfg_bytes = try bn.readConfig(a);
             defer a.free(cfg_bytes);
@@ -449,8 +446,43 @@ pub fn selectEngramSource(a: Allocator, io: std.Io, dir: []const u8, pack: *cons
 
 pub const resolveEngramPlan = selectEngramSource;
 
+/// Fail-closed validation for `TF_DSV41_LANEQ_DIR` matching `TF_DSV41_HYBRID_EXL3_DIR` invariants.
+pub fn validateLaneQOptions(laneq3_dir: ?[]const u8, hybrid_exl3_dir: ?[]const u8, has_tfq6: bool, format: host.config.Format, tail: bool, is_bound: bool) !void {
+    if (laneq3_dir == null) return;
+    if (hybrid_exl3_dir != null) return error.LaneQHybridExl3Conflict;
+    if (has_tfq6) return error.LaneQTfq6Conflict;
+    if (format != .release_fp8) return error.LaneQRequiresReleaseFp8;
+    if (tail) return error.LaneQTailUnsupported;
+    if (is_bound) return error.LaneQBoundUnsupported;
+}
+
+fn identityHasher(device_name: []const u8, drafts: bool, hybrid_exl3_dir: ?[]const u8, laneq3_dir: ?[]const u8, dspine2_dir: ?[]const u8) std.hash.Wyhash {
+    var h = std.hash.Wyhash.init(0);
+    h.update(device_name);
+    h.update(&.{@intFromBool(drafts)});
+    if (hybrid_exl3_dir) |hd| {
+        h.update("hybrid_exl3:");
+        h.update(hd);
+    }
+    if (laneq3_dir) |ld| {
+        h.update("laneq3:");
+        h.update(ld);
+    }
+    if (dspine2_dir) |dd| {
+        h.update("dspine2:");
+        h.update(dd);
+    }
+    return h;
+}
+
+/// Pure-CPU cost-table identity hash helper backed by the production `identityHasher`.
+pub fn identityHashForTest(device_name: []const u8, drafts: bool, hybrid_exl3_dir: ?[]const u8, laneq3_dir: ?[]const u8, dspine2_dir: ?[]const u8) u64 {
+    var h = identityHasher(device_name, drafts, hybrid_exl3_dir, laneq3_dir, dspine2_dir);
+    return h.final() | 1;
+}
+
 /// The row shards' folder: the option, TF_DSV41_ENGRAM_DIR, else the config's path relative to the checkpoint.
-fn resolveRowsDir(a: Allocator, dir: []const u8, option: ?[]const u8, table_dir: []const u8) ![]u8 {
+pub fn resolveRowsDir(a: Allocator, dir: []const u8, option: ?[]const u8, table_dir: []const u8) ![]u8 {
     if (option) |d| return a.dupe(u8, d);
     if (try environment.path("TF_DSV41_ENGRAM_DIR", environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"))) |v| return a.dupe(u8, v);
     if (table_dir.len == 0) return error.EngramRowsUnset;
@@ -476,99 +508,12 @@ pub fn tokenMapBytes(a: Allocator, io: std.Io, dir: []const u8, rows_dir: ?[]con
     };
 }
 
-const TestEnv = struct {
-    name: [*:0]const u8,
-    saved: ?[:0]u8,
-
-    fn save(name: [*:0]const u8, current: ?[:0]const u8) !TestEnv {
-        return .{ .name = name, .saved = if (current) |v|
-            try std.testing.allocator.dupeSentinel(u8, v, 0)
-        else
-            null };
-    }
-
-    fn restore(self: TestEnv) void {
-        const env = @import("sys").env;
-        const rc = if (self.saved) |v| env.setenv(self.name, v.ptr, 1) else env.unsetenv(self.name);
-        std.debug.assert(rc == 0);
-        if (self.saved) |v| std.testing.allocator.free(v);
-    }
-};
-
-fn tokenMapFromRows() !void {
-    const t = std.testing;
-    const a = t.allocator;
-    const io = t.io;
-    const env = @import("sys").env;
-    const assets_before = try TestEnv.save("TF_DSV41_ASSETS", environment.Process.get(.{}, "TF_DSV41_ASSETS"));
-    defer assets_before.restore();
-    const rows_before = try TestEnv.save("TF_DSV41_ENGRAM_DIR", environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"));
-    defer rows_before.restore();
-    var checkpoint = t.tmpDir(.{});
-    defer checkpoint.cleanup();
-    var rows = t.tmpDir(.{});
-    defer rows.cleanup();
-    const ck_dir = try checkpoint.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(ck_dir);
-    const rows_dir = try rows.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(rows_dir);
-    const map_abs = try std.fs.path.join(a, &.{ rows_dir, token_map });
-    defer a.free(map_abs);
-    const written = "DSENGR01-test-token-map";
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_abs, .data = written });
-    try t.expectEqual(@as(c_int, 0), env.unsetenv("TF_DSV41_ASSETS"));
-    var rows_buf: [std.fs.max_path_bytes]u8 = undefined;
-    try t.expect(rows_dir.len < rows_buf.len);
-    @memcpy(rows_buf[0..rows_dir.len], rows_dir);
-    rows_buf[rows_dir.len] = 0;
-    const rows_z: [:0]const u8 = rows_buf[0..rows_dir.len :0];
-    try t.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_ENGRAM_DIR", rows_z.ptr, 1));
-    const resolved = try resolveRowsDir(a, ck_dir, null, "");
-    defer a.free(resolved);
-    try t.expectEqualStrings(rows_dir, resolved);
-    const assets = try environment.path("TF_DSV41_ASSETS", environment.Process.get(.{}, "TF_DSV41_ASSETS"));
-    try t.expect(assets == null);
-    const bytes = try tokenMapBytes(a, io, ck_dir, resolved, assets);
-    defer a.free(bytes);
-    try t.expectEqualStrings(written, bytes);
-}
-
-test "engram map (TF_DSV41_ENGRAM_DIR) alone resolves the map and restores both variables" {
-    const sys = @import("sys");
-    const assets_before = try TestEnv.save("TF_DSV41_ASSETS", environment.Process.get(.{}, "TF_DSV41_ASSETS"));
-    defer assets_before.restore();
-    const rows_before = try TestEnv.save("TF_DSV41_ENGRAM_DIR", environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"));
-    defer rows_before.restore();
-    const values = [_]?[:0]const u8{ null, "", "original-directory" };
-    for (values) |assets| for (values) |rows| {
-        inline for (.{ .{ "TF_DSV41_ASSETS", assets }, .{ "TF_DSV41_ENGRAM_DIR", rows } }) |entry| {
-            const rc = if (entry[1]) |v| sys.env.setenv(entry[0], v.ptr, 1) else sys.env.unsetenv(entry[0]);
-            try std.testing.expectEqual(@as(c_int, 0), rc);
-        }
-        try tokenMapFromRows();
-        try std.testing.expectEqualDeep(assets, environment.Process.get(.{}, "TF_DSV41_ASSETS"));
-        try std.testing.expectEqualDeep(rows, environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"));
-    };
-}
-
 /// Engram safetensors defaults by RAM: 8 GiB of scales preloaded from 192 GiB, and each layer's row cache slots.
 pub fn engramRamDefaults(total_ram: u64) struct { scale_budget: usize, cache_slots: u32 } {
     const gib: u64 = 1 << 30;
     if (total_ram >= 384 * gib) return .{ .scale_budget = 8 << 30, .cache_slots = 16_777_216 };
     if (total_ram >= 192 * gib) return .{ .scale_budget = 8 << 30, .cache_slots = 8_388_608 };
     return .{ .scale_budget = 0, .cache_slots = 4_194_304 };
-}
-
-test "dsv41 metal Engram RAM defaults: scales preload from 192 GiB, row slots by RAM within the cache's clamp" {
-    const gib: u64 = 1 << 30;
-    for ([_]u64{ 0, 64 * gib, 191 * gib, 192 * gib, 256 * gib, 383 * gib, 384 * gib, 512 * gib }, [_]u64{ 0, 0, 0, 8, 8, 8, 8, 8 }, [_]u32{
-        4_194_304, 4_194_304, 4_194_304, 8_388_608, 8_388_608, 8_388_608, 16_777_216, 16_777_216,
-    }) |ram, scales_gib, slots| {
-        const d = engramRamDefaults(ram);
-        try std.testing.expectEqual(scales_gib * gib, d.scale_budget);
-        try std.testing.expectEqual(slots, d.cache_slots);
-        try std.testing.expect(d.cache_slots <= eng_st.max_cache_slots and std.math.isPowerOfTwo(d.cache_slots));
-    }
 }
 
 pub const default_cache_min: u64 = 4 << 30;
@@ -588,44 +533,9 @@ pub fn resolveCacheBytes(tail: bool, asked: ?u64, used: u64, working_set: u64) u
     return @min(room, @min(cap_max, @max(default_cache_min, room / 2)));
 }
 
-test "dsv41 metal prompt cache: default auto-sizes safely from working set, 0 and tails opt out" {
-    const gib: u64 = 1 << 30;
-    // Large Mac (384 GiB working set, 210 GiB used): auto-sized cap reaches 16 GiB.
-    try std.testing.expectEqual(16 * gib, resolveCacheBytes(false, null, 210 * gib, 384 * gib));
-    // 440 GiB working set and up: 32 GiB at most (half the room below it); 439 GiB keeps 16 GiB.
-    try std.testing.expectEqual(32 * gib, resolveCacheBytes(false, null, 210 * gib, 440 * gib));
-    try std.testing.expectEqual(16 * gib, resolveCacheBytes(false, null, 210 * gib, 439 * gib));
-    try std.testing.expectEqual(20 * gib, resolveCacheBytes(false, null, 398 * gib, 440 * gib));
-    try std.testing.expectEqual(32 * gib, resolveCacheBytes(false, null, 210 * gib, 512 * gib));
-    // Mid Mac (230 GiB working set, 210 GiB used -> 18 GiB room): half room = 9 GiB.
-    try std.testing.expectEqual(9 * gib, resolveCacheBytes(false, null, 210 * gib, 230 * gib));
-    // Tight Mac (230 GiB working set, 226 GiB used -> 2 GiB room): clamps to 2 GiB instead of hardcoding 4 GiB.
-    try std.testing.expectEqual(2 * gib, resolveCacheBytes(false, null, 226 * gib, 230 * gib));
-    // Full Mac (no room past margin): clamps safely to 0 without OOM.
-    try std.testing.expectEqual(@as(u64, 0), resolveCacheBytes(false, null, 229 * gib, 230 * gib));
-    // Unknown working set (0): conservative 4 GiB default.
-    try std.testing.expectEqual(4 * gib, resolveCacheBytes(false, null, 0, 0));
-    // Explicit 0 opts out; explicit positive budget passes through; disaggregated tail stays 0.
-    try std.testing.expectEqual(@as(u64, 0), resolveCacheBytes(false, 0, 210 * gib, 384 * gib));
-    try std.testing.expectEqual(24 * gib, resolveCacheBytes(false, 24 * gib, 210 * gib, 384 * gib));
-    try std.testing.expectEqual(@as(u64, 0), resolveCacheBytes(true, null, 50 * gib, 384 * gib));
-    try std.testing.expectEqual(@as(u64, 0), resolveCacheBytes(true, 8 * gib, 50 * gib, 384 * gib));
-}
-
 /// Prompt chunk and Engram segment policy: 8192 rows on 384+ GiB NAX Macs if the limit allows, else 4096; seg 30.
 pub fn defaultPromptChunk(has_xnax: bool, total_ram: u64, limit: u32) struct { chunk: u32, seg: u32 } {
     // #11577: 805796615's chunks and first runs, since the prompt kernels pick their tiles by row count
     if (has_xnax and total_ram >= 384 << 30 and limit >= 8192) return .{ .chunk = 8192, .seg = 30 };
     return .{ .chunk = 4096, .seg = 30 };
-}
-
-test "dsv41 metal prompt chunk: 805796615's 8192 on 384+ GiB NAX Macs, 4096 otherwise, seg 30 always" {
-    const gib: u64 = 1 << 30;
-    try std.testing.expectEqual(@as(u32, 8192), defaultPromptChunk(true, 512 * gib, 262144).chunk);
-    try std.testing.expectEqual(@as(u32, 30), defaultPromptChunk(true, 512 * gib, 16384).seg);
-    try std.testing.expectEqual(@as(u32, 8192), defaultPromptChunk(true, 384 * gib, 8192).chunk);
-    try std.testing.expectEqual(@as(u32, 30), defaultPromptChunk(true, 384 * gib, 8192).seg);
-    try std.testing.expectEqual(@as(u32, 4096), defaultPromptChunk(true, 384 * gib, 4096).chunk);
-    try std.testing.expectEqual(@as(u32, 30), defaultPromptChunk(true, 256 * gib, 262144).seg);
-    try std.testing.expectEqual(@as(u32, 4096), defaultPromptChunk(false, 512 * gib, 262144).chunk);
 }

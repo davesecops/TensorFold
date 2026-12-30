@@ -112,7 +112,9 @@ pub const fast_experts = @embedFile("fast_experts.metal");
 pub const dense_mxfp4 = @embedFile("dense_mxfp4.metal");
 /// DeepSeek-V4.1 DSpine2-b8 Shared-KV Online Flash-MQA, union_l32_l36, and Hybrid Own-SWA Residual kernels.
 pub const dspine2_attn = @embedFile("dspine2_attn.metal");
-/// DeepSeek-V4.1 DSpine2-b8 Aux-Hidden Fusion, Slot-0/Ctx Entry Fusion, and Pre-MoE 2-Hop Token Spine + mHC Lift kernels.
+/// DeepSeek-V4.1 DSpine2-b8 Aux-Hidden, Slot-0/Ctx Entry, and Pre-MoE 2-Hop Token Spine + mHC Lift kernels.
 pub const dspine2_spine = @embedFile("dspine2_spine.metal");
 /// DeepSeek-V4.1 DSpine2-b8 Pass-1 Top-1024 Shortlist and Hoisted 7-Step Single-Vocab E SwiGLU Tail kernels.
 pub const dspine2_tail = @embedFile("dspine2_tail.metal");
+/// DeepSeek-V4.1 LaneQ-3.0 routed MoE kernels (K-H128, planner, Metal 9 Opt decode, half8x8 prefill MMA).
+pub const laneq3p0_routed = @embedFile("laneq3p0_routed.metal");

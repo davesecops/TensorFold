@@ -71,7 +71,8 @@ pub const Behind = struct {
 };
 /// What the target did, for the tests and the logs; `most_between`: the most launches between two of a prompt's pieces.
 pub const Stats = struct { prompts: u64 = 0, prompt_rows: u64 = 0, hits: u64 = 0, cached_rows: u64 = 0, windows: u64 = 0, rows: u64 = 0, rewinds: u64 = 0, launches: u64 = 0, history_rows: u64 = 0, pieces: u64 = 0, abandoned: u64 = 0, most_between: u64 = 0 };
-pub const Slot = @import("target_slot.zig").Slot;
+const slot_mod = @import("target_slot.zig");
+pub const Slot = slot_mod.Slot;
 pub const Target = struct {
     a: Allocator,
     env: Env,
@@ -125,6 +126,7 @@ pub const Target = struct {
                     try t.pr.?.initExl3(env.device, try pipelines.exl3.scratchBytesForced(c));
                 }
             }
+            if (env.p.laneq3 != null) try t.pr.?.initLaneQ3(env.device, c);
         }
         t.pick_vals = try a.alloc(f64, launch_.pick_rows * @as(usize, c.vocab));
         errdefer a.free(t.pick_vals);
@@ -183,9 +185,11 @@ pub const Target = struct {
     fn ownBuffers(t: *const Target, out: *std.ArrayList(mtl.Buffer)) !void {
         try out.appendSlice(t.a, &.{ t.b.buf, t.env.s.buf, t.env.tables.window, t.env.tables.compressed });
         if (t.env.s.x3_buf) |b| try out.append(t.a, b);
+        if (t.env.s.laneq3_buf) |b| try out.append(t.a, b);
         if (t.pr) |p| {
             try out.appendSlice(t.a, &.{ p.s.buf, p.b.buf });
             if (p.s.x3_buf) |b| try out.append(t.a, b);
+            if (p.s.laneq3_buf) |b| try out.append(t.a, b);
         }
         try pooled.appendBuffers(t, out);
         for (t.slots) |*s| try s.appendBuffers(t.a, out);
@@ -210,14 +214,8 @@ pub const Target = struct {
         t.a.free(t.pick_ids);
         t.a.destroy(t);
     }
-    /// The taps ring's rows: the drafter's context window.
-    fn ringRows(c: *const Config) u32 {
-        return c.window;
-    }
-    /// Values in a taps row: every target layer's hidden.
-    fn tapWidth(c: *const Config) usize {
-        return c.dspark_targets.len * c.hidden;
-    }
+    const ringRows = slot_mod.ringRows;
+    const tapWidth = slot_mod.tapWidth;
     const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
     pub fn target(t: *Target) iface.Target {
@@ -419,31 +417,10 @@ pub const Target = struct {
         const e = t.env;
         return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
     }
-    pub fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
-        const w = tapWidth(t.env.c);
-        if (w == 0) return;
-        const at: usize = @intCast(pos % ringRows(t.env.c));
-        @memcpy(s.ring[at * w ..][0..w], row);
-    }
-
-    /// The taps of the prompt's last rows (the ring's, up to `ring rows`) in order, for `taps` after a prefill.
-    pub fn fillPromptTaps(t: *const Target, s: *Slot, n: u32) void {
-        const c = t.env.c;
-        const w = tapWidth(c);
-        s.after_prompt = true;
-        s.ptaps_rows = if (w == 0) 0 else @min(n, ringRows(c));
-        const out = s.ptaps.slice(u16, @as(usize, s.ptaps_rows) * w);
-        for (0..s.ptaps_rows) |i| {
-            const pos = n - s.ptaps_rows + i;
-            @memcpy(out[i * w ..][0..w], s.ring[(pos % ringRows(c)) * w ..][0..w]);
-        }
-        if (s.dspine2_cap) |*cap| cap.fillOrdered(n - s.ptaps_rows, s.ptaps_rows);
-    }
-
-    pub fn fail(t: *Target, e: anyerror) anyerror {
-        if (e == error.CommandBufferFailed) t.failed = true;
-        return e;
-    }
+    /// The taps of the prompt's last rows in order, for `taps` after a prefill.
+    pub fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void { s.ringPut(t.env.c, pos, row); }
+    pub fn fillPromptTaps(t: *const Target, s: *Slot, n: u32) void { s.fillPromptTaps(t.env.c, n); }
+    pub fn fail(t: *Target, e: anyerror) anyerror { if (e == error.CommandBufferFailed) t.failed = true; return e; }
 
     // windows ------------------------------------------------------------------------------------------------------
 
@@ -569,30 +546,16 @@ pub const Target = struct {
         t.stats.rewinds += 1;
     }
 
-    /// The ring takes the first `m` rows of the slot's last window (its kept rows); rows not kept never land in it.
-    pub fn commitTaps(t: *const Target, s: *Slot, m: u32) void {
-        const tb = s.kv.taps orelse return;
-        const w = tapWidth(t.env.c);
-        for (0..m) |r| t.ringPut(s, s.base + r, tb.slice(u16, @as(usize, s.rows) * w)[r * w ..][0..w]);
-        if (s.dspine2_cap) |*cap| cap.recordRows(s.base, m);
-    }
+    pub fn commitTaps(t: *const Target, s: *Slot, m: u32) void { s.commitTaps(t.env.c, m); }
 
     /// Committed rows' taps [start, start + rows) from the ring, in order, in the prompt-taps buffer.
     fn history(ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?iface.Taps {
         const t = self(ptr);
         if (slot >= t.slots.len) return null;
-        // the rows land in the prompt-taps buffer a queued ingest may still read
         t.drainBehind() catch return null;
-        const s = &t.slots[slot];
-        const c = t.env.c;
-        const w = tapWidth(c);
-        const end: u64 = if (s.open) s.base else s.hist.items.len;
-        if (w == 0 or s.after_prompt or rows == 0 or start + rows > end or start + ringRows(c) < end) return null;
-        const out = s.ptaps.slice(u16, @as(usize, rows) * w);
-        for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((start + i) % ringRows(c)) * w ..][0..w]);
-        if (s.dspine2_cap) |*cap| cap.fillOrdered(start, rows);
+        const res = t.slots[slot].historyTaps(t.env.c, start, rows) orelse return null;
         t.stats.history_rows += rows;
-        return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = rows, .stride = @intCast(w) };
+        return res;
     }
 
     fn taps(ptr: *anyopaque, slot: u32) iface.Taps {

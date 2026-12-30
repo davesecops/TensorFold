@@ -67,6 +67,9 @@ pub const weights_exl3 = @import("weights_exl3.zig");
 pub const moe_exl3 = @import("moe_exl3.zig");
 pub const weights_tfq6 = @import("weights_tfq6.zig");
 pub const moe_tfq6 = @import("moe_tfq6.zig");
+pub const weights_laneq3 = @import("weights_laneq3.zig");
+pub const experts_laneq3 = @import("experts_laneq3.zig");
+pub const laneq3_lane = @import("laneq3_lane.zig");
 pub const exl3_fixture = @import("exl3_fixture.zig");
 pub const tail_input = @import("tail_input.zig");
 pub const tail_target = @import("tail_target.zig");
@@ -74,6 +77,8 @@ pub const shared_nax_funnel = @import("shared_nax_funnel.zig");
 
 test {
     _ = @import("non_bos_guard_test.zig");
+    _ = @import("boot_test.zig");
+    _ = @import("laneq3_test.zig");
     _ = fsr;
     _ = fsr_exl3;
     _ = @import("ssd_macro_test.zig");

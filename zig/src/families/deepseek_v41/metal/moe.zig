@@ -42,6 +42,11 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
     }
     if (w.x3) |*m| return @import("moe_exl3.zig").encode(x, e, w, m, sh, j, fin);
     if (w.x3_routed) |*m| return @import("moe_exl3.zig").encodeHybrid(x, e, w, m, sh, j, fin);
+    if (w.laneq3) |*m| {
+        const lq_call = try @import("laneq3_lane.zig").encodeDecodeRouted(x, e, w, m, sh.route, sh.experts, sh.topk, fin, sharedUp);
+        joinWith(x, e, sh, j, lq_call, next);
+        return;
+    }
     if (w.tfq6) |*m| return @import("moe_tfq6.zig").encode(x, e, w, m, sh, j, fin);
     const s = x.s;
     const gp = &x.p.glue;
@@ -110,7 +115,7 @@ pub fn join(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.C
     joinWith(x, e, sh, j, call, null);
 }
 
-fn joinWith(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.Call, next: ?NextPre) void {
+pub fn joinWith(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.Call, next: ?NextPre) void {
     const s = x.s;
     const o = pipelines.fold;
     const r: o.Routed = .{ .out = cv(o.Ref, s.eout), .where = cv(o.Ref, s.plan[3]), .weights = cv(o.Ref, s.ones), .ids = cv(o.Ref, s.picks), .sum = cv(o.Ref, s.yr), .topk = sh.topk, .per_group = ex.perGroup(call) };

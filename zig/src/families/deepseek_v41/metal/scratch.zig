@@ -110,6 +110,9 @@ pub const Scratch = struct {
     /// optional native TFQ routed scratch buffer, allocated only when .tffp6 shards are loaded
     tfq6_buf: ?mtl.Buffer = null,
     tfq6: pipelines.tfq6.ScratchRefs = undefined,
+    /// optional LaneQ-3.0 routed scratch buffer, allocated only when TF_DSV41_LANEQ_DIR is active
+    laneq3_buf: ?mtl.Buffer = null,
+    laneq3: pipelines.laneq3.ScratchRefs = .{},
 
     /// Buffers for up to 16 rows of one stream; `limit` positions bound the index scores' width.
     pub fn init(device: mtl.Device, c: *const Config, limit: u32) !Scratch {
@@ -143,7 +146,20 @@ pub const Scratch = struct {
         s.x3 = .{ .buf = buf, .off = 0 };
     }
 
+    pub fn initLaneQ3(s: *Scratch, device: mtl.Device, c: *const Config) !void {
+        if (s.laneq3_buf != null) return;
+        var size: usize = 0;
+        _ = pipelines.laneq3.layoutScratch(s.buf, &size, R, c.topk, c.hidden, c.expert_width, c.experts);
+        const cap = @max(size, 256);
+        const buf = try device.buffer(cap, mtl.ResourceOptions.shared);
+        @memset(buf.contents()[0..cap], 0);
+        var off: usize = 0;
+        s.laneq3 = pipelines.laneq3.layoutScratch(buf, &off, R, c.topk, c.hidden, c.expert_width, c.experts);
+        s.laneq3_buf = buf;
+    }
+
     pub fn deinit(s: *Scratch) void {
+        if (s.laneq3_buf) |b| b.deinit();
         if (s.x3_buf) |b| b.deinit();
         if (s.tfq6_buf) |b| b.deinit();
         s.buf.deinit();

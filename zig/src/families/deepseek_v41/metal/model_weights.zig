@@ -41,6 +41,9 @@ pub const Report = struct {
     refused_bytes: u64,
     /// the layers' and top's own buffers: converted tensors, refused copies, the expert address tables
     arena_bytes: u64,
+    /// LaneQ-3.0 routed pack layers loaded via F_NOCACHE (`TF_DSV41_LANEQ_DIR`)
+    laneq3_layers: u32 = 0,
+    laneq3_bytes: u64 = 0,
 
     pub fn resident(r: Report) u64 {
         return r.shard_bytes + r.arena_bytes;
@@ -75,17 +78,24 @@ pub const Model = struct {
         return loadRangeHybrid(a, io, device, queue, pack, c, first_layer, limit, use_tfq6, null);
     }
 
-    /// Same as `loadRangeWith`, selectively copying native dense tensors (so zero native MXFP4 shards get wired) and loading routed experts from `exl3_pack`.
+    /// Same as `loadRangeWith`, copying native dense tensors and loading routed experts from `exl3_pack`.
     pub fn loadRangeHybrid(a: std.mem.Allocator, io: std.Io, device: mtl.Device, queue: mtl.Queue, pack: *const host.pack.Pack, c: *const host.config.Config, first_layer: u32, limit: ?u64, use_tfq6: bool, exl3_pack: ?*const host.pack.Pack) !*Model {
+        return loadRangeHybridLaneQ(a, io, device, queue, pack, c, first_layer, limit, use_tfq6, exl3_pack, null);
+    }
+
+    /// Same as `loadRangeHybrid`, optionally replacing routed experts with an LQ3P v1 pack (`TF_DSV41_LANEQ_DIR`).
+    pub fn loadRangeHybridLaneQ(a: std.mem.Allocator, io: std.Io, device: mtl.Device, queue: mtl.Queue, pack: *const host.pack.Pack, c: *const host.config.Config, first_layer: u32, limit: ?u64, use_tfq6: bool, exl3_pack: ?*const host.pack.Pack, laneq3_dir: ?[]const u8) !*Model {
         const guard = host.non_bos_guard;
         const enabled = try guard.parse(@import("sys").environment.rawText("TF_DS_NON_BOS_GUARD"));
         try guard.geometry(enabled, c.layers, c.experts);
         if (first_layer >= c.layers) return error.LayerOrder;
+        if (exl3_pack != null and laneq3_dir != null) return error.LaneQHybridExl3Conflict;
+        if (use_tfq6 and laneq3_dir != null) return error.LaneQTfq6Conflict;
         const m = try a.create(Model);
         errdefer a.destroy(m);
         var map = try Map.open(a, device, pack);
         errdefer map.deinit();
-        const hybrid = exl3_pack != null;
+        const hybrid = exl3_pack != null or laneq3_dir != null;
         const stripe = @import("fp4_stripe.zig");
         const pre_striped = if (!use_tfq6 and !hybrid) try stripe.detectPreStriped(a, io, pack.dir, c) else false;
         const striped = if (!use_tfq6 and !hybrid) try stripe.enabled(c) else false;
@@ -94,7 +104,7 @@ pub const Model = struct {
         var stripe_ns: u64 = 0;
         const layers = try a.alloc(weights.Layer, c.layers - first_layer);
         errdefer a.free(layers);
-        const exl3_ssd_gib = if (hybrid) try environment.read(u32, "TF_DSV41_EXL3_SSD_GIB", 0) else 0;
+        const exl3_ssd_gib = if (exl3_pack != null) try environment.read(u32, "TF_DSV41_EXL3_SSD_GIB", 0) else 0;
         var exl3_fsr: ?*fsr_exl3.Pool = null;
         if (exl3_ssd_gib > 0) {
             const pool = try a.create(fsr_exl3.Pool);
@@ -143,7 +153,7 @@ pub const Model = struct {
         errdefer for (layers[0..made]) |*l| l.deinit();
         const map_ptr: ?*Map = if (hybrid) null else &map;
         for (layers, 0..) |*l, i| {
-            l.* = try weights.loadFromHybridFsr(a, io, device, pack, c, first_layer + @as(u32, @intCast(i)), map_ptr, use_tfq6, exl3_pack, exl3_fsr);
+            l.* = try weights.loadFromHybridAll(a, io, device, pack, c, first_layer + @as(u32, @intCast(i)), map_ptr, use_tfq6, exl3_pack, exl3_fsr, laneq3_dir);
             made += 1;
             if (enabled and guard.affected(l.layer)) {
                 const b = try device.buffer(guard.experts * 4, mtl.ResourceOptions.shared);
@@ -206,7 +216,7 @@ pub const Model = struct {
             }
             if (bf) std.log.info("dsv41 BF16 prefill packed {d} matrices, {d} bytes", .{ count, bytes }) else std.log.info("dsv41 FP8 decode packed {d} matrices, {d} bytes", .{ count, bytes });
         }
-        const worker = if (native or (hybrid and c.format == .release_fp8 and !use_tfq6)) try Worker.createFor(device, layers, first_layer, c, true) else null;
+        const worker = if (native or (hybrid and c.format == .release_fp8 and !use_tfq6)) try Worker.createFor(device, layers, first_layer, c, laneq3_dir == null) else null;
         errdefer if (worker) |w| w.deinit();
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(a);
@@ -215,6 +225,7 @@ pub const Model = struct {
             try bufs.appendSlice(a, &.{ l.arena, l.table });
             if (l.non_bos_bias) |b| try bufs.append(a, b);
             if (l.x3_routed) |r| try bufs.appendSlice(a, &.{ r.arena, r.table });
+            if (l.laneq3) |q| try bufs.appendSlice(a, &.{ q.payload, q.table });
             if (l.tfq6) |t| try bufs.appendSlice(a, &.{ t.shard_buf, t.desc_buf });
             if (l.lane_shadow) |b| try bufs.append(a, b);
             if (l.f16_shadow) |b| try bufs.append(a, b);
@@ -270,10 +281,17 @@ pub const Model = struct {
         };
         var tfq_shards: u32 = 0;
         var tfq_bytes: u64 = 0;
+        var lq3_layers: u32 = 0;
+        var lq3_bytes: u64 = 0;
         for (m.layers) |l| {
             arena += l.arena.length() + l.table.length();
             if (l.non_bos_bias) |b| arena += b.length();
             if (l.x3_routed) |r| arena += r.arena.length() + r.table.length();
+            if (l.laneq3) |q| {
+                lq3_layers += 1;
+                lq3_bytes += q.payload.length() + q.table.length();
+                arena += q.payload.length() + q.table.length();
+            }
             if (l.lane_shadow) |b| arena += b.length();
             if (l.f16_shadow) |b| arena += b.length();
             if (l.mx_shadow) |b| arena += b.length();
@@ -283,7 +301,7 @@ pub const Model = struct {
                 arena += t.desc_buf.length();
             }
         }
-        return .{ .shards = s.shards + tfq_shards, .shard_bytes = s.wired - s.owned_bytes + tfq_bytes, .zero_copy_tensors = s.tensors, .zero_copy_bytes = s.bytes + tfq_bytes, .refused_tensors = s.refused, .refused_bytes = s.refused_bytes, .arena_bytes = arena + s.owned_bytes };
+        return .{ .shards = s.shards + tfq_shards + lq3_layers, .shard_bytes = s.wired - s.owned_bytes + tfq_bytes, .zero_copy_tensors = s.tensors, .zero_copy_bytes = s.bytes + tfq_bytes, .refused_tensors = s.refused, .refused_bytes = s.refused_bytes, .arena_bytes = arena + s.owned_bytes, .laneq3_layers = lq3_layers, .laneq3_bytes = lq3_bytes };
     }
 };
 

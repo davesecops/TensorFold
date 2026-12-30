@@ -89,6 +89,11 @@ fn snapshotWithCache(a: Allocator, info: api.Info, proc: ?process.Snapshot, devi
         try m.put(a, "peak_scope", .{ .string = "since_start_or_health_reset" });
         // a configured bound, not a measurement
         if (d.limit) |limit| try m.put(a, "load_limit_bytes", try json.intValue(a, limit));
+        if (d.routed_pack) |pack| {
+            try m.put(a, "routed_pack", .{ .string = pack });
+            if (d.routed_pack_dir) |rdir| try m.put(a, "routed_pack_dir", .{ .string = rdir });
+            try m.put(a, "routed_pack_bytes", try json.intValue(a, d.routed_pack_bytes));
+        }
         if (info.cuda_pool_after_warmup) |s| {
             const p = try json.newObject(a);
             try p.put(a, "source", .{ .string = "cuda_driver_and_existing_host_budget" });
@@ -252,4 +257,24 @@ test "memory report gives the draft KV capacity and type independently of device
     try std.testing.expectEqual(@as(i64, 4096), kv.get("bytes").?.int64().?);
     try std.testing.expectEqualStrings("f16", kv.get("dtype").?.string);
     try std.testing.expectEqualStrings("rank", kv.get("scope").?.string);
+}
+
+test "memory report records routed_pack provenance when set and omits it when null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unset = try snapshot(a, .{}, null, .{});
+    const dev_unset = unset.get("device").?;
+    try std.testing.expect(dev_unset.get("routed_pack") == null);
+    try std.testing.expect(dev_unset.get("routed_pack_dir") == null);
+    try std.testing.expect(dev_unset.get("routed_pack_bytes") == null);
+    const set = try snapshot(a, .{}, null, .{
+        .routed_pack = "laneq3p0",
+        .routed_pack_dir = "/tmp/laneq3-routed",
+        .routed_pack_bytes = 204_441_518_080,
+    });
+    const dev_set = set.get("device").?;
+    try std.testing.expectEqualStrings("laneq3p0", dev_set.get("routed_pack").?.string);
+    try std.testing.expectEqualStrings("/tmp/laneq3-routed", dev_set.get("routed_pack_dir").?.string);
+    try std.testing.expectEqual(@as(i64, 204_441_518_080), dev_set.get("routed_pack_bytes").?.int64().?);
 }

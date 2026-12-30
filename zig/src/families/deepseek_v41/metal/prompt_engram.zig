@@ -90,3 +90,73 @@ pub fn engramRows(b: *const pb.Bufs, ix: []i64, chunk: u32, c: *const Config, lo
     const s = l.source orelse return host.engram_host.indexRows(idx, c.engram_head_dim, out);
     try s.vtable.rows(s.ptr, hl, idx, c.engram_head_dim, out);
 }
+
+/// After the decoder waits, copy the final row's rounded taps between the two shared buffers.
+pub fn publishTaps(c: *const Config, d: u32, taps: u32, all: []const u16, slot_taps_opt: ?mtl.Buffer) void {
+    const targets = c.dspark_targets.items();
+    if (taps == 0 or targets.len == 0) return;
+    const width = targets.len * c.hidden;
+    const last = all[all.len - width ..];
+    const slot_taps = slot_taps_opt orelse return;
+    const dst = slot_taps.slice(u16, width);
+    for (targets, 0..) |layer, t| {
+        if (layer < d or layer >= c.layers or std.mem.indexOfScalar(u32, targets[0..t], layer) != null) continue;
+        const col = t * c.hidden;
+        @memcpy(dst[col..][0..c.hidden], last[col..][0..c.hidden]);
+    }
+}
+
+/// Tail decoder's optional DSpine2 L40 capture and final-norm + LM-head logits launch.
+pub fn encodeDecoderTail(
+    x: *const pl.Px,
+    env: anytype,
+    bb: *const pb.Bufs,
+    slot: *const @import("kv.zig").Slot,
+    ch: *@import("prompt_chunk.zig").Chunk,
+    d: u32,
+    taps: u32,
+    head: u32,
+    a: u32,
+    b: u32,
+    n: u32,
+) !void {
+    const c = env.c;
+    const H = c.hidden;
+    const last = (c.layers - d) % 2;
+    const cl = @import("calls.zig");
+    const g = pipelines.glue;
+    if (slot.dspine2_l40) |l40_dst| {
+        const t0 = @max(a, n - taps);
+        if (t0 < b) {
+            try ch.room(env.queue);
+            const mark_ds2 = ch.used();
+            const l40_at = plus(ctx_.whole(l40_dst), @as(usize, t0 - (n - taps)) * H * 2);
+            cl.hcpre(env.p, ch.e, x.at(bb.streams[last], t0, 8 * H), x.at(bb.pres[last], t0, 16), bb.hf, b - t0, H);
+            ch.e.barrier();
+            g.rmsnorm(&env.p.glue, ch.e, bb.hf, env.model.top.norm, l40_at, b - t0, H, c.eps);
+            ch.e.barrier();
+            ch.spent(mark_ds2);
+        }
+    }
+    const h0 = @max(a, n - head);
+    if (h0 < b) {
+        try ch.room(env.queue);
+        const mark = ch.used();
+        const hr = plus(bb.hf, @as(usize, h0 - (n - head)) * H * 2);
+        const hn = plus(bb.hfn, @as(usize, h0 - (n - head)) * H * 2);
+        const lg = plus(bb.logits, @as(usize, h0 - (n - head)) * c.vocab * 4);
+        cl.hcpre(env.p, ch.e, x.at(bb.streams[last], h0, 8 * H), x.at(bb.pres[last], h0, 16), hr, b - h0, H);
+        ch.e.barrier();
+        g.rmsnorm(&env.p.glue, ch.e, hr, env.model.top.norm, hn, b - h0, H, c.eps);
+        ch.e.barrier();
+        if (env.model.top.head_x3) |m| {
+            try x.x3Proj(ch.e, m, hn, lg, b - h0, true);
+        } else if (env.model.top.quant_head) |h| {
+            try h.encode(ch.e, hn, lg, b - h0);
+        } else if (env.model.top.head_lbf11 != null and env.p.lbf11 != null and (b - h0) <= 8) {
+            env.p.lbf11.?.encode(ch.e, hn.buf, hn.off, env.model.top.head_lbf11.?, lg.buf, lg.off, b - h0, H, c.vocab, 0, 0, 1, true, false);
+        } else try g.mv(&env.p.glue, ch.e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+        ch.e.barrier();
+        ch.spent(mark);
+    }
+}

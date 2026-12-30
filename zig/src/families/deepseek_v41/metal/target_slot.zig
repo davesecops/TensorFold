@@ -5,6 +5,18 @@ const kv = @import("kv.zig");
 const prompt = @import("prompt.zig");
 const vrows = @import("vision_rows.zig");
 const dspine2_ctx = @import("dspine2_ctx.zig");
+const Config = @import("dsv41").config.Config;
+const iface = @import("dsv41").iface;
+
+/// The taps ring's rows: the drafter's context window.
+pub fn ringRows(c: *const Config) u32 {
+    return c.window;
+}
+
+/// Values in a taps row: every target layer's hidden.
+pub fn tapWidth(c: *const Config) usize {
+    return c.dspark_targets.len * c.hidden;
+}
 
 /// A slot: its device state, prompt tail, ids (rows run, the last window's included until its keep) and taps.
 pub const Slot = struct {
@@ -66,5 +78,44 @@ pub const Slot = struct {
         if (s.kv.taps) |b| try out.append(a, b);
         if (s.dspine2_cap) |*cap| try cap.appendBuffers(a, out);
         try out.appendSlice(a, &.{ s.tail.x, s.tail.pre, s.ptaps });
+    }
+
+    pub fn ringPut(s: *Slot, c: *const Config, pos: u64, row: []const u16) void {
+        const w = tapWidth(c);
+        if (w == 0) return;
+        const at: usize = @intCast(pos % ringRows(c));
+        @memcpy(s.ring[at * w ..][0..w], row);
+    }
+
+    /// The taps of the prompt's last rows (the ring's, up to `ring rows`) in order, for `taps` after a prefill.
+    pub fn fillPromptTaps(s: *Slot, c: *const Config, n: u32) void {
+        const w = tapWidth(c);
+        s.after_prompt = true;
+        s.ptaps_rows = if (w == 0) 0 else @min(n, ringRows(c));
+        const out = s.ptaps.slice(u16, @as(usize, s.ptaps_rows) * w);
+        for (0..s.ptaps_rows) |i| {
+            const pos = n - s.ptaps_rows + i;
+            @memcpy(out[i * w ..][0..w], s.ring[(pos % ringRows(c)) * w ..][0..w]);
+        }
+        if (s.dspine2_cap) |*cap| cap.fillOrdered(n - s.ptaps_rows, s.ptaps_rows);
+    }
+
+    /// The ring takes the first `m` rows of the slot's last window (its kept rows); rows not kept never land in it.
+    pub fn commitTaps(s: *Slot, c: *const Config, m: u32) void {
+        const tb = s.kv.taps orelse return;
+        const w = tapWidth(c);
+        for (0..m) |r| s.ringPut(c, s.base + r, tb.slice(u16, @as(usize, s.rows) * w)[r * w ..][0..w]);
+        if (s.dspine2_cap) |*cap| cap.recordRows(s.base, m);
+    }
+
+    /// Committed rows' taps [start, start + rows) from the ring, in order, in the prompt-taps buffer.
+    pub fn historyTaps(s: *Slot, c: *const Config, start: u64, rows: u32) ?iface.Taps {
+        const w = tapWidth(c);
+        const end: u64 = if (s.open) s.base else s.hist.items.len;
+        if (w == 0 or s.after_prompt or rows == 0 or start + rows > end or start + ringRows(c) < end) return null;
+        const out = s.ptaps.slice(u16, @as(usize, rows) * w);
+        for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((start + i) % ringRows(c)) * w ..][0..w]);
+        if (s.dspine2_cap) |*cap| cap.fillOrdered(start, rows);
+        return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = rows, .stride = @intCast(w) };
     }
 };

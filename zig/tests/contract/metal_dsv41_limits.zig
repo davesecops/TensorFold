@@ -40,6 +40,10 @@ pub fn launchOf(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch,
         if (!assemble) return @as(Launch, undefined);
         return .{ .decl = d, .function = fun, .here = sources.dsv41.dense_mxfp4, .pre_m5 = sources.dsv41.dense_mxfp4 };
     }
+    if (std.mem.startsWith(u8, d.name, "dsv41 laneq3 ")) {
+        if (!assemble) return @as(Launch, undefined);
+        return .{ .decl = d, .function = fun, .here = sources.dsv41.laneq3p0_routed, .pre_m5 = sources.dsv41.laneq3p0_routed };
+    }
     if (std.mem.startsWith(u8, d.name, "dsv41 dspark attn ")) {
         if (!assemble) return @as(Launch, undefined);
         return .{ .decl = d, .function = fun, .here = sources.dsv41.dspark_attn, .pre_m5 = sources.dsv41.dspark_attn };
