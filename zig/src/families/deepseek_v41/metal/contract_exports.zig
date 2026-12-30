@@ -8,6 +8,7 @@ pub const fp8_tile = @import("fp8_tile.zig");
 pub const attn = @import("csa2_attn.zig");
 pub const csa2_sgmm = @import("csa2_sgmm.zig");
 pub const experts = @import("experts.zig");
+pub const experts_laneq3 = @import("experts_laneq3.zig");
 pub const experts_exl3 = @import("experts_exl3.zig");
 pub const exl3_lane = @import("exl3_lane.zig");
 pub const prompt_scratch = @import("prompt_scratch.zig");
