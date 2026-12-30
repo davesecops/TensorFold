@@ -1,4 +1,4 @@
-//! Pure-CPU reference oracle for LaneQ-3.0 64-centroid antipodal 2D Pair-LUT packing, FWHT-128, and E4M3 AQ.
+//! Pure-CPU reference oracle for LaneQ-3.0 64-centroid antipodal 2D Pair-LUT packing, FWHT-128, E4M3 AQ, and MMA tiles.
 const std = @import("std");
 
 /// Exact 32-entry 2D antipodal Pair-LUT (64 centroids) matching `laneq3p0.c` / `laneq3p0_routed.metal`.
@@ -25,7 +25,7 @@ pub fn lq3Get5(w0: u32, w1: u32, z: u32, j: u32) u32 {
 
 pub fn bf16Round(v: f32) u16 {
     const b: u32 = @bitCast(v);
-    return if (std.math.isNan(v)) 0x7fc0 else @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+    return if (std.math.isNan(v)) 0x7fc0 else @truncate((b +% 0x7fff +% ((b >> 16) & 1)) >> 16);
 }
 
 pub fn bf16ToF32(bits: u16) f32 {
@@ -59,28 +59,67 @@ pub fn kH128(in: []const f32, signs: []const u32, out: []f32) void {
     }
 }
 
-/// Exact block-32 E4M3 activation quantization matching `lq3_act_quant_bf16_block32`.
+fn e4m3Exp(amax: f32) i32 {
+    const x: f32 = @max(amax, 1e-4) * (1.0 / 448.0);
+    const b: u32 = @bitCast(x);
+    return @as(i32, @intCast((b >> 23) & 0xFF)) - 127 + @as(i32, if ((b & 0x7FFFFF) != 0) 1 else 0);
+}
+
+fn e4m3Pow2(e: i32) f32 {
+    return @bitCast(@as(u32, @intCast(e + 127)) << 23);
+}
+
+fn rintEvenU32(x: f32) u32 {
+    const f = @floor(x);
+    const d = x - f;
+    const fi: u32 = @intFromFloat(f);
+    if (d > 0.5) return fi + 1;
+    if (d < 0.5) return fi;
+    return if ((fi & 1) != 0) fi + 1 else fi;
+}
+
+fn e4m3Code(a: f32, neg: bool) u32 {
+    const b: u32 = @bitCast(a);
+    const br: u32 = b +% 0x7FFFF +% ((b >> 20) & 1);
+    const c: u32 = if (a < 0.015625)
+        rintEvenU32(a * 512.0)
+    else
+        (((br >> 23) - 120) << 3) | ((br >> 20) & 7);
+    return if (neg) (c | 0x80) else c;
+}
+
+fn e4m3Val(c: u32) f32 {
+    const hbits: u16 = @intCast(((c & 0x7F) << 7) | ((c & 0x80) << 8));
+    const h: f16 = @bitCast(hbits);
+    return @as(f32, @floatCast(h)) * 256.0;
+}
+
+/// Bit-exact block-32 E4M3 activation quantization matching `lq3_e4m3_quant_bf16` & `laneq_apply_swiglu_bf16`.
 pub fn actQuantBlock32(vals: *[32]f32) void {
+    var vq: [32]f32 = undefined;
     var amax: f32 = 0.0;
-    for (vals.*) |v| amax = @max(amax, @abs(v));
-    if (amax == 0.0 or !std.math.isFinite(amax)) return;
-    const raw_scale = @max(amax, 1e-4) / 448.0;
-    const bits: u32 = @bitCast(raw_scale);
-    const exp: i32 = @as(i32, @intCast((bits >> 23) & 0xFF)) - 127;
-    const shift: i32 = if ((bits & 0x7FFFFF) != 0) exp + 1 else exp;
-    const sc: f32 = std.math.ldexp(@as(f32, 1.0), shift);
-    const inv_sc: f32 = 1.0 / sc;
-    for (vals) |*vp| {
-        const x = std.math.clamp(vp.* * inv_sc, -448.0, 448.0);
-        const ax = @abs(x);
-        const q: f32 = if (ax == 0.0) 0.0 else if (ax < 0.015625)
-            @round(ax * 512.0) / 512.0
-        else blk: {
-            const eb: i32 = @intFromFloat(@floor(@log2(ax)));
-            const qstep = std.math.ldexp(@as(f32, 1.0), eb - 3);
-            break :blk @round(ax / qstep) * qstep;
-        };
-        vp.* = bf16ToF32(bf16Round((if (x < 0.0) -q else q) * sc));
+    var bad = false;
+    for (vals.*, 0..) |raw, j| {
+        const v = bf16ToF32(bf16Round(raw));
+        vq[j] = v;
+        if (std.math.isFinite(v)) {
+            amax = @max(amax, @abs(v));
+        } else {
+            bad = true;
+        }
+    }
+    if (bad) {
+        const nan_bf = bf16ToF32(0x7fc0);
+        for (vals) |*vp| vp.* = nan_bf;
+        return;
+    }
+    const e = e4m3Exp(amax);
+    const inv_sc = e4m3Pow2(-e);
+    const sc = e4m3Pow2(e);
+    for (vals, 0..) |*vp, j| {
+        const scaled = @min(@abs(vq[j]) * inv_sc, 448.0);
+        const q = e4m3Val(e4m3Code(scaled, std.math.signbit(vq[j]))) * sc;
+        vp.* = bf16ToF32(bf16Round(q));
     }
 }
 
@@ -97,7 +136,10 @@ pub fn packMatrix(a: std.mem.Allocator, w: []const f32, N: usize, K: usize, sign
         kH128(w[row * K ..][0..K], signs, rot);
         var s2: f64 = 0.0;
         for (rot) |v| s2 += @as(f64, v) * @as(f64, v);
-        if (s2 <= 0.0) { row_scale[row] = 0.0; continue; }
+        if (s2 <= 0.0) {
+            row_scale[row] = 0.0;
+            continue;
+        }
         const inv_rms: f32 = @floatCast(1.0 / @sqrt(s2 / @as(f64, @floatFromInt(K))));
         var dot_wq: f64 = 0.0;
         var sum_q2: f64 = 0.0;
@@ -123,9 +165,17 @@ pub fn packMatrix(a: std.mem.Allocator, w: []const f32, N: usize, K: usize, sign
                         const c0: f32 = @floatCast(cp[0]);
                         const c1: f32 = @floatCast(cp[1]);
                         const dp = (z0 - c0) * (z0 - c0) + (z1 - c1) * (z1 - c1);
-                        if (dp < best_d) { best_d = dp; best_i = ci; best_s = false; }
+                        if (dp < best_d) {
+                            best_d = dp;
+                            best_i = ci;
+                            best_s = false;
+                        }
                         const dn = (z0 + c0) * (z0 + c0) + (z1 + c1) * (z1 + c1);
-                        if (dn < best_d) { best_d = dn; best_i = ci; best_s = true; }
+                        if (dn < best_d) {
+                            best_d = dn;
+                            best_i = ci;
+                            best_s = true;
+                        }
                     }
                     const qp = bookPair(best_i, best_s);
                     const q0: f64 = @floatCast(qp[0]);
@@ -135,10 +185,14 @@ pub fn packMatrix(a: std.mem.Allocator, w: []const f32, N: usize, K: usize, sign
                     if (best_s) sgn_mask |= @as(u16, 1) << @intCast(j);
                     const bit: u7 = @intCast(j * 5);
                     const v: u64 = @intCast(best_i & 31);
-                    if (bit <= 59) q64 |= v << @intCast(bit) else if (bit < 64) {
+                    if (bit <= 59) {
+                        q64 |= v << @intCast(bit);
+                    } else if (bit < 64) {
                         q64 |= v << @intCast(bit);
                         t16 |= @intCast(v >> @intCast(64 - bit));
-                    } else t16 |= @intCast(v << @intCast(bit - 64));
+                    } else {
+                        t16 |= @intCast(v << @intCast(bit - 64));
+                    }
                 }
                 const lane = (rn << 2) | g32;
                 qlo_u32[slab * 64 + 2 * lane] = @truncate(q64);
@@ -150,8 +204,8 @@ pub fn packMatrix(a: std.mem.Allocator, w: []const f32, N: usize, K: usize, sign
     }
 }
 
-/// Decodes one packed LaneQ-3.0 2D Pair-LUT matrix dot product (scalar FP32 acc vs MMA FP16-input FP32 acc).
-pub fn matvecPacked(x_rot: []const f32, q_lo: []const u8, q_hi_sgn: []const u8, row_scale: []const f32, N: usize, K: usize, mma_fp16: bool, out: []f32) void {
+/// Scalar decode matvec mirroring `lq3_project` (BF16 X input, half2 W, FP32 acc).
+pub fn matvecPacked(x_rot: []const f32, q_lo: []const u8, q_hi_sgn: []const u8, row_scale: []const f32, N: usize, K: usize, out: []f32) void {
     const qlo_u32: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, q_lo));
     const qhs_u32: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, q_hi_sgn));
     const n_kb = K / 128;
@@ -169,14 +223,88 @@ pub fn matvecPacked(x_rot: []const f32, q_lo: []const u8, q_hi_sgn: []const u8, 
                     const id = lq3Get5(w0, w1, hi, @intCast(j));
                     const neg = ((hi >> @intCast(16 + j)) & 1) != 0;
                     const wp = bookPair(id, neg);
-                    const x0 = x_rot[k_off + 2 * j];
-                    const x1 = x_rot[k_off + 2 * j + 1];
-                    if (mma_fp16) {
-                        acc[rn] += @as(f32, @as(f16, @floatCast(x0))) * @as(f32, wp[0]) + @as(f32, @as(f16, @floatCast(x1))) * @as(f32, wp[1]);
-                    } else acc[rn] += x0 * @as(f32, wp[0]) + x1 * @as(f32, wp[1]);
+                    const x0 = bf16ToF32(bf16Round(x_rot[k_off + 2 * j]));
+                    const x1 = bf16ToF32(bf16Round(x_rot[k_off + 2 * j + 1]));
+                    acc[rn] += x0 * @as(f32, wp[0]) + x1 * @as(f32, wp[1]);
                 }
             };
         }
         for (0..8) |rn| out[nb * 8 + rn] = acc[rn] * row_scale[nb * 8 + rn];
+    }
+}
+
+/// Tiled MMA prefill oracle mirroring `tf_dsv41_lq3_prefill_{w13,w2}_mma` (BM=32 stride 136, gather, 8x8 FP16->FP32).
+pub fn mmaTileMatmul(
+    x_buf: []const f32,
+    pairs: ?[]const u32,
+    out_base: u32,
+    nhits: u32,
+    topk: u32,
+    q_lo: []const u8,
+    q_hi_sgn: []const u8,
+    row_scale: []const f32,
+    N: usize,
+    K: usize,
+    out: []f32,
+) void {
+    const qlo_u32: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, q_lo));
+    const qhs_u32: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, q_hi_sgn));
+    const blocks = K / 128;
+    const rows = @min(nhits, 32);
+    var tg_x: [32 * 136]f16 = undefined;
+    var tg_w: [32 * 136]f16 = undefined;
+    var tg_acc: [32 * 32]f32 = undefined;
+
+    var n_tile: usize = 0;
+    while (n_tile < N) : (n_tile += 32) {
+        @memset(&tg_acc, 0.0);
+        for (0..blocks) |g| {
+            @memset(&tg_x, @as(f16, 0.0));
+            for (0..rows) |r| {
+                const tok: usize = if (pairs) |ps| ps[out_base + r] / topk else out_base + r;
+                for (0..128) |kk| {
+                    const xv = bf16ToF32(bf16Round(x_buf[tok * K + g * 128 + kk]));
+                    tg_x[r * 136 + kk] = @floatCast(xv);
+                }
+            }
+            @memset(&tg_w, @as(f16, 0.0));
+            for (0..4) |sg| {
+                const nb = (n_tile / 8) + sg;
+                if (nb * 8 >= N) break;
+                const slab = nb * blocks + g;
+                for (0..8) |rn| for (0..4) |g32| {
+                    const lane = (rn << 2) | g32;
+                    const w0 = qlo_u32[slab * 64 + 2 * lane];
+                    const w1 = qlo_u32[slab * 64 + 2 * lane + 1];
+                    const hi = qhs_u32[slab * 32 + lane];
+                    for (0..16) |j| {
+                        const wp = bookPair(lq3Get5(w0, w1, hi, @intCast(j)), ((hi >> @intCast(16 + j)) & 1) != 0);
+                        const w_row = sg * 8 + rn;
+                        tg_w[w_row * 136 + g32 * 32 + 2 * j] = wp[0];
+                        tg_w[w_row * 136 + g32 * 32 + 2 * j + 1] = wp[1];
+                    }
+                };
+            }
+            var kk: usize = 0;
+            while (kk < 128) : (kk += 8) {
+                for (0..4) |sg| {
+                    for (0..32) |m| {
+                        for (0..8) |dn| {
+                            var s: f32 = 0.0;
+                            for (0..8) |dk| {
+                                s += @as(f32, tg_x[m * 136 + kk + dk]) * @as(f32, tg_w[(sg * 8 + dn) * 136 + kk + dk]);
+                            }
+                            tg_acc[m * 32 + sg * 8 + dn] += s;
+                        }
+                    }
+                }
+            }
+        }
+        for (0..rows) |r| {
+            for (0..32) |dn| {
+                const n = n_tile + dn;
+                if (n < N) out[(out_base + r) * N + n] = tg_acc[r * 32 + dn] * row_scale[n];
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-// Pure C11 SHA-256, F_NOCACHE positional I/O, and strict safetensors reader for pack_dsv41_laneq3.
+// Pure C11 SHA-256, F_NOCACHE positional I/O, JSON scanner, and strict safetensors reader.
 #ifndef PACK_DSV41_IO_H
 #define PACK_DSV41_IO_H
 
@@ -18,9 +18,24 @@ void lq_sha256_final(LqSha256* ctx, uint8_t digest[32]);
 void lq_sha256_hex(const uint8_t digest[32], char hex_out[65]);
 int  lq_sha256_file(const char* path, uint64_t* size_out, char hex_out[65]);
 
-void lq_set_nocache(int fd);
+int  lq_set_nocache(int fd);
 int  lq_pread_all(int fd, void* buf, size_t len, uint64_t off);
 int  lq_pwrite_all(int fd, const void* buf, size_t len, uint64_t off);
+
+typedef int (*LqDirSyncFn)(const char* dir);
+void lq_set_dir_sync_fn(LqDirSyncFn fn);
+int  lq_fsync_dir(const char* dir);
+
+typedef struct {
+  const char* s;
+  size_t n;
+  size_t p;
+} LqJScan;
+
+void lq_j_ws(LqJScan* j);
+int  lq_j_str(LqJScan* j, char* out, size_t cap);
+int  lq_j_u64(LqJScan* j, uint64_t* out);
+int  lq_j_skip(LqJScan* j, int depth);
 
 typedef struct {
   char*    name;
@@ -46,6 +61,9 @@ typedef struct {
 int  lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap);
 void lq_store_close(LqSafeStore* st);
 const LqTensorEntry* lq_store_find(const LqSafeStore* st, const char* name);
+int  lq_store_validate_mxfp4(
+    const LqSafeStore* st, const char* prefix, uint32_t N, uint32_t K,
+    const LqTensorEntry** ew_out, const LqTensorEntry** es_out, char* err, size_t err_cap);
 int  lq_store_read_mxfp4(
     const LqSafeStore* st, const char* prefix, uint32_t N, uint32_t K,
     uint8_t* weight_out, uint8_t* scale_out, char* err, size_t err_cap);

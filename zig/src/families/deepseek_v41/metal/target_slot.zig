@@ -4,9 +4,37 @@ const mtl = @import("metal");
 const kv = @import("kv.zig");
 const prompt = @import("prompt.zig");
 const vrows = @import("vision_rows.zig");
+const prep = @import("vision_prep.zig");
 const dspine2_ctx = @import("dspine2_ctx.zig");
 const Config = @import("dsv41").config.Config;
 const iface = @import("dsv41").iface;
+
+/// The shortest system part kept on its own for later conversations.
+pub const min_shared: usize = 256;
+
+/// `ids` with each image position replaced by its virtual id (the prompt cache's and the Engram hash's view of it).
+pub fn withVids(a: std.mem.Allocator, ids: []const u32, images: []const vrows.Image) ![]u32 {
+    const out = try a.dupe(u32, ids);
+    errdefer a.free(out);
+    for (images) |im| {
+        if (@as(u64, im.at) + im.tokens > ids.len) return error.BadImageSpan;
+        for (0..im.tokens) |p| out[im.at + p] = prep.vid(im.hash, @intCast(p));
+    }
+    return out;
+}
+
+/// Extra kept states (0: none): before the first user turn, and before a thinking prompt's closing <think>.
+pub fn keepPoints(c: *const Config, cache_on: bool, opt_prompt: prompt.Opts, ids: []const u32, at: u32) [2]u32 {
+    const n = ids.len;
+    var out: [2]u32 = .{ 0, 0 };
+    if (!cache_on) return out;
+    if (std.mem.indexOfScalar(u32, ids, c.user)) |u| {
+        const floor = if (opt_prompt.isReplay()) @max(min_shared, prompt.keptOf(c, opt_prompt)) else min_shared;
+        if (u >= floor and u > at) out[0] = @intCast(u);
+    }
+    if (!opt_prompt.isReplay() and n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
+    return out;
+}
 
 /// The taps ring's rows: the drafter's context window.
 pub fn ringRows(c: *const Config) u32 {

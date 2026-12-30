@@ -31,8 +31,6 @@ const lanes = host.lanes;
 const Config = host.config.Config;
 const Allocator = std.mem.Allocator;
 const R = pipelines.max_rows;
-/// The shortest system part kept on its own for later conversations.
-const min_shared: usize = 256;
 /// What the target reads and borrows: the device, kernels, RoPE tables, layer scratch, weights and Engram rows.
 pub const Env = struct {
     device: mtl.Device,
@@ -265,15 +263,8 @@ pub const Target = struct {
         return if (slot < t.slots.len) t.slots[slot].resumed else 0;
     }
 
-    /// `ids` with each image position replaced by its virtual id (the prompt cache's and the Engram hash's view of it).
     fn withVids(t: *Target, ids: []const u32, images: []const vrows.Image) ![]u32 {
-        const out = try t.a.dupe(u32, ids);
-        errdefer t.a.free(out);
-        for (images) |im| {
-            if (@as(u64, im.at) + im.tokens > ids.len) return error.BadImageSpan;
-            for (0..im.tokens) |p| out[im.at + p] = prep.vid(im.hash, @intCast(p));
-        }
-        return out;
+        return slot_mod.withVids(t.a, ids, images);
     }
     fn scoredPrompt(p: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64, k: u8, r: *Row, finish_: bool) anyerror!u32 {
         const t = self(p);
@@ -401,26 +392,23 @@ pub const Target = struct {
 
     /// Extra kept states (0: none): before the first user turn, and before a thinking prompt's closing <think>.
     pub fn keepPoints(t: *const Target, ids: []const u32, at: u32) [2]u32 {
-        const c = t.env.c;
-        const n = ids.len;
-        var out: [2]u32 = .{ 0, 0 };
-        if (!t.cache.on()) return out;
-        // a fresh conversation shares the system text and tools, which end where the first user turn starts
-        if (std.mem.indexOfScalar(u32, ids, c.user)) |u| {
-            const floor = if (t.opt.prompt.isReplay()) @max(min_shared, prompt.keptOf(c, t.opt.prompt)) else min_shared;
-            if (u >= floor and u > at) out[0] = @intCast(u);
-        }
-        if (!t.opt.prompt.isReplay() and n >= 2 and ids[n - 1] == c.think_open and ids[n - 2] == c.assistant and n - 1 > @max(at, out[0])) out[1] = @intCast(n - 1);
-        return out;
+        return slot_mod.keepPoints(t.env.c, t.cache.on(), t.opt.prompt, ids, at);
     }
     pub fn promptEnv(t: *const Target) prompt.Env {
         const e = t.env;
         return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
     }
     /// The taps of the prompt's last rows in order, for `taps` after a prefill.
-    pub fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void { s.ringPut(t.env.c, pos, row); }
-    pub fn fillPromptTaps(t: *const Target, s: *Slot, n: u32) void { s.fillPromptTaps(t.env.c, n); }
-    pub fn fail(t: *Target, e: anyerror) anyerror { if (e == error.CommandBufferFailed) t.failed = true; return e; }
+    pub fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
+        s.ringPut(t.env.c, pos, row);
+    }
+    pub fn fillPromptTaps(t: *const Target, s: *Slot, n: u32) void {
+        s.fillPromptTaps(t.env.c, n);
+    }
+    pub fn fail(t: *Target, e: anyerror) anyerror {
+        if (e == error.CommandBufferFailed) t.failed = true;
+        return e;
+    }
 
     // windows ------------------------------------------------------------------------------------------------------
 
@@ -546,7 +534,9 @@ pub const Target = struct {
         t.stats.rewinds += 1;
     }
 
-    pub fn commitTaps(t: *const Target, s: *Slot, m: u32) void { s.commitTaps(t.env.c, m); }
+    pub fn commitTaps(t: *const Target, s: *Slot, m: u32) void {
+        s.commitTaps(t.env.c, m);
+    }
 
     /// Committed rows' taps [start, start + rows) from the ring, in order, in the prompt-taps buffer.
     fn history(ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?iface.Taps {

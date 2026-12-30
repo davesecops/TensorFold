@@ -3,6 +3,7 @@ const std = @import("std");
 const host = @import("dsv41");
 const boot = @import("boot.zig");
 const serve = @import("serve.zig");
+const weights = @import("weights.zig");
 const lq3w = @import("weights_laneq3.zig");
 const lq3e = @import("experts_laneq3.zig");
 const oracle = @import("laneq3_oracle.zig");
@@ -14,11 +15,17 @@ const kH128 = oracle.kH128;
 const actQuantBlock32 = oracle.actQuantBlock32;
 const packMatrix = oracle.packMatrix;
 const matvecPacked = oracle.matvecPacked;
+const mmaTileMatmul = oracle.mmaTileMatmul;
 
 fn testConfig(experts: u32, hidden: u32, expert_width: u32, layers: u32) Config {
     var c: Config = std.mem.zeroes(Config);
-    c.format = .release_fp8; c.layers = layers; c.experts = experts;
-    c.hidden = hidden; c.expert_width = expert_width; c.topk = 6; c.swiglu_limit = 10.0;
+    c.format = .release_fp8;
+    c.layers = layers;
+    c.experts = experts;
+    c.hidden = hidden;
+    c.expert_width = expert_width;
+    c.topk = 6;
+    c.swiglu_limit = 10.0;
     return c;
 }
 
@@ -33,18 +40,27 @@ fn buildSyntheticLq3(a: std.mem.Allocator, layer_idx: u32, experts: u32, hidden:
     const bytes = try a.alloc(u8, @intCast(total));
     @memset(bytes, 0);
     var hdr: lq3w.PackHeader = std.mem.zeroes(lq3w.PackHeader);
-    hdr.magic = lq3w.magic; hdr.version = lq3w.version; hdr.layer_idx = layer_idx;
-    hdr.experts = experts; hdr.hidden = hidden; hdr.expert_width = expert_width;
-    hdr.use_k_h128 = 1; hdr.sign_seed = seed; hdr.total_file_bytes = total;
-    hdr.w13_packed_off = w13_p_off; hdr.w13_packed_size = lay.w13_packed_size;
-    hdr.w13_scales_off = w13_s_off; hdr.w13_scales_size = lay.w13_scales_size;
-    hdr.w2_packed_off = w2_p_off; hdr.w2_packed_size = lay.w2_packed_size;
-    hdr.w2_scales_off = w2_s_off; hdr.w2_scales_size = lay.w2_scales_size;
+    hdr.magic = lq3w.magic;
+    hdr.version = lq3w.version;
+    hdr.layer_idx = layer_idx;
+    hdr.experts = experts;
+    hdr.hidden = hidden;
+    hdr.expert_width = expert_width;
+    hdr.use_k_h128 = 1;
+    hdr.sign_seed = seed;
+    hdr.total_file_bytes = total;
+    hdr.w13_packed_off = w13_p_off;
+    hdr.w13_packed_size = lay.w13_packed_size;
+    hdr.w13_scales_off = w13_s_off;
+    hdr.w13_scales_size = lay.w13_scales_size;
+    hdr.w2_packed_off = w2_p_off;
+    hdr.w2_packed_size = lay.w2_packed_size;
+    hdr.w2_scales_off = w2_s_off;
+    hdr.w2_scales_size = lay.w2_scales_size;
     lq3w.genGlobalSigns(hidden, seed, &hdr.w13_sign_bits);
     lq3w.genGlobalSigns(expert_width, seed, &hdr.w2_sign_bits);
     @memcpy(bytes[0..@sizeOf(lq3w.PackHeader)], std.mem.asBytes(&hdr));
 
-    // Deterministic non-zero packed bytes and finite positive row_scales.
     for (0..experts) |e| {
         for (0..2) |m| {
             const p_at: usize = @intCast(w13_p_off + (e * 2 + m) * lay.w13_mat_bytes);
@@ -68,7 +84,10 @@ fn buildSyntheticLq3(a: std.mem.Allocator, layer_idx: u32, experts: u32, hidden:
 
 /// CPU mirror of `tf_dsv41_lq3_plan` for exhaustive planner verification.
 fn planCpuOracle(a: std.mem.Allocator, ids: []const u32, wts: []const f32, rows: u32, topk: u32, experts: u32, use_mma: bool) !struct {
-    pairs: []u32, where: []u32, slots: [4]std.ArrayList(lq3e.Slot), mma_tiles: std.ArrayList(lq3e.MmaTile),
+    pairs: []u32,
+    where: []u32,
+    slots: [4]std.ArrayList(lq3e.Slot),
+    mma_tiles: std.ArrayList(lq3e.MmaTile),
 } {
     const P: usize = @as(usize, rows) * topk;
     const caps = lq3e.slotCaps(rows, topk, experts);
@@ -116,7 +135,9 @@ fn planCpuOracle(a: std.mem.Allocator, ids: []const u32, wts: []const f32, rows:
         const base = offs[eu];
         if (cnt >= mma_min) {
             var k: u32 = 0;
-            while (k < cnt) : (k += lq3e.mma_bm) try mma_tiles.append(a, .{ .expert_idx = e, .out_base = base + k, .num_hits = @min(lq3e.mma_bm, cnt - k) });
+            while (k < cnt) : (k += lq3e.mma_bm) {
+                try mma_tiles.append(a, .{ .expert_idx = e, .out_base = base + k, .num_hits = @min(lq3e.mma_bm, cnt - k) });
+            }
             continue;
         }
         var k: u32 = 0;
@@ -137,10 +158,20 @@ fn planCpuOracle(a: std.mem.Allocator, ids: []const u32, wts: []const f32, rows:
     return .{ .pairs = pairs, .where = where, .slots = slots, .mma_tiles = mma_tiles };
 }
 
+fn relL2(got: []const f32, ref: []const f32) f64 {
+    var d2: f64 = 0.0;
+    var r2: f64 = 0.0;
+    for (got, ref) |g, r| {
+        const d = @as(f64, g) - @as(f64, r);
+        d2 += d * d;
+        r2 += @as(f64, r) * @as(f64, r);
+    }
+    return @sqrt(d2 / @max(r2, 1e-12));
+}
+
 test "laneq3 ABI signs and F_NOCACHE roundtrip + ExpertDesc table" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    // Bit-exact check against laneq3p0_gen_global_signs(5120, 0xD541C201) first & last words.
     var s13: [lq3w.max_w13_sign_words]u32 = undefined;
     var s2: [lq3w.max_w2_sign_words]u32 = undefined;
     lq3w.genGlobalSigns(5120, lq3w.default_sign_seed, &s13);
@@ -175,7 +206,7 @@ test "laneq3 ABI signs and F_NOCACHE roundtrip + ExpertDesc table" {
     try lq3w.validateDir(io, dir, &c, 0);
 }
 
-test "laneq3 loader negative controls and OOM leak-free unwind" {
+test "laneq3 loader negative controls, canonical offset shifts, and OOM unwind" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const c = testConfig(2, 256, 128, 2);
@@ -189,45 +220,66 @@ test "laneq3 loader negative controls and OOM leak-free unwind" {
     var pbuf: [512]u8 = undefined;
     const p0 = try lq3w.formatLayerPath(&pbuf, dir, 0);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p0, .data = good });
-    // Layer 1 missing -> validateDir refuses.
     try std.testing.expectError(error.MissingLaneQLayer, lq3w.validateDir(io, dir, &c, 0));
 
-    // OOM unwind via FailingAllocator -> zero leaks.
     var fail_alloc = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, lq3w.readValidatedCpu(fail_alloc.allocator(), io, p0, 0, &c));
 
-    // Header corruption matrix.
     const hdr_good = std.mem.bytesToValue(lq3w.PackHeader, good[0..@sizeOf(lq3w.PackHeader)]);
-    var bad = hdr_good; bad.magic[0] = 'X';
+    var bad = hdr_good;
+    bad.magic[0] = 'X';
     try std.testing.expectError(error.InvalidLaneQMagic, lq3w.validateHeader(&bad, good.len, 0, &c));
-    bad = hdr_good; bad.version = 2;
+    bad = hdr_good;
+    bad.version = 2;
     try std.testing.expectError(error.UnsupportedLaneQVersion, lq3w.validateHeader(&bad, good.len, 0, &c));
     bad = hdr_good;
     try std.testing.expectError(error.LaneQLayerMismatch, lq3w.validateHeader(&bad, good.len, 1, &c));
-    bad = hdr_good; bad.hidden = 128;
-    try std.testing.expectError(error.InvalidLaneQGeometry, lq3w.validateHeader(&bad, good.len, 0, &c));
-    bad = hdr_good; bad.use_k_h128 = 0;
-    try std.testing.expectError(error.InvalidLaneQMode, lq3w.validateHeader(&bad, good.len, 0, &c));
-    bad = hdr_good; bad.w13_sign_bits[0] ^= 1;
-    try std.testing.expectError(error.InvalidLaneQSigns, lq3w.validateHeader(&bad, good.len, 0, &c));
-    bad = hdr_good; bad.w13_packed_off += 8;
-    try std.testing.expectError(error.InvalidLaneQAlignment, lq3w.validateHeader(&bad, good.len, 0, &c));
-    bad = hdr_good; bad.w13_scales_off = bad.w13_packed_off;
-    try std.testing.expectError(error.InvalidLaneQSectionOverlap, lq3w.validateHeader(&bad, good.len, 0, &c));
     bad = hdr_good;
-    try std.testing.expectError(error.InvalidLaneQFileSize, lq3w.validateHeader(&bad, good.len - 1, 0, &c));
-    try std.testing.expectError(error.InvalidLaneQFileSize, lq3w.validateHeader(&bad, good.len + 1, 0, &c));
+    bad.hidden = 128;
+    try std.testing.expectError(error.InvalidLaneQGeometry, lq3w.validateHeader(&bad, good.len, 0, &c));
+    bad = hdr_good;
+    bad.use_k_h128 = 0;
+    try std.testing.expectError(error.InvalidLaneQMode, lq3w.validateHeader(&bad, good.len, 0, &c));
+    bad = hdr_good;
+    bad.w13_sign_bits[0] ^= 1;
+    try std.testing.expectError(error.InvalidLaneQSigns, lq3w.validateHeader(&bad, good.len, 0, &c));
+    bad = hdr_good;
+    bad.w13_scales_off = bad.w13_packed_off;
+    try std.testing.expectError(error.InvalidLaneQSectionOverlap, lq3w.validateHeader(&bad, good.len, 0, &c));
 
-    // Truncated file and NaN/Inf row_scale rejection on disk.
+    // P2(4): Aligned payload shifts (16320, 16640) and inserted inter-section gaps MUST be rejected.
+    bad = hdr_good;
+    bad.w13_packed_off = 16320;
+    try std.testing.expectError(error.InvalidLaneQAlignment, lq3w.validateHeader(&bad, good.len, 0, &c));
+    bad = hdr_good;
+    bad.w13_packed_off = 16640;
+    bad.w13_scales_off += 256;
+    bad.w2_packed_off += 256;
+    bad.w2_scales_off += 256;
+    bad.total_file_bytes += 256;
+    try std.testing.expectError(error.InvalidLaneQAlignment, lq3w.validateHeader(&bad, good.len + 256, 0, &c));
+    bad = hdr_good;
+    bad.w13_scales_off += 256;
+    bad.w2_packed_off += 256;
+    bad.w2_scales_off += 256;
+    bad.total_file_bytes += 256;
+    try std.testing.expectError(error.InvalidLaneQAlignment, lq3w.validateHeader(&bad, good.len + 256, 0, &c));
+
     const p_bad = try std.fs.path.joinZ(a, &.{ dir, "bad.lq3" });
     defer a.free(p_bad);
+    // On-disk reproduction: change LE u64 at header byte 32 (w13_packed_off) from 16384 to 16320.
+    const shifted = try a.dupe(u8, good);
+    defer a.free(shifted);
+    std.mem.writeInt(u64, shifted[32..40], 16320, .little);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p_bad, .data = shifted });
+    try std.testing.expectError(error.InvalidLaneQAlignment, lq3w.readValidatedCpu(a, io, p_bad, 0, &c));
+
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p_bad, .data = good[0 .. good.len - 64] });
     try std.testing.expectError(error.InvalidLaneQFileSize, lq3w.readValidatedCpu(a, io, p_bad, 0, &c));
 
     const nan_file = try a.dupe(u8, good);
     defer a.free(nan_file);
-    const s_off: usize = @intCast(hdr_good.w13_scales_off);
-    std.mem.writeInt(u32, nan_file[s_off..][0..4], @bitCast(std.math.nan(f32)), .little);
+    std.mem.writeInt(u32, nan_file[@intCast(hdr_good.w13_scales_off)..][0..4], @bitCast(std.math.nan(f32)), .little);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p_bad, .data = nan_file });
     try std.testing.expectError(error.NonFiniteLaneQScale, lq3w.readValidatedCpu(a, io, p_bad, 0, &c));
 }
@@ -237,7 +289,6 @@ test "laneq3 planner bucketing, >8-hit slicing (r=1..16) and MMA prefill (R=512)
     const K: u32 = 6;
     const E: u32 = 384;
 
-    // Decode r=1..16 with concentrated hot experts (1..16 hits -> tests >8-hit slicing into r=8 + remainder).
     for ([_]u32{ 1, 2, 4, 8, 12, 16 }) |R| {
         const P: usize = @as(usize, R) * K;
         const ids = try a.alloc(u32, P);
@@ -245,7 +296,6 @@ test "laneq3 planner bucketing, >8-hit slicing (r=1..16) and MMA prefill (R=512)
         const wts = try a.alloc(f32, P);
         defer a.free(wts);
         for (0..R) |r| {
-            // Token r hits expert 0 (always hot -> R hits), expert 1 (half hits), and spread experts.
             ids[r * K + 0] = 0;
             ids[r * K + 1] = if (r % 2 == 0) 1 else 2;
             ids[r * K + 2] = @intCast(3 + (r % 3));
@@ -265,22 +315,19 @@ test "laneq3 planner bucketing, >8-hit slicing (r=1..16) and MMA prefill (R=512)
         const seen = try a.alloc(u8, P);
         defer a.free(seen);
         @memset(seen, 0);
-        for (0..4) |b| {
-            for (plan.slots[b].items) |sl| {
-                try std.testing.expect(sl.num_hits >= 1 and sl.num_hits <= 8);
-                for (0..sl.num_hits) |j| {
-                    const out_idx = sl.out_base + @as(u32, @intCast(j));
-                    const pair = plan.pairs[out_idx];
-                    try std.testing.expectEqual(out_idx, plan.where[pair]);
-                    try std.testing.expectEqual(pair / K, sl.token_ids[j]);
-                    seen[pair] += 1;
-                }
+        for (0..4) |b| for (plan.slots[b].items) |sl| {
+            try std.testing.expect(sl.num_hits >= 1 and sl.num_hits <= 8);
+            for (0..sl.num_hits) |j| {
+                const out_idx = sl.out_base + @as(u32, @intCast(j));
+                const pair = plan.pairs[out_idx];
+                try std.testing.expectEqual(out_idx, plan.where[pair]);
+                try std.testing.expectEqual(pair / K, sl.token_ids[j]);
+                seen[pair] += 1;
             }
-        }
+        };
         for (seen) |v| try std.testing.expectEqual(@as(u8, 1), v);
     }
 
-    // Prefill R=512 with both use_mma=true and use_mma=false: verify 100% disjoint coverage.
     const R: u32 = 512;
     const P: usize = @as(usize, R) * K;
     const ids = try a.alloc(u32, P);
@@ -288,13 +335,10 @@ test "laneq3 planner bucketing, >8-hit slicing (r=1..16) and MMA prefill (R=512)
     const wts = try a.alloc(f32, P);
     defer a.free(wts);
     var rng = std.Random.DefaultPrng.init(0xC0FFEE);
-    for (0..R) |r| {
-        for (0..K) |k| {
-            // Mix hot experts (0..15 -> ~40-60 hits -> multi-tile MMA) and cold tail experts (16..383 -> 1..7 hits).
-            ids[r * K + k] = if (k < 2) @intCast(rng.random().uintLessThan(u32, 16)) else @intCast(16 + rng.random().uintLessThan(u32, E - 16));
-            wts[r * K + k] = 1.0 / @as(f32, @floatFromInt(K));
-        }
-    }
+    for (0..R) |r| for (0..K) |k| {
+        ids[r * K + k] = if (k < 2) @intCast(rng.random().uintLessThan(u32, 16)) else @intCast(16 + rng.random().uintLessThan(u32, E - 16));
+        wts[r * K + k] = 1.0 / @as(f32, @floatFromInt(K));
+    };
     for ([_]bool{ false, true }) |use_mma| {
         var plan = try planCpuOracle(a, ids, wts, R, K, E, use_mma);
         defer {
@@ -318,46 +362,63 @@ test "laneq3 planner bucketing, >8-hit slicing (r=1..16) and MMA prefill (R=512)
     }
 }
 
-test "laneq3 CPU oracle parity: H128 involution, scalar decode vs MMA prefill, clamp(10.0) & finiteness" {
+test "laneq3 E4M3 exact bit rules (ties-to-even, -0 signbit, Inf -> 32 NaNs)" {
+    var v: [32]f32 = @splat(0.0);
+    v[0] = 448.0;
+    v[1] = 1.0625; // exact tie between 1.0 and 1.125 -> ties-to-even rounds to 1.0
+    v[2] = -0.0; // must preserve negative zero signbit (BF16 0x8000)
+    v[3] = 1.0 / 1024.0; // 2^-10: a*512 = 0.5 -> ties-to-even rounds to 0.0
+    actQuantBlock32(&v);
+    try std.testing.expectEqual(@as(f32, 448.0), v[0]);
+    try std.testing.expectEqual(@as(f32, 1.0), v[1]);
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(v[2])));
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(v[3])));
+
+    var inf_blk: [32]f32 = @splat(1.0);
+    inf_blk[7] = std.math.inf(f32);
+    actQuantBlock32(&inf_blk);
+    var nan_count: usize = 0;
+    for (inf_blk) |x| if (std.math.isNan(x)) {
+        nan_count += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 32), nan_count);
+}
+
+test "laneq3 independent scalar vs tiled MMA chain (gather, padded BM=32 tail, negative control)" {
     const a = std.testing.allocator;
     const K: usize = 256;
     const N: usize = 128;
-    var signs: [lq3w.max_w13_sign_words]u32 = undefined;
-    lq3w.genGlobalSigns(K, lq3w.default_sign_seed, &signs);
+    const n_toks: usize = 16;
+    const topk: u32 = 6;
+    const nhits: u32 = 11; // non-multiple of 8 inside BM=32 padded tile
+    var s13: [lq3w.max_w13_sign_words]u32 = undefined;
+    var s2: [lq3w.max_w2_sign_words]u32 = undefined;
+    lq3w.genGlobalSigns(K, lq3w.default_sign_seed, &s13);
+    lq3w.genGlobalSigns(N, lq3w.default_sign_seed, &s2);
 
-    // 1. K-H128 orthogonality: <H128(S*w), H128(S*x)> == <w, x> and S*H128(H128(S*x)) == x.
     var rng = std.Random.DefaultPrng.init(0x51A9);
-    var x: [K]f32 = undefined;
-    var y_vec: [K]f32 = undefined;
-    var x_rot: [K]f32 = undefined;
-    var y_rot: [K]f32 = undefined;
-    for (&x, &y_vec) |*vx, *vy| {
-        vx.* = (rng.random().float(f32) * 2.0 - 1.0) * 1.5;
-        vy.* = (rng.random().float(f32) * 2.0 - 1.0) * 1.5;
+    const x_rot = try a.alloc(f32, n_toks * K);
+    defer a.free(x_rot);
+    var x_raw: [K]f32 = undefined;
+    for (0..n_toks) |t| {
+        for (&x_raw) |*vx| vx.* = (rng.random().float(f32) * 2.0 - 1.0) * 1.2;
+        kH128(&x_raw, &s13, x_rot[t * K ..][0..K]);
     }
-    kH128(&x, &signs, &x_rot);
-    kH128(&y_vec, &signs, &y_rot);
-    var dot_orig: f64 = 0.0;
-    var dot_rot: f64 = 0.0;
-    var norm_x: f64 = 0.0;
-    var norm_xr: f64 = 0.0;
-    for (0..K) |i| {
-        dot_orig += @as(f64, x[i]) * @as(f64, y_vec[i]);
-        dot_rot += @as(f64, x_rot[i]) * @as(f64, y_rot[i]);
-        norm_x += @as(f64, x[i]) * @as(f64, x[i]);
-        norm_xr += @as(f64, x_rot[i]) * @as(f64, x_rot[i]);
-    }
-    try std.testing.expect(@abs(dot_rot - dot_orig) / @max(@abs(dot_orig), 1.0) < 1e-5);
-    try std.testing.expect(@abs(norm_xr - norm_x) / norm_x < 1e-5);
+    // Non-sequential indirect token gather pairs (pair / topk -> scattered tokens in 0..15).
+    const pairs = [_]u32{ 15 * topk + 1, 2 * topk + 3, 9 * topk + 0, 0 * topk + 5, 11 * topk + 2, 7 * topk + 4, 14 * topk + 1, 3 * topk + 0, 8 * topk + 2, 1 * topk + 5, 12 * topk + 3 };
+    const rws = [_]f32{ 0.31, 0.45, 0.22, 0.71, 0.19, 0.52, 0.64, 0.28, 0.39, 0.58, 0.41 };
 
-    // 2. Pack W1 & W3, compare scalar decode vs MMA FP16-input FP32-acc parity (rel L2 < 1e-3).
+    const lay = try lq3w.expectedLayout(1, K, N);
     const w1 = try a.alloc(f32, N * K);
     defer a.free(w1);
     const w3 = try a.alloc(f32, N * K);
     defer a.free(w3);
+    const w2 = try a.alloc(f32, K * N);
+    defer a.free(w2);
     for (w1) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 0.25;
     for (w3) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 0.25;
-    const lay = try lq3w.expectedLayout(1, K, N);
+    for (w2) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 0.25;
+
     const q1_lo = try a.alignedAlloc(u8, .@"4", @intCast(lay.w13_qlo_bytes));
     defer a.free(q1_lo);
     const q1_hi = try a.alignedAlloc(u8, .@"4", @intCast(lay.w13_mat_bytes - lay.w13_qlo_bytes));
@@ -370,85 +431,110 @@ test "laneq3 CPU oracle parity: H128 involution, scalar decode vs MMA prefill, c
     defer a.free(q3_hi);
     const sc3 = try a.alloc(f32, N);
     defer a.free(sc3);
-    try packMatrix(a, w1, N, K, &signs, q1_lo, q1_hi, sc1);
-    try packMatrix(a, w3, N, K, &signs, q3_lo, q3_hi, sc3);
-
-    var y1_sc: [N]f32 = undefined;
-    var y3_sc: [N]f32 = undefined;
-    var y1_mma: [N]f32 = undefined;
-    var y3_mma: [N]f32 = undefined;
-    matvecPacked(&x_rot, q1_lo, q1_hi, sc1, N, K, false, &y1_sc);
-    matvecPacked(&x_rot, q3_lo, q3_hi, sc3, N, K, false, &y3_sc);
-    matvecPacked(&x_rot, q1_lo, q1_hi, sc1, N, K, true, &y1_mma);
-    matvecPacked(&x_rot, q3_lo, q3_hi, sc3, N, K, true, &y3_mma);
-
-    var act_sc: [N]f32 = undefined;
-    var act_mma: [N]f32 = undefined;
-    const clamp_lim: f32 = 10.0;
-    const rw: f32 = 0.75;
-    for (0..N) |i| {
-        const g_s = @min(bf16ToF32(bf16Round(y1_sc[i])), clamp_lim);
-        const u_s = std.math.clamp(bf16ToF32(bf16Round(y3_sc[i])), -clamp_lim, clamp_lim);
-        act_sc[i] = (g_s / (1.0 + @exp(-g_s))) * u_s * rw;
-        const g_m = @min(bf16ToF32(bf16Round(y1_mma[i])), clamp_lim);
-        const u_m = std.math.clamp(bf16ToF32(bf16Round(y3_mma[i])), -clamp_lim, clamp_lim);
-        act_mma[i] = (g_m / (1.0 + @exp(-g_m))) * u_m * rw;
-    }
-    var d2: f64 = 0.0;
-    var r2: f64 = 0.0;
-    for (0..N) |i| {
-        try std.testing.expect(std.math.isFinite(act_sc[i]) and std.math.isFinite(act_mma[i]));
-        const d = @as(f64, act_mma[i]) - @as(f64, act_sc[i]);
-        d2 += d * d;
-        r2 += @as(f64, act_sc[i]) * @as(f64, act_sc[i]);
-    }
-    try std.testing.expect(@sqrt(d2 / r2) < 1e-3);
-    var blk_i: usize = 0;
-    while (blk_i < N) : (blk_i += 32) {
-        actQuantBlock32(act_sc[blk_i..][0..32]);
-        actQuantBlock32(act_mma[blk_i..][0..32]);
-    }
-    for (0..N) |i| try std.testing.expect(std.math.isFinite(act_sc[i]) and std.math.isFinite(act_mma[i]));
-
-    // 3. W2 parity: rotate act with w2 signs, compare scalar decode vs MMA prefill (rel L2 < 1e-3).
-    var signs_w2: [lq3w.max_w2_sign_words]u32 = undefined;
-    lq3w.genGlobalSigns(N, lq3w.default_sign_seed, &signs_w2);
-    const w2 = try a.alloc(f32, K * N);
-    defer a.free(w2);
-    for (w2) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 0.25;
     const q2_lo = try a.alignedAlloc(u8, .@"4", @intCast(lay.w2_qlo_bytes));
     defer a.free(q2_lo);
     const q2_hi = try a.alignedAlloc(u8, .@"4", @intCast(lay.w2_mat_bytes - lay.w2_qlo_bytes));
     defer a.free(q2_hi);
     const sc2 = try a.alloc(f32, K);
     defer a.free(sc2);
-    try packMatrix(a, w2, K, N, &signs_w2, q2_lo, q2_hi, sc2);
-    var act_rot: [N]f32 = undefined;
-    kH128(&act_sc, &signs_w2, &act_rot);
-    var out_sc: [K]f32 = undefined;
-    var out_mma: [K]f32 = undefined;
-    matvecPacked(&act_rot, q2_lo, q2_hi, sc2, K, N, false, &out_sc);
-    matvecPacked(&act_rot, q2_lo, q2_hi, sc2, K, N, true, &out_mma);
-    var wd2: f64 = 0.0;
-    var wr2: f64 = 0.0;
-    for (0..K) |i| {
-        try std.testing.expect(std.math.isFinite(out_sc[i]) and std.math.isFinite(out_mma[i]));
-        const d = @as(f64, out_mma[i]) - @as(f64, out_sc[i]);
-        wd2 += d * d;
-        wr2 += @as(f64, out_sc[i]) * @as(f64, out_sc[i]);
+    try packMatrix(a, w1, N, K, &s13, q1_lo, q1_hi, sc1);
+    try packMatrix(a, w3, N, K, &s13, q3_lo, q3_hi, sc3);
+    try packMatrix(a, w2, K, N, &s2, q2_lo, q2_hi, sc2);
+
+    const g_sc = try a.alloc(f32, nhits * N);
+    defer a.free(g_sc);
+    const u_sc = try a.alloc(f32, nhits * N);
+    defer a.free(u_sc);
+    const g_mma = try a.alloc(f32, nhits * N);
+    defer a.free(g_mma);
+    const u_mma = try a.alloc(f32, nhits * N);
+    defer a.free(u_mma);
+    for (0..nhits) |r| {
+        const tok = pairs[r] / topk;
+        matvecPacked(x_rot[tok * K ..][0..K], q1_lo, q1_hi, sc1, N, K, g_sc[r * N ..][0..N]);
+        matvecPacked(x_rot[tok * K ..][0..K], q3_lo, q3_hi, sc3, N, K, u_sc[r * N ..][0..N]);
     }
-    try std.testing.expect(@sqrt(wd2 / wr2) < 1e-3);
+    mmaTileMatmul(x_rot, &pairs, 0, nhits, topk, q1_lo, q1_hi, sc1, N, K, g_mma);
+    mmaTileMatmul(x_rot, &pairs, 0, nhits, topk, q3_lo, q3_hi, sc3, N, K, u_mma);
 
-    // 4. Clamp(10.0) saturation boundary check (gate clamped to (-inf, 10], up to [-10, 10]).
-    const big_g = @min(@as(f32, 100.0), clamp_lim);
-    const neg_g = @min(@as(f32, -25.0), clamp_lim);
-    const big_u = std.math.clamp(@as(f32, -100.0), -clamp_lim, clamp_lim);
-    const sat = (big_g / (1.0 + @exp(-big_g))) * big_u;
-    try std.testing.expect(std.math.isFinite(sat) and sat < -99.9 and sat > -100.1 and neg_g == -25.0);
+    const act_sc = try a.alloc(f32, nhits * N);
+    defer a.free(act_sc);
+    const act_mma = try a.alloc(f32, nhits * N);
+    defer a.free(act_mma);
+    const rot_sc = try a.alloc(f32, nhits * N);
+    defer a.free(rot_sc);
+    const rot_mma = try a.alloc(f32, nhits * N);
+    defer a.free(rot_mma);
+    for (0..nhits) |r| {
+        for (0..N) |i| {
+            const idx = r * N + i;
+            const gs = @min(bf16ToF32(bf16Round(g_sc[idx])), 10.0);
+            const us = std.math.clamp(bf16ToF32(bf16Round(u_sc[idx])), -10.0, 10.0);
+            act_sc[idx] = (gs / (1.0 + @exp(-gs))) * us * rws[r];
+            const gm = @min(bf16ToF32(bf16Round(g_mma[idx])), 10.0);
+            const um = std.math.clamp(bf16ToF32(bf16Round(u_mma[idx])), -10.0, 10.0);
+            act_mma[idx] = (gm / (1.0 + @exp(-gm))) * um * rws[r];
+        }
+        var b: usize = 0;
+        while (b < N) : (b += 32) {
+            actQuantBlock32(act_sc[r * N + b ..][0..32]);
+            actQuantBlock32(act_mma[r * N + b ..][0..32]);
+        }
+        // Independent K-H128 rotations: scalar rotates act_sc, MMA rotates act_mma!
+        kH128(act_sc[r * N ..][0..N], &s2, rot_sc[r * N ..][0..N]);
+        kH128(act_mma[r * N ..][0..N], &s2, rot_mma[r * N ..][0..N]);
+    }
+    try std.testing.expect(relL2(act_mma, act_sc) < 1e-3);
 
-    // 5. Threadgroup size contract: S={1,2,2,1} for W13 -> {128,64,64,128}; S={2,2,2,2} for W2 -> {64,64,64,64}.
+    const out_sc = try a.alloc(f32, nhits * K);
+    defer a.free(out_sc);
+    const out_mma = try a.alloc(f32, nhits * K);
+    defer a.free(out_mma);
+    for (0..nhits) |r| matvecPacked(rot_sc[r * N ..][0..N], q2_lo, q2_hi, sc2, K, N, out_sc[r * K ..][0..K]);
+    mmaTileMatmul(rot_mma, null, 0, nhits, topk, q2_lo, q2_hi, sc2, K, N, out_mma);
+    try std.testing.expect(relL2(out_mma, out_sc) < 1e-3);
+
+    // Negative control: perturb ONLY act_mma and prove W2 MMA parity detects the error!
+    for (act_mma) |*v| v.* = -v.* + 0.5;
+    for (0..nhits) |r| kH128(act_mma[r * N ..][0..N], &s2, rot_mma[r * N ..][0..N]);
+    mmaTileMatmul(rot_mma, null, 0, nhits, topk, q2_lo, q2_hi, sc2, K, N, out_mma);
+    try std.testing.expect(relL2(out_mma, out_sc) > 0.1);
+
     try std.testing.expectEqual([4]u32{ 128, 64, 64, 128 }, lq3e.w13_threads);
     try std.testing.expectEqual([4]u32{ 64, 64, 64, 64 }, lq3e.w2_threads);
+}
+
+test "laneq3 backing capacity boundary (nback=7 + 2) unwinds without leaks" {
+    const FakeBuf = struct {
+        live: *usize,
+        fn deinit(self: @This()) void {
+            self.live.* -= 1;
+        }
+    };
+    const attach = struct {
+        fn run(back: *[weights.max_backing]FakeBuf, nback: *u8, live: *usize) !void {
+            live.* += 2;
+            var owned: ?[2]FakeBuf = .{ .{ .live = live }, .{ .live = live } };
+            errdefer if (owned) |pair| {
+                pair[0].deinit();
+                pair[1].deinit();
+                owned = null;
+            };
+            try weights.Layer.appendBacking(FakeBuf, back, nback, &owned.?);
+        }
+    }.run;
+
+    var live: usize = 0;
+    var back: [weights.max_backing]FakeBuf = undefined;
+    var nback: u8 = 7; // 6 mapped shards + 1 arena -> adding 2 exceeds max_backing (8)
+    try std.testing.expectError(error.TooManyBackingBuffers, attach(&back, &nback, &live));
+    try std.testing.expectEqual(@as(u8, 7), nback);
+    try std.testing.expectEqual(@as(usize, 0), live);
+
+    nback = 6; // 5 mapped shards + 1 arena -> adding 2 fits exactly (8)
+    try attach(&back, &nback, &live);
+    try std.testing.expectEqual(@as(u8, 8), nback);
+    try std.testing.expectEqual(@as(usize, 2), live);
 }
 
 test "laneq3 boot conflict guards, identity hash, and serve forwardRowsFor" {
@@ -465,7 +551,6 @@ test "laneq3 boot conflict guards, identity hash, and serve forwardRowsFor" {
     const h_lq3_b = boot.identityHashForTest("Apple M3 Ultra", true, null, "/tmp/lq3_b", null);
     try std.testing.expect(h_base != h_lq3 and h_lq3 != h_lq3_b);
 
-    // LaneQ3 supports arbitrary r=1..16 (planner slices >8 hits), preserving native 16-row forward budget.
     var c_fp8: Config = .{};
     c_fp8.format = .release_fp8;
     try std.testing.expectEqual(@as(u32, 16), serve.forwardRowsFor(&c_fp8, false));

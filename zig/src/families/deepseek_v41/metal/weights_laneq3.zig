@@ -14,6 +14,7 @@ pub const default_sign_seed: u32 = 0xD541C201;
 pub const max_w13_sign_words: usize = 160;
 pub const max_w2_sign_words: usize = 72;
 pub const section_align: u64 = 64;
+pub const section_off_align: u64 = 256;
 pub const bytes_per_slab: u64 = 384;
 pub const header_pad_off: u64 = 16384;
 
@@ -133,6 +134,11 @@ pub fn expectedLayout(experts: u32, hidden: u32, expert_width: u32) !ExpectedLay
     };
 }
 
+fn alignUpChecked(v: u64, a: u64) !u64 {
+    const sum = std.math.add(u64, v, a - 1) catch return error.InvalidLaneQSectionSize;
+    return sum & ~(a - 1);
+}
+
 /// Validates every field of `hdr` against `file_size`, `expected_layer`, and `c`.
 pub fn validateHeader(hdr: *const PackHeader, file_size: u64, expected_layer: u32, c: *const Config) !ExpectedLayout {
     if (!std.mem.eql(u8, &hdr.magic, &magic)) return error.InvalidLaneQMagic;
@@ -151,19 +157,24 @@ pub fn validateHeader(hdr: *const PackHeader, file_size: u64, expected_layer: u3
         hdr.w2_packed_size != lay.w2_packed_size or
         hdr.w2_scales_size != lay.w2_scales_size) return error.InvalidLaneQSectionSize;
 
-    // All 4 section offsets must be 64-byte aligned, past the header, non-overlapping, and fit file_size.
-    if ((hdr.w13_packed_off & (section_align - 1)) != 0 or
-        (hdr.w13_scales_off & (section_align - 1)) != 0 or
-        (hdr.w2_packed_off & (section_align - 1)) != 0 or
-        (hdr.w2_scales_off & (section_align - 1)) != 0) return error.InvalidLaneQAlignment;
-    if (hdr.w13_packed_off < @sizeOf(PackHeader)) return error.InvalidLaneQAlignment;
+    // Require canonical v1 offsets: payload at 16384 and contiguous 256B-aligned sections.
+    if (hdr.w13_packed_off != header_pad_off) return error.InvalidLaneQAlignment;
 
     const w13_p_end = std.math.add(u64, hdr.w13_packed_off, hdr.w13_packed_size) catch return error.InvalidLaneQSectionSize;
+    const want_w13_s_off = try alignUpChecked(w13_p_end, section_off_align);
     if (hdr.w13_scales_off < w13_p_end) return error.InvalidLaneQSectionOverlap;
+    if (hdr.w13_scales_off != want_w13_s_off) return error.InvalidLaneQAlignment;
+
     const w13_s_end = std.math.add(u64, hdr.w13_scales_off, hdr.w13_scales_size) catch return error.InvalidLaneQSectionSize;
+    const want_w2_p_off = try alignUpChecked(w13_s_end, section_off_align);
     if (hdr.w2_packed_off < w13_s_end) return error.InvalidLaneQSectionOverlap;
+    if (hdr.w2_packed_off != want_w2_p_off) return error.InvalidLaneQAlignment;
+
     const w2_p_end = std.math.add(u64, hdr.w2_packed_off, hdr.w2_packed_size) catch return error.InvalidLaneQSectionSize;
+    const want_w2_s_off = try alignUpChecked(w2_p_end, section_off_align);
     if (hdr.w2_scales_off < w2_p_end) return error.InvalidLaneQSectionOverlap;
+    if (hdr.w2_scales_off != want_w2_s_off) return error.InvalidLaneQAlignment;
+
     const w2_s_end = std.math.add(u64, hdr.w2_scales_off, hdr.w2_scales_size) catch return error.InvalidLaneQSectionSize;
     if (hdr.total_file_bytes != w2_s_end or file_size != hdr.total_file_bytes) return error.InvalidLaneQFileSize;
 

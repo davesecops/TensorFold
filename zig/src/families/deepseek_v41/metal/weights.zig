@@ -141,6 +141,15 @@ pub const Layer = struct {
         w.nback = l.nback + 1;
     }
 
+    /// Appends `extra` backing handles without exceeding `max_backing`; leaves `nback` unchanged on error.
+    pub fn appendBacking(comptime T: type, back: *[max_backing]T, nback: *u8, extra: []const T) !void {
+        if (@as(usize, nback.*) + extra.len > max_backing) return error.TooManyBackingBuffers;
+        for (extra) |h| {
+            back[nback.*] = h;
+            nback.* += 1;
+        }
+    }
+
     /// The buffers a launch reads through addresses (the expert table points into them).
     pub fn backing(l: *const Layer) []const mtl.Buffer {
         return l.back[0..l.nback];
@@ -324,11 +333,17 @@ fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.
     const skip_mxfp4 = use_tfq6 or exl3_pack != null or laneq3_dir != null;
     const p = try placeFp8(l, a, block, c, layer, skip_mxfp4);
     defer if (!skip_mxfp4) a.free(p.experts);
+    // Reserve slots for arena (1) + mapped shards (l.nback) + LaneQ payload/table (2) before GPU allocation.
+    if (laneq3_dir != null and @as(usize, l.nback) + 3 > max_backing) return error.TooManyBackingBuffers;
     const arena = try device.buffer(@max(l.size, 256), mtl.ResourceOptions.shared_untracked);
     errdefer arena.deinit();
     try l.fill(io, arena.contents()[0..l.size]);
     const table = try device.buffer(if (skip_mxfp4) 256 else ex.count * @sizeOf(experts.ExpertPtrs), mtl.ResourceOptions.shared_untracked);
     errdefer table.deinit();
+    errdefer if (w.laneq3) |*q| {
+        q.deinit();
+        w.laneq3 = null;
+    };
     if (use_tfq6) {
         w.tfq6 = try tfq6w.load(a, device, l.pack.dir, c, layer);
     } else if (laneq3_dir) |ld| {
@@ -380,11 +395,7 @@ fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.
         }
     }
     if (w.laneq3) |q| {
-        if (@as(usize, w.nback) + 2 > max_backing) return error.TooManyBackingBuffers;
-        w.back[w.nback] = q.payload;
-        w.nback += 1;
-        w.back[w.nback] = q.table;
-        w.nback += 1;
+        try Layer.appendBacking(mtl.Buffer, &w.back, &w.nback, &.{ q.payload, q.table });
     }
     w.wq_a = fix(arena, p.wq_a);
     w.wkv = fix(arena, p.wkv);

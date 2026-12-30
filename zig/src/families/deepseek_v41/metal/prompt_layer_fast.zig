@@ -74,7 +74,9 @@ pub fn ropeDirectFast(x: *const Px, e: mtl.ComputeEncoder, src: Ref, dst: Ref, p
     try g.rope(&x.p.glue, e, src, dst, pos, table, rows, heads, head, @intCast(x.tables.positions));
 }
 
-pub fn hasFusedNorm(x: *const Px) bool { return x.p.prefill_fused != null and pf.canNorm(x.c.hidden); }
+pub fn hasFusedNorm(x: *const Px) bool {
+    return x.p.prefill_fused != null and pf.canNorm(x.c.hidden);
+}
 
 /// Fused ffn_in (hcpost+hcpre+rmsnorm+actq + hcmix) + MoE + vectorized joinpost.
 pub fn ffnAndPostFast(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, io: Io, o: u32) !void {
@@ -342,7 +344,9 @@ fn moeAndPostFast(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, 
 }
 
 /// Overlapped EXL3 Apple9 attention (`x.stop == .none`, `w.x3 != null`, `apple9_fast`).
-pub fn attentionFastExl3(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, rows: Rows) !void { return exl3_fast.attentionFastExl3(x, e, w, rows, pl.indexerSelect, pl.attnCoreAndOut); }
+pub fn attentionFastExl3(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, rows: Rows) !void {
+    return exl3_fast.attentionFastExl3(x, e, w, rows, pl.indexerSelect, pl.attnCoreAndOut);
+}
 
 /// Overlapped FP8 MoE (`x.stop == .none`, `!x.expert_loop`, `w.x3 == null`) without prefill_fused.
 pub fn moeFast(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !void {
@@ -479,7 +483,9 @@ pub fn expertsXnax(x: *const Px, e: mtl.ComputeEncoder, o: u32, table: ex.Ref) !
 pub const MvKernel = enum { mv_mma, glue };
 
 /// mv_mma tiles at >= 16 rows and K >= 32, else glue.mv; the choice reads the shape alone.
-pub fn mvKernel(rows: u32, k: u32) MvKernel { return if (rows >= 16 and k >= 32) .mv_mma else .glue; }
+pub fn mvKernel(rows: u32, k: u32) MvKernel {
+    return if (rows >= 16 and k >= 32) .mv_mma else .glue;
+}
 
 /// BF16 prompt matvec (router gate_w, indexer ix_wp, compressor): exact mv_mma or glue.mv, never NAX.
 pub fn mvFast(x: *const Px, e: mtl.ComputeEncoder, in: ctx_.Ref, w: ctx_.Ref, out: ctx_.Ref, rows: u32, k: u32, n: u32, f32_out: bool) !void {
@@ -535,44 +541,7 @@ pub fn indexerSelectDirect(x: *const Px, e: mtl.ComputeEncoder, w: *const weight
 }
 
 /// Batched wo_a (single 128x64x64 NAX dispatch over all G groups) or per-group fallback.
-pub fn encodeWoA(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, R: u32, G: u32, kg: u32, ol: u32) !void {
-    const s = x.s;
-    if (w.x3 == null and w.wo_a.n != 0) {
-        const xs = std.math.mul(u32, R, kg) catch null;
-        const ws = std.math.mul(u32, ol, kg) catch null;
-        const ss = std.math.mul(u32, ol / 32, kg / 32) catch null;
-        const ys = std.math.mul(u32, R, ol) catch null;
-        if (xs != null and ws != null and ss != null and ys != null) {
-            if (try mma.encodeBatched(&x.p.mma, e, cv(mma.Ref, s.oq), cv(mma.Ref, w.wo_a.w), cv(mma.Ref, w.wo_a.s), cv(mma.Ref, s.oa), .{ .k = kg, .n = ol, .rows = R, .out = .bf16 }, G, xs.?, ws.?, ss.?, ys.?)) return;
-        }
-    }
-    if (w.x3) |*m| {
-        if (x.p.x3) |*xp| if (xp.apple9_fast) {
-            var wave: [pipelines.exl3.max_groups]pipelines.exl3.Wave = undefined;
-            for (0..G) |gi| wave[gi] = .{
-                .m = m.m.wo_a[gi] orelse return error.MissingProjection,
-                .in = plus(s.oq, gi * R * kg * 2),
-                .out = plus(s.oa, gi * R * ol * 2),
-            };
-            return pipelines.exl3.projFastWave(xp, e, wave[0..G], R, s.x3, true);
-        };
-        return shared.outputX3(x, e, m, s.oq, s.oa, G, R, kg, ol);
-    }
-    for (0..G) |gi| {
-        const in = plus(s.oq, gi * R * kg * 2);
-        const out = plus(s.oa, gi * R * ol * 2);
-        const wg: weights.Fp8 = .{
-            .w = plus(w.wo_a.w, gi * ol * kg),
-            .s = plus(w.wo_a.s, gi * ol / 32 * (kg / 32)),
-            .k = kg,
-            .n = ol,
-            .f16 = if (w.wo_a.f16) |h| plus(h, gi * ol * kg * 2) else null,
-            .f16_inv_scale = w.wo_a.f16_inv_scale,
-            .lane = if (w.wo_a.lane) |view| plus(view, gi * ol * kg * 2) else null,
-        };
-        try x.proj(e, in, wg, out, R);
-    }
-}
+pub const encodeWoA = shared.encodeWoA;
 
 /// Output projection: actq -> wo_a -> actq -> wo_b into s.aout.
 pub fn encodeOutput(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, o: u32) !void {
@@ -594,4 +563,6 @@ pub fn encodeOutput(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer
 }
 
 /// Overlapped hybrid prompt MoE: native FP8/BF16-lane shared expert + EXL3 routed experts (`TF_DSV41_HYBRID_EXL3_DIR`).
-pub fn moeFastHybridExl3(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, r: *const weights_exl3.Routed, o: u32) !void { return exl3_fast.moeFastHybridExl3(x, e, w, r, o); }
+pub fn moeFastHybridExl3(x: *const Px, e: mtl.ComputeEncoder, w: *const weights.Layer, r: *const weights_exl3.Routed, o: u32) !void {
+    return exl3_fast.moeFastHybridExl3(x, e, w, r, o);
+}
