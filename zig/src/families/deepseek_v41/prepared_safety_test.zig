@@ -165,17 +165,25 @@ test "prepared safety: published BF16 and F16 float projections admit after remo
         defer c.deinit();
         try only.write(&c, &p, fixture.fixture_key);
         try tmp.dir.deleteTree(io, "checkpoint");
-        var boot = try only.open(a, io, root, 0, 1, null);
-        defer boot.deinit();
-        const got = try boot.pack.need(name);
-        try t.expect(got.is(want, &.{ cfg.q_lora, cfg.hidden }));
+        if (@import("builtin").os.tag == .linux) {
+            var boot = try only.open(a, io, root, 0, 1, null);
+            defer boot.deinit();
+            const got = try boot.pack.need(name);
+            try t.expect(got.is(want, &.{ cfg.q_lora, cfg.hidden }));
+        } else try t.expectError(error.PreparedPlatformUnsupported, only.open(a, io, root, 0, 1, null));
         var parsed = try manifest(&c);
         defer parsed.deinit();
         const tensors = try a.dupe(only.Tensor, parsed.value.tensors);
         defer a.free(tensors);
-        for (tensors) |*entry| if (std.mem.eql(u8, entry.name, name)) {
+        for (tensors) |*entry| {
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            try t.expect(entry.info.is(want, &.{ cfg.q_lora, cfg.hidden }));
+            try geometry.tensor(&cfg, name, entry.info, parsed.value.files);
             entry.info.dtype = .i16;
-        };
+            try t.expectError(error.BadPreparedManifest, geometry.tensor(&cfg, name, entry.info, parsed.value.files));
+            break;
+        } else return error.MissingProjection;
+        if (@import("builtin").os.tag != .linux) continue;
         parsed.value.tensors = tensors;
         try save(&c, parsed.value);
         try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));

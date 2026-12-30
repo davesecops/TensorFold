@@ -287,6 +287,11 @@ test "prepared-only: actual write and boot environment works after source deleti
     try tmp.dir.deleteTree(io, "checkpoint");
     try env.set("TF_DSV41_PREPARED_ONLY", "1");
     try env.set("TF_DSV41_PREPARED_KEY", hex);
+    // The immutable marker snapshot requires a sealed Linux memfd, even when VERIFY is zero.
+    if (@import("builtin").os.tag != .linux) {
+        try t.expectError(error.PreparedPlatformUnsupported, only.fromEnv(a, io, 0, 1, false));
+        return;
+    }
     var boot = (try only.fromEnv(a, io, 0, 1, false)).?;
     defer boot.deinit();
     try t.expectEqualSlices(u8, &cache.pack_digest, &try packIdentity(io, &boot.pack, &boot.cache));
