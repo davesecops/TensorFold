@@ -36,6 +36,7 @@ test {
     _ = @import("dspark_test.zig"); // the chain lanes, bit for bit
     _ = iface;
     _ = policy;
+    _ = @import("acclog.zig");
     _ = lanes;
     _ = twin;
     _ = drive;

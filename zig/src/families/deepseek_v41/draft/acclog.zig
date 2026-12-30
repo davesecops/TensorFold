@@ -59,3 +59,26 @@ pub fn commit(slot: u32, c: @import("lanes").trim.Commit, next_match: ?bool) voi
     w.writeAll("}\n") catch return;
     put(w.buffered());
 }
+
+test "dspine2 race equal-length grammar replacement must not teach or log a bonus match" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved_round = round;
+    defer round = saved_round;
+    for ([_]bool{ false, true }) |replace| {
+        const file = try tmp.dir.createFile(io, "accept.jsonl", .{ .read = true });
+        defer file.close(io);
+        const saved_fd = fd;
+        fd = file.handle;
+        defer fd = saved_fd;
+        const reached = try @import("lanes_test.zig").grammarRace(replace);
+        var data: [2048]u8 = undefined;
+        const events = data[0..try file.readPositionalAll(io, &data, 0)];
+        try std.testing.expect(std.mem.indexOf(u8, events, "\"ev\":\"commit\"") != null);
+        try std.testing.expectEqual(@as(f64, if (replace) 0 else 1), reached[2]);
+        try std.testing.expectEqual(!replace, std.mem.indexOf(u8, events, "\"next_match\"") != null);
+        try std.testing.expectEqual(1.0, reached[0]);
+        try std.testing.expectEqual(@as(f64, if (replace) 0 else 1), reached[1]);
+    }
+}

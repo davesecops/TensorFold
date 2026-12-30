@@ -477,3 +477,52 @@ test "dspine2 race binary keyed rejection preserves the exact residual and targe
     try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, &accepted);
     try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, &rejected);
 }
+
+const GrammarPass = struct {
+    fn propose(_: *anyopaque, _: []const @import("iface.zig").Ask, out: []@import("iface.zig").Proposal) !void {
+        for (out) |o| {
+            @memset(o.drafts, 0);
+            @memset(o.conf, 0);
+            @memcpy(o.drafts[0..3], &[_]u32{ 5, 6, 42 });
+            @memcpy(o.conf[0..3], &[_]f32{ 0.95, 0.95, 0.03125 });
+        }
+    }
+};
+
+/// Run the same priced window with a grammar that either preserves draft 6 or replaces it with 7.
+pub fn grammarRace(replace: bool) ![3]f64 {
+    const model = try twin.Twin.init(gpa, .{ .block = 8 }, 1);
+    defer model.deinit();
+    var b: B1 = .{};
+    var nd: @import("drive.zig").NoDraft = .{};
+    var vt = nd.pass().vtable.*;
+    vt.propose = GrammarPass.propose;
+    const x = try ln.Lanes.init(gpa, model.target(), .{ .ptr = &nd, .vtable = &vt }, b.costs(), .{
+        .shape = .{ .block = 8, .sampled_race = true },
+        .slots = 1,
+        .depth = B1.settings,
+    });
+    defer x.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 8, 7);
+    defer cfg.deinit(gpa);
+    var clock: lanes.fake.FixedClock = .{};
+    var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
+    defer e.deinit();
+    x.attach(&e);
+    const want = [_]u32{ 1, 5, if (replace) 7 else 6, 11 };
+    var seq: lanes.grammar.Sequence = .{ .want = want[0..3], .stop = want[3], .gpa = gpa };
+    defer seq.log.deinit(gpa);
+    var rules: lanes.grammar.Constraint = .init(seq.rules(), 2, null);
+    var s = try lanes.Stream.init(gpa, .{ .id = "grammar", .prompt = &p1, .max_new = 20, .sampling = B1.sampling, .drafts = true, .grammar = &rules });
+    defer s.deinit(gpa);
+    try e.addStream(&s);
+    try e.step();
+    try std.testing.expectEqual(1, s.rounds);
+    try std.testing.expectEqual(2, e.drafted);
+    try std.testing.expectEqual(2, e.accepted);
+    try std.testing.expectEqualSlices(u32, &want, s.emitted());
+    const counts = &x.policy.depth.calForConst(true).race.?.counts;
+    return .{ counts[0][3].reached, counts[1][3].reached, counts[2][0].reached };
+}

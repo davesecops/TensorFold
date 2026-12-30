@@ -14,19 +14,23 @@ pub const Race = struct {
     const bands = 4;
     counts: [@import("costs.zig").slot_rows][bands]Counts = @splat(@splat(.{})),
 
+    pub fn validShare(p: f64) bool {
+        return p > 0 and std.math.isFinite(p);
+    }
+
     fn band(p: f64) usize {
         return @intFromFloat(@min(p * bands, bands - 1));
     }
 
     fn chance(r: *const Race, j: usize, p: f64) f64 {
-        if (!(p > 0) or j >= r.counts.len) return 0;
+        if (!validShare(p) or j >= r.counts.len) return 0;
         const c = r.counts[j][band(p)];
         // Two prior observations at the current share until this band has enough evidence.
         return @min((c.matched + prior * p) / (c.reached + prior), q_max);
     }
 
     pub fn observe(r: *Race, j: usize, p: f64, matched: bool) void {
-        if (!(p > 0) or j >= r.counts.len) return;
+        if (!validShare(p) or j >= r.counts.len) return;
         const c = &r.counts[j][band(p)];
         c.matched = decay * c.matched + @as(f64, @floatFromInt(@intFromBool(matched)));
         c.reached = decay * c.reached + 1;
@@ -198,4 +202,11 @@ test "dspine2 race isolates position, share band, first miss and padding across 
     try std.testing.expectEqual(0.125, c.q(14, 0.125));
     try std.testing.expectEqual(0.75, c.q(12, 0.75));
     try std.testing.expectEqual(0.0, c.q(12, 0));
+}
+
+test "dspine2 race ignores infinite winning shares" {
+    var r: Race = .{};
+    r.observe(0, std.math.inf(f64), true);
+    try std.testing.expectEqual(0.0, r.chance(0, std.math.inf(f64)));
+    try std.testing.expectEqual(0.75, r.chance(0, 0.75));
 }

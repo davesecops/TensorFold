@@ -171,18 +171,31 @@ pub const Policy = struct {
         return null;
     }
 
+    /// The grammar can replace a suffix after pricing. Ignore replaced shares without changing row accounting.
+    pub fn maskReplacements(p: *Policy, st: *const ln.St, g: @import("iface.zig").Segment) !void {
+        if (!st.shown_set or p.depth.calForConst(streamSampled(g.sampling)).race == null) return;
+        if (@import("lanes_siblings.zig").nonChainParents(g.parents)) return;
+        const slot = try p.depth.state(st.slot);
+        const n = @min(st.mtp_n, slot.used_len, g.tokens.len - 1);
+        const changed = std.mem.findDiff(u32, st.held[0..n], g.tokens[1..][0..n]) orelse return;
+        @memset(slot.used[changed..slot.used_len], 0);
+    }
+
     /// A full chain's bonus tests one more held draft. Reject tree, padded and skipped rows.
     fn nextMatch(st: *const ln.St, c: lt.Commit) ?bool {
-        if (!st.shown_set or !c.drafted or c.parents != null or c.path.len != c.rows) return null;
+        if (!st.shown_set or !st.verified_chain or !c.drafted or c.parents != null or c.path.len != c.rows) return null;
         const j = st.shown.items.len;
-        if (j == 0 or j + 1 != c.rows or j >= st.mtp_n or !(st.conf[j] > 0)) return null;
+        if (j == 0 or j + 1 != c.rows or j >= st.mtp_n or !calib.Race.validShare(st.conf[j])) return null;
         return st.held[j] == c.bonus;
     }
 
     fn commit(ptr: *anyopaque, c: lt.Commit) anyerror!void {
         const p = self(ptr);
         const st = p.owner.state(c.stream) orelse return;
-        defer st.shown_set = false;
+        defer {
+            st.shown_set = false;
+            st.verified_chain = false;
+        }
         @import("lanes_autoskip.zig").observeCommit(p.owner, c);
         const cal = p.depth.calFor(streamSampled(c.stream.sampling));
         const next = if (cal.race != null) nextMatch(st, c) else null;
@@ -223,7 +236,7 @@ pub const Policy = struct {
 
 test "dspine2 race learns the next match only on a complete nonempty chain with a live proposal" {
     const gpa = std.testing.allocator;
-    var st: ln.St = .{ .slot = 0, .shown_set = true, .mtp_n = 2, .n = 2 };
+    var st: ln.St = .{ .slot = 0, .shown_set = true, .verified_chain = true, .mtp_n = 2, .n = 2 };
     defer st.shown.deinit(gpa);
     try st.shown.append(gpa, 0);
     st.held[1] = 7;
@@ -239,6 +252,8 @@ test "dspine2 race learns the next match only on a complete nonempty chain with 
     try std.testing.expect(Policy.nextMatch(&st, c) == null);
     c.parents = null;
     st.conf[1] = 0;
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    st.conf[1] = std.math.inf(f64);
     try std.testing.expect(Policy.nextMatch(&st, c) == null);
     st.conf[1] = 0.125;
     st.mtp_n = 1;
