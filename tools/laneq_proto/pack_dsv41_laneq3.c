@@ -322,6 +322,7 @@ int pack_dsv41_run(int argc, char** argv) {
   LqManifest existing;
   int has_existing_manifest = 0;
   int manifest_meta_matches = 0;
+  char meta_err[256] = {0};
   int mrc = lq_manifest_read(opt.dst_dir, &existing, err, sizeof(err));
   if (mrc < 0) {
     fprintf(stderr, "ERROR reading existing manifest: %s\n", err);
@@ -330,10 +331,18 @@ int pack_dsv41_run(int argc, char** argv) {
   }
   if (mrc == 0) {
     has_existing_manifest = 1;
-    char merr[256] = {0};
-    manifest_meta_matches = (lq_manifest_matches_meta(&existing, &exp_meta, merr, sizeof(merr)) == 0);
+    manifest_meta_matches = (lq_manifest_matches_meta(&existing, &exp_meta, meta_err, sizeof(meta_err)) == 0);
     if (opt.verify_only && !manifest_meta_matches) {
-      fprintf(stderr, "VERIFY FAILED: %s\n", merr);
+      fprintf(stderr, "VERIFY FAILED: %s\n", meta_err);
+      return 1;
+    }
+    if (!opt.verify_only && !manifest_meta_matches &&
+        lq_manifest_has_untouched(&existing, opt.layers, opt.num_layers)) {
+      fprintf(stderr,
+              "ERROR: existing manifest has untouched layers outside --layers while global metadata differs (%s); "
+              "run a full rebuild covering all existing layers or use a fresh --dst directory\n",
+              meta_err);
+      if (store_open) lq_store_close(&store);
       return 1;
     }
   } else if (opt.verify_only) {
@@ -402,8 +411,11 @@ verify_fail:
 
   LqManifestLayer built[LQ_MAX_LAYERS];
   memset(built, 0, sizeof(built));
+  uint8_t reused[LQ_MAX_LAYERS] = {0};
+  uint8_t staged[LQ_MAX_LAYERS] = {0};
   const double t_all = now_sec();
 
+  // Phase 1: Preflight ALL selected --skip-existing reuse candidates BEFORE mutating any layer file.
   for (uint32_t li = 0; li < opt.num_layers; ++li) {
     uint32_t L = opt.layers[li];
     struct LaneQ3p0PackHeader hdr;
@@ -414,15 +426,13 @@ verify_fail:
     }
     memcpy(hdr.w13_sign_bits, w13_signs, sizeof(hdr.w13_sign_bits));
     memcpy(hdr.w2_sign_bits, w2_signs, sizeof(hdr.w2_sign_bits));
-
-    char final_path[4096], tmp_path[4096];
-    snprintf(final_path, sizeof(final_path), "%s/layer_%02u.lq3", opt.dst_dir, L);
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, L, (int)getpid());
     snprintf(built[li].filename, sizeof(built[li].filename), "layer_%02u.lq3", L);
     built[li].layer_idx = L;
     built[li].bytes = hdr.total_file_bytes;
 
     if (opt.skip_existing && has_existing_manifest && manifest_meta_matches) {
+      char final_path[4096];
+      snprintf(final_path, sizeof(final_path), "%s/layer_%02u.lq3", opt.dst_dir, L);
       const LqManifestLayer* ml = lq_manifest_find_layer(&existing, L);
       struct stat st_exist;
       if (ml && stat(final_path, &st_exist) == 0) {
@@ -441,37 +451,46 @@ verify_fail:
           }
           snprintf(built[li].source_sha256, sizeof(built[li].source_sha256), "%s", live_src);
           built[li].has_source_sha256 = 1;
+          reused[li] = 1u;
           printf("[layer %02u] verified existing (%llu B, sha256=%.16s...)\n",
                  L, (unsigned long long)hdr.total_file_bytes, built[li].sha256);
           fflush(stdout);
-          continue;
         }
       }
     }
+  }
 
+  // Phase 2: Build & strictly verify all needed layers into staged .tmp files before publishing any.
+  for (uint32_t li = 0; li < opt.num_layers; ++li) {
+    if (reused[li]) continue;
+    uint32_t L = opt.layers[li];
+    struct LaneQ3p0PackHeader hdr;
+    (void)lq3p_compute_layout(L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr);
+    memcpy(hdr.w13_sign_bits, w13_signs, sizeof(hdr.w13_sign_bits));
+    memcpy(hdr.w2_sign_bits, w2_signs, sizeof(hdr.w2_sign_bits));
+
+    char tmp_path[4096];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, L, (int)getpid());
     double t0 = now_sec();
     LqExpertDigests* digests = (LqExpertDigests*)calloc(opt.experts, sizeof(LqExpertDigests));
-    if (!digests) { fprintf(stderr, "ERROR OOM digests\n"); lq_store_close(&store); return 1; }
+    if (!digests) { fprintf(stderr, "ERROR OOM digests\n"); goto build_fail; }
 
     int out_fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (out_fd < 0) {
       fprintf(stderr, "ERROR open(%s): %s\n", tmp_path, strerror(errno));
-      free(digests); lq_store_close(&store); return 1;
+      free(digests); goto build_fail;
     }
+    staged[li] = 1u;
     (void)lq_set_nocache(out_fd);
     if (ftruncate(out_fd, (off_t)hdr.total_file_bytes) != 0 ||
         lq_pwrite_all(out_fd, &hdr, sizeof(hdr), 0ull) != 0) {
       fprintf(stderr, "ERROR init output %s: %s\n", tmp_path, strerror(errno));
-      close(out_fd); unlink(tmp_path); free(digests); lq_store_close(&store); return 1;
+      close(out_fd); free(digests); goto build_fail;
     }
 
     LayerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.store = &store;
-    ctx.hdr = &hdr;
-    ctx.layer_idx = L;
-    ctx.out_fd = out_fd;
-    ctx.digests = digests;
+    ctx.store = &store; ctx.hdr = &hdr; ctx.layer_idx = L; ctx.out_fd = out_fd; ctx.digests = digests;
     atomic_init(&ctx.next_expert, 0u);
     atomic_init(&ctx.failed, 0);
     pthread_mutex_init(&ctx.err_mu, NULL);
@@ -499,7 +518,7 @@ verify_fail:
     }
     if (failed) {
       fprintf(stderr, "ERROR packing layer %02u: %s\n", L, ctx.err_msg[0] ? ctx.err_msg : "pack failed");
-      unlink(tmp_path); free(digests); lq_store_close(&store); return 1;
+      free(digests); goto build_fail;
     }
 
     LqSha256 lsrc;
@@ -514,20 +533,29 @@ verify_fail:
     free(digests);
     if (vrc != 0) {
       fprintf(stderr, "ERROR verifying layer %02u: %s\n", L, err);
-      unlink(tmp_path); lq_store_close(&store); return 1;
-    }
-    if (rename(tmp_path, final_path) != 0) {
-      fprintf(stderr, "ERROR rename(%s -> %s): %s\n", tmp_path, final_path, strerror(errno));
-      unlink(tmp_path); lq_store_close(&store); return 1;
-    }
-    if (lq_fsync_dir(opt.dst_dir) != 0) {
-      fprintf(stderr, "ERROR fsync dir(%s) after layer %02u: %s\n", opt.dst_dir, L, strerror(errno));
-      lq_store_close(&store);
-      return 1;
+      goto build_fail;
     }
     printf("[layer %02u] packed+verified %llu B in %.2fs (sha256=%.16s...)\n",
            L, (unsigned long long)hdr.total_file_bytes, now_sec() - t0, built[li].sha256);
     fflush(stdout);
+  }
+
+  // Phase 3: Publish all verified staged layers atomically, then update manifest.json.
+  for (uint32_t li = 0; li < opt.num_layers; ++li) {
+    if (!staged[li]) continue;
+    uint32_t L = opt.layers[li];
+    char final_path[4096], tmp_path[4096];
+    snprintf(final_path, sizeof(final_path), "%s/layer_%02u.lq3", opt.dst_dir, L);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, L, (int)getpid());
+    if (rename(tmp_path, final_path) != 0) {
+      fprintf(stderr, "ERROR rename(%s -> %s): %s\n", tmp_path, final_path, strerror(errno));
+      goto build_fail;
+    }
+    staged[li] = 0u;
+    if (lq_fsync_dir(opt.dst_dir) != 0) {
+      fprintf(stderr, "ERROR fsync dir(%s) after layer %02u: %s\n", opt.dst_dir, L, strerror(errno));
+      goto build_fail;
+    }
   }
 
   if (lq_manifest_write(opt.dst_dir, &exp_meta, &existing, has_existing_manifest && manifest_meta_matches,
@@ -540,6 +568,16 @@ verify_fail:
   printf("DONE: %u layers packed & SHA-256 verified in %.2fs -> %s/manifest.json\n",
          opt.num_layers, now_sec() - t_all, opt.dst_dir);
   return 0;
+
+build_fail:
+  for (uint32_t i = 0; i < opt.num_layers; ++i) {
+    if (!staged[i]) continue;
+    char tmp_path[4096];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, opt.layers[i], (int)getpid());
+    unlink(tmp_path);
+  }
+  lq_store_close(&store);
+  return 1;
 }
 
 #ifndef PACK_DSV41_NO_MAIN

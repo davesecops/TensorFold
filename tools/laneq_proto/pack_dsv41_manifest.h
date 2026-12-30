@@ -57,6 +57,7 @@ int  lq_compute_expected_meta(
 int  lq_manifest_read(const char* dst_dir, LqManifest* out, char* err, size_t err_cap);
 int  lq_manifest_matches_meta(const LqManifest* m, const LqExpectedMeta* exp, char* err, size_t err_cap);
 const LqManifestLayer* lq_manifest_find_layer(const LqManifest* m, uint32_t layer_idx);
+int  lq_manifest_has_untouched(const LqManifest* m, const uint32_t* layers, uint32_t num_layers);
 
 // Merges updated layers into base (when preserve_existing != 0) sorted by layer_idx and writes atomically.
 int  lq_manifest_write(

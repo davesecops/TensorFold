@@ -112,8 +112,51 @@ static int store_add_shard(LqSafeStore* st, const char* name, uint32_t* idx_out)
   return 0;
 }
 
+typedef struct {
+  uint64_t off0;
+  uint64_t off1;
+} LqByteSpan;
+
+static int cmp_byte_span(const void* a, const void* b) {
+  const LqByteSpan* x = (const LqByteSpan*)a;
+  const LqByteSpan* y = (const LqByteSpan*)b;
+  if (x->off0 < y->off0) return -1;
+  if (x->off0 > y->off0) return 1;
+  if (x->off1 < y->off1) return -1;
+  if (x->off1 > y->off1) return 1;
+  return 0;
+}
+
+static int check_shard_no_overlap(
+    const LqSafeStore* st, size_t start_idx, uint32_t shard_idx, char* err, size_t err_cap) {
+  const size_t count = st->num_entries - start_idx;
+  if (count < 2u) return 0;
+  LqByteSpan* spans = (LqByteSpan*)malloc(count * sizeof(LqByteSpan));
+  if (!spans) { snprintf(err, err_cap, "OOM checking shard spans"); return -1; }
+  size_t n = 0u;
+  for (size_t i = start_idx; i < st->num_entries; ++i) {
+    if (st->entries[i].nbytes == 0ull) continue;
+    spans[n].off0 = st->entries[i].file_off;
+    spans[n].off1 = st->entries[i].file_off + st->entries[i].nbytes;
+    n++;
+  }
+  if (n >= 2u) {
+    qsort(spans, n, sizeof(LqByteSpan), cmp_byte_span);
+    for (size_t i = 1u; i < n; ++i) {
+      if (spans[i - 1u].off1 > spans[i].off0) {
+        free(spans);
+        snprintf(err, err_cap, "overlapping tensor byte ranges in shard %s", st->shard_names[shard_idx]);
+        return -1;
+      }
+    }
+  }
+  free(spans);
+  return 0;
+}
+
 static int store_parse_shard_header(
     LqSafeStore* st, uint32_t shard_idx, WmTable* wm, size_t* cap_entries, char* err, size_t err_cap) {
+  const size_t start_entries = st->num_entries;
   char path[4096];
   int npath = snprintf(path, sizeof(path), "%s/%s", st->base_dir, st->shard_names[shard_idx]);
   if (npath < 0 || (size_t)npath >= sizeof(path)) { snprintf(err, err_cap, "shard path too long"); return -1; }
@@ -243,7 +286,7 @@ static int store_parse_shard_header(
     if (j.s[j.p++] != ',') { free(htxt); return -1; }
   }
   free(htxt);
-  return 0;
+  return check_shard_no_overlap(st, start_entries, shard_idx, err, err_cap);
 }
 
 int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {

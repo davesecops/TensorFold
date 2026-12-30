@@ -50,9 +50,11 @@ typedef struct {
   uint32_t num_layers;
   uint32_t E, H, W;
   int      fill_w1_0x33;
+  int      fill_l1_w1_0x33;
   int      bad_shape_w1;      // [W/2, H] instead of [W, H/2] (same byte length!)
   int      wrap_scale_offset; // data_offsets [2^64-513, 2^64-1] on L0 e0 w1.scale
   int      split_b_reverse;   // 0=single shard, 1=A+B forward map, 2=A+B reversed map
+  int      overlap_w3_mode;   // 1=exact duplicate of w1.weight span, 2=partial overlap with w1.weight
 } SynthCfg;
 
 static void write_shard_file(const char* path, const char* hdr_json, const uint8_t* data, size_t data_len) {
@@ -81,7 +83,7 @@ static void write_synth(
   uint8_t* data = (uint8_t*)malloc(total_data);
   if (!hdr_json || !idx_json || !data) die("OOM synth");
 
-  uint64_t cur = 0ull;
+  uint64_t cur = 0ull, w1_l0_off0 = 0ull, w1_l0_wb = 0ull;
   int first = 1;
   uint8_t* b_w1 = NULL;
   for (uint32_t L = 0; L < cfg->num_layers; ++L) {
@@ -97,6 +99,7 @@ static void write_synth(
         for (size_t i = 0; i < wb; ++i) wtmp[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
         for (size_t i = 0; i < sb; ++i) stmp[i] = (uint8_t)(120u + (rng_next(&rng) & 7u));
         if (cfg->fill_w1_0x33 && L == 0u && e == 0u && m == 0) memset(wtmp, 0x33, wb);
+        if (cfg->fill_l1_w1_0x33 && L == 1u && e == 0u && m == 0) memset(wtmp, 0x33, wb);
         if (L == 0u && w1_l0) {
           if (m == 0) { w1_l0[e] = wtmp; s1_l0[e] = stmp; }
           else if (m == 1) { w3_l0[e] = wtmp; s3_l0[e] = stmp; }
@@ -108,10 +111,17 @@ static void write_synth(
 
         uint32_t sh0 = Ns[m], sh1 = Ks[m] / 2u;
         if (cfg->bad_shape_w1 && L == 0u && e == 0u && m == 0) { sh0 = Ns[m] / 2u; sh1 = Ks[m]; }
+        if (L == 0u && e == 0u && m == 0) { w1_l0_off0 = cur; w1_l0_wb = wb; }
+        uint64_t wo0 = cur, wo1 = cur + wb;
+        if (cfg->overlap_w3_mode == 1 && L == 0u && e == 0u && m == 1) {
+          wo0 = w1_l0_off0; wo1 = w1_l0_off0 + w1_l0_wb;
+        } else if (cfg->overlap_w3_mode == 2 && L == 0u && e == 0u && m == 1) {
+          wo0 = w1_l0_off0 + w1_l0_wb / 2u; wo1 = wo0 + wb;
+        }
         memcpy(data + cur, wtmp, wb);
         hp += (size_t)snprintf(hdr_json + hp, 131072u - hp,
             "%s\"%s\":{\"dtype\":\"I8\",\"shape\":[%u,%u],\"data_offsets\":[%llu,%llu]}",
-            first ? "" : ",", kw, sh0, sh1, (unsigned long long)cur, (unsigned long long)(cur + wb));
+            first ? "" : ",", kw, sh0, sh1, (unsigned long long)wo0, (unsigned long long)wo1);
         first = 0;
         cur += wb;
 
@@ -359,6 +369,153 @@ static void check_p2_and_p3(const char* cli, const char* tmp) {
   lq_set_dir_sync_fn(NULL);
 }
 
+static void xor_byte(const char* path, uint64_t off, uint8_t mask) {
+  int fd = open(path, O_RDWR);
+  uint8_t b = 0u;
+  if (fd < 0 || lq_pread_all(fd, &b, 1u, off) != 0) die("xor_byte pread");
+  b ^= mask;
+  if (lq_pwrite_all(fd, &b, 1u, off) != 0 || close(fd) != 0) die("xor_byte pwrite");
+}
+
+static char* read_text_alloc(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (!f) die("read_text fopen");
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  char* buf = (char*)malloc((size_t)sz + 1u);
+  if (!buf || fread(buf, 1u, (size_t)sz, f) != (size_t)sz) die("read_text fread");
+  buf[sz] = '\0';
+  fclose(f);
+  return buf;
+}
+
+static void check_round2_regressions(const char* cli, const char* tmp) {
+  const uint32_t E = 1u, H = 128u, W = 128u;
+  char src[4096], dst[4096], lq0[4096], lq1[4096], man[4096], cmd[4096];
+  snprintf(src, sizeof(src), "%s/r2_src", tmp); mkdir(src, 0755);
+  snprintf(dst, sizeof(dst), "%s/r2_dst", tmp);
+  snprintf(lq0, sizeof(lq0), "%s/layer_00.lq3", dst);
+  snprintf(lq1, sizeof(lq1), "%s/layer_01.lq3", dst);
+  snprintf(man, sizeof(man), "%s/manifest.json", dst);
+
+  SynthCfg base = { .num_layers = 2u, .E = E, .H = H, .W = W };
+  write_synth(src, &base, NULL, NULL, NULL, NULL, NULL, NULL);
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0,1 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null", cli, src, dst);
+  if (run_cmd_rc(cmd) != 0) die("r2 initial pack 0,1");
+
+  char s0[65], s1[65], sm[65], g0[65], g1[65], gm[65];
+  if (lq_sha256_file(lq0, NULL, s0) != 0 || lq_sha256_file(lq1, NULL, s1) != 0 || lq_sha256_file(man, NULL, sm) != 0)
+    die("r2 orig shas");
+
+  // R2-1(a) [P2]: Changed L0 source + corrupt L1 -> --skip-existing --layers 0,1 fails; L0 and manifest stay byte-identical.
+  SynthCfg ch0 = base; ch0.fill_w1_0x33 = 1;
+  write_synth(src, &ch0, NULL, NULL, NULL, NULL, NULL, NULL);
+  xor_byte(lq1, 16384ull, 1u);
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0,1 --limit-experts 1 --hidden 128 --expert-width 128 --skip-existing >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-1a: corrupt L1 accepted");
+  if (lq_sha256_file(lq0, NULL, g0) != 0 || lq_sha256_file(man, NULL, gm) != 0 ||
+      strcmp(g0, s0) != 0 || strcmp(gm, sm) != 0) die("R2-1a: failed resume mutated L0 or manifest");
+  xor_byte(lq1, 16384ull, 1u); // restore L1 -> retry succeeds cleanly
+  if (run_cmd_rc(cmd) != 0) die("R2-1a: retry after L1 restore failed");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0,1 --limit-experts 1 --hidden 128 --expert-width 128 --verify-only >/dev/null", cli, src, dst);
+  if (run_cmd_rc(cmd) != 0) die("R2-1a: verify after retry failed");
+
+  // R2-1(b) [P2]: Reverse order (corrupt L0 + changed L1) -> --skip-existing fails; L1 and manifest stay byte-identical.
+  if (lq_sha256_file(lq0, NULL, s0) != 0 || lq_sha256_file(lq1, NULL, s1) != 0 || lq_sha256_file(man, NULL, sm) != 0)
+    die("r2 mid shas");
+  SynthCfg ch01 = ch0; ch01.fill_l1_w1_0x33 = 1;
+  write_synth(src, &ch01, NULL, NULL, NULL, NULL, NULL, NULL);
+  xor_byte(lq0, 16384ull, 1u);
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0,1 --limit-experts 1 --hidden 128 --expert-width 128 --skip-existing >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-1b: corrupt L0 accepted");
+  if (lq_sha256_file(lq1, NULL, g1) != 0 || lq_sha256_file(man, NULL, gm) != 0 ||
+      strcmp(g1, s1) != 0 || strcmp(gm, sm) != 0) die("R2-1b: failed resume mutated L1 or manifest");
+  xor_byte(lq0, 16384ull, 1u);
+  if (run_cmd_rc(cmd) != 0) die("R2-1b: retry after L0 restore failed");
+
+  // R2-2 [P3]: Duplicate "layers":[] key, embedded quote in L1 filename, and wrong filename/bytes=17 on L0.
+  char* good_man = read_text_alloc(man);
+  if (lq_sha256_file(lq0, NULL, s0) != 0 || lq_sha256_file(lq1, NULL, s1) != 0 || lq_sha256_file(man, NULL, sm) != 0)
+    die("r2 pre-r22 shas");
+  char* bad_man = (char*)malloc(strlen(good_man) + 128u);
+  if (!bad_man) die("OOM bad_man");
+  char* end_brace = strrchr(good_man, '}');
+  if (!end_brace) die("manifest brace");
+  size_t pref_len = (size_t)(end_brace - good_man);
+  snprintf(bad_man, strlen(good_man) + 128u, "%.*s, \"layers\": []\n}\n", (int)pref_len, good_man);
+  write_text(man, bad_man);
+  char bm_sha[65];
+  if (lq_sha256_file(man, NULL, bm_sha) != 0) die("sha bm1");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 --verify-only >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-2a: duplicate layers key passed verify-only");
+  if (lq_sha256_file(man, NULL, gm) != 0 || strcmp(gm, bm_sha) != 0) die("R2-2a: mutated manifest");
+
+  // (b) Layer 1 filename containing escaped literal quote during subset --layers 0.
+  const char* p_l1 = strstr(good_man, "layer_01.lq3");
+  if (!p_l1) die("find layer_01");
+  snprintf(bad_man, strlen(good_man) + 128u, "%.*slayer_01\\\".lq3%s", (int)(p_l1 - good_man), good_man, p_l1 + 12);
+  write_text(man, bad_man);
+  if (lq_sha256_file(man, NULL, bm_sha) != 0) die("sha bm2");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-2b: embedded quote in L1 filename passed subset --layers 0");
+  if (lq_sha256_file(man, NULL, gm) != 0 || strcmp(gm, bm_sha) != 0) die("R2-2b: mutated manifest");
+
+  // (c) Wrong filename and bytes=17 on layer 0 during --skip-existing.
+  const char* p_l0 = strstr(good_man, "\"layer_00.lq3\", \"bytes\": ");
+  const char* p_comma = p_l0 ? strchr(p_l0 + 25, ',') : NULL;
+  if (!p_l0 || !p_comma) die("find layer_00 bytes");
+  snprintf(bad_man, strlen(good_man) + 128u, "%.*s\"wrong.lq3\", \"bytes\": 17%s", (int)(p_l0 - good_man), good_man, p_comma);
+  write_text(man, bad_man);
+  if (lq_sha256_file(man, NULL, bm_sha) != 0) die("sha bm3");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 --skip-existing >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-2c: wrong filename/bytes=17 passed --skip-existing");
+  if (lq_sha256_file(lq0, NULL, g0) != 0 || lq_sha256_file(man, NULL, gm) != 0 ||
+      strcmp(g0, s0) != 0 || strcmp(gm, bm_sha) != 0) die("R2-2c: mutated L0 or manifest");
+  write_text(man, good_man);
+  free(bad_man); free(good_man);
+
+  // R2-3 [P3]: Subset --layers 0 with changed index.json whitespace or config.json MUST fail without dropping L1.
+  char idxp[4096], cfgp[4096];
+  snprintf(idxp, sizeof(idxp), "%s/model.safetensors.index.json", src);
+  snprintf(cfgp, sizeof(cfgp), "%s/config.json", src);
+  char* orig_idx = read_text_alloc(idxp);
+  char* ws_idx = (char*)malloc(strlen(orig_idx) + 4u);
+  sprintf(ws_idx, "%s\n", orig_idx);
+  write_text(idxp, ws_idx);
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 --skip-existing >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-3a: subset --skip-existing allowed changed index.json");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-3a: subset rebuild allowed changed index.json");
+  if (lq_sha256_file(lq0, NULL, g0) != 0 || lq_sha256_file(lq1, NULL, g1) != 0 || lq_sha256_file(man, NULL, gm) != 0 ||
+      strcmp(g0, s0) != 0 || strcmp(g1, s1) != 0 || strcmp(gm, sm) != 0) die("R2-3a: mutated files on index mismatch");
+  write_text(idxp, orig_idx); free(ws_idx); free(orig_idx);
+
+  write_text(cfgp, "{\"model_type\":\"deepseek_v41\",\"hidden_size\":129}\n");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 --skip-existing >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-3b: subset --skip-existing allowed changed config.json");
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null 2>&1", cli, src, dst);
+  if (run_cmd_rc(cmd) == 0) die("R2-3b: subset rebuild allowed changed config.json");
+  if (lq_sha256_file(lq0, NULL, g0) != 0 || lq_sha256_file(lq1, NULL, g1) != 0 || lq_sha256_file(man, NULL, gm) != 0 ||
+      strcmp(g0, s0) != 0 || strcmp(g1, s1) != 0 || strcmp(gm, sm) != 0) die("R2-3b: mutated files on config mismatch");
+  // Positive control: full rebuild covering all existing layers succeeds cleanly.
+  snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0,1 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null", cli, src, dst);
+  if (run_cmd_rc(cmd) != 0) die("R2-3c: full rebuild covering all layers failed");
+
+  // R2-4 [P3]: Overlapping declared tensor spans (exact duplicate & partial overlap) rejected in --dry-run and real build.
+  for (int mode = 1; mode <= 2; ++mode) {
+    char osrc[4096], odst[4096];
+    snprintf(osrc, sizeof(osrc), "%s/ov_src_%d", tmp, mode); mkdir(osrc, 0755);
+    snprintf(odst, sizeof(odst), "%s/ov_dst_%d", tmp, mode);
+    SynthCfg ov = { .num_layers = 1u, .E = 1u, .H = 128u, .W = 128u, .overlap_w3_mode = mode };
+    write_synth(osrc, &ov, NULL, NULL, NULL, NULL, NULL, NULL);
+    snprintf(cmd, sizeof(cmd), "%s --src %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 --dry-run >/dev/null 2>&1", cli, osrc);
+    if (run_cmd_rc(cmd) == 0) die("R2-4: overlapping tensor spans passed --dry-run");
+    snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null 2>&1", cli, osrc, odst);
+    if (run_cmd_rc(cmd) == 0) die("R2-4: overlapping tensor spans passed real build");
+  }
+}
+
 int main(int argc, char** argv) {
   check_sha256_nist();
   const char* cli = (argc > 1) ? argv[1] : "build/pack_dsv41_laneq3";
@@ -368,10 +525,11 @@ int main(int argc, char** argv) {
 
   check_roundtrip_and_p1(cli, tmp);
   check_p2_and_p3(cli, tmp);
+  check_round2_regressions(cli, tmp);
 
   char cmd[256];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", tmp);
   (void)run_cmd_rc(cmd);
-  printf("PASS: test_pack_dsv41_laneq3 (0-ULP + P1 verify/resume + P2 wrap/order/F_NOCACHE + P3 sync/shape/u32)\n");
+  printf("PASS: test_pack_dsv41_laneq3 (0-ULP + R1 P1/P2/P3 + R2 atomic-resume/manifest/subset/overlap)\n");
   return 0;
 }
