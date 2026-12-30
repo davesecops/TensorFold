@@ -286,7 +286,7 @@ pub const Metal = struct {
 
     fn dsparkShape(m: *const Metal) host.dspark.Shape {
         const c = m.parts.env.c;
-        return .{ .block = c.dspark_block, .noise = c.dspark_noise_token, .window = c.window, .rank = c.dspark_markov_rank, .hidden = c.hidden, .candidates = @min(candidates, c.vocab) };
+        return .{ .sampled_race = m.ds2 != null, .block = c.dspark_block, .noise = c.dspark_noise_token, .window = c.window, .rank = c.dspark_markov_rank, .hidden = c.hidden, .candidates = @min(candidates, c.vocab) };
     }
 
     /// TF_DSV41_CALIB and its neighbours; unset or blank keeps TF_DSV41_CALIB_FILE when set, else defaults.
@@ -456,4 +456,15 @@ test "serve: unwiredTargetBytes accounts for 16,908,288 B NVFP4 parts buffer whe
     try std.testing.expectEqual(@as(u64, 15_000), base);
     const with_nvfp4 = unwiredTargetBytes(1000, 2000, 3000, 4000, 5000, parts);
     try std.testing.expectEqual(@as(u64, 15_000 + 16_908_288), with_nvfp4);
+}
+
+test "dspine2 sampled race pricing follows the active pass even at the same block size" {
+    const config: host.config.Config = .{ .dspark_block = 8 };
+    var m: Metal = undefined;
+    m.parts.env.c = &config;
+    m.ds2 = null;
+    try std.testing.expect(!m.dsparkShape().sampled_race);
+    var pass: dspine2.Pass = undefined;
+    m.ds2 = &pass;
+    try std.testing.expect(m.dsparkShape().sampled_race);
 }

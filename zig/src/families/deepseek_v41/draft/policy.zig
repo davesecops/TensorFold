@@ -21,7 +21,11 @@ pub const Policy = struct {
     sib_wins: u64 = 0,
 
     pub fn init(gpa: Allocator, costs: Costs, opts: ln.Options) !Policy {
-        return .{ .gpa = gpa, .depth = try depth.Depth.init(gpa, costs, opts.shape.block, opts.depth), .sib_rows = opts.sib_rows, .dup = opts.dup };
+        var d = try depth.Depth.init(gpa, costs, opts.shape.block, opts.depth);
+        if (opts.shape.sampled_race and opts.slots == 1 and opts.depth.mode == .cost and !opts.depth.hybrid.enabled) {
+            if (d.sampled_cal) |*cal| cal.race = .{};
+        }
+        return .{ .gpa = gpa, .depth = d, .sib_rows = opts.sib_rows, .dup = opts.dup };
     }
 
     pub fn deinit(p: *Policy) void {
@@ -185,6 +189,12 @@ pub const Policy = struct {
         }
         if (!any_sib) {
             try p.depth.record(st.slot, c.rows, c.path.len, null);
+            // On a full chain the bonus tests the first unverified draft for free. Never add it to kept rows.
+            const j = c.rows - 1;
+            if (j > 0 and c.parents == null and c.path.len == c.rows and j == st.shown.items.len and j < st.mtp_n) {
+                const cal = p.depth.calFor(streamSampled(c.stream.sampling));
+                if (cal.race) |*r| r.observe(j, st.conf[j], st.held[j] == c.bonus);
+            }
             p.depth.bonus(st.slot, c.bonus);
             return;
         }
