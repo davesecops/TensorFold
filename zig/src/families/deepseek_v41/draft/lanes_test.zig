@@ -11,7 +11,7 @@ const gpa = std.testing.allocator;
 
 const Case = struct { prompt: []const u32, max_new: u32 = 60, sampling: ?lanes.Sampling = null, drafts: bool = true, copies: bool = false };
 
-const Setup = struct { siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, spec_nucleus: bool = false, lane_alloc: bool = false, draft_temp_scale: f64 = 1.0, draft_temp_adapt: bool = false };
+const Setup = struct { sampled_race: bool = false, siblings: u32 = 0, joint: u2 = 1, skip: bool = true, costs: Prices = .served, slots: u32 = 4, dims: twin.Dims = .{}, depth: depth.Settings = .{}, spec: bool = false, spec_nucleus: bool = false, lane_alloc: bool = false, draft_temp_scale: f64 = 1.0, draft_temp_adapt: bool = false };
 
 const Prices = enum { served, flat, cheap };
 
@@ -50,6 +50,7 @@ fn run(cases: []const Case, setup: Setup) !Run {
     defer t.deinit();
     const d = try twin.Drafter.init(gpa, t, setup.slots + 1);
     defer d.deinit();
+    d.shape.sampled_race = setup.sampled_race;
     var c = switch (setup.costs) {
         .served => try servedCosts(gpa),
         .flat => try costs_mod.defaults(gpa, 64),
@@ -327,4 +328,201 @@ test "draft_temp_adapt preserves exact serial parity at T>0 with spec active" {
             for (baseline.out, adapted.out) |a, b| try std.testing.expectEqualSlices(u32, a, b);
         }
     }
+}
+
+// Wave 4.2 B1 logged rows 1–4, 6 and 8. Interpolate 5 and 7 for the synthetic eight-row window.
+const B1 = struct {
+    verify: [8]f64 = .{ 19.850, 23.416, 27.181, 29.833, 33.2, 36.6, 39.55, 42.5 },
+    const sampling: lanes.Sampling = .{ .temperature = 1, .seed = 42, .top_k = 0, .top_p = 1 };
+    const settings: depth.Settings = .{ .cap = 7, .sampled_cal = true, .joint = 2, .host_ms = 4, .ctx_ms_per_k = 0.095, .forespark = true, .code_accept = true };
+
+    fn costs(b: *B1) costs_mod.Costs {
+        return .{ .verify = &b.verify, .draft = 5.887 };
+    }
+};
+
+test "dspine2 race learns a frequent keyed match even when the winning share stays small" {
+    var b: B1 = .{};
+    const CaseMode = struct { expected: usize = 0, race: bool = true, slots: u32 = 1, split: bool = true, hybrid: bool = false, sampled: bool = true };
+    for ([_]CaseMode{ .{ .expected = 1 }, .{ .race = false }, .{ .slots = 2 }, .{ .split = false }, .{ .hybrid = true }, .{ .sampled = false } }) |mode| {
+        var settings = B1.settings;
+        settings.sampled_cal = mode.split;
+        settings.hybrid.enabled = mode.hybrid;
+        var p = try @import("policy.zig").Policy.init(gpa, b.costs(), .{
+            .shape = .{ .block = 8, .sampled_race = mode.race },
+            .slots = mode.slots,
+            .depth = settings,
+        });
+        defer p.deinit();
+        // With shared noise, even identical distributions can have a winner with just 1/32 of the mass.
+        const a = depth.Depth.Ask{ .slot = 0, .conf = &.{1.0 / 32.0}, .most = 1, .first = 7, .position = 837, .sampled = mode.sampled };
+        var k: [1]usize = undefined;
+        try p.depth.chooseJoint(&.{a}, 0, 0, true, &k);
+        try std.testing.expectEqual(0, k[0]);
+        try p.depth.record(0, 1, 1, null);
+        p.depth.bonus(0, 7);
+        try p.depth.chooseJoint(&.{a}, 0, 0, true, &k);
+        try std.testing.expectEqual(mode.expected, k[0]);
+        if (mode.expected == 0) continue;
+        // Reuse the slot for a greedy miss, then resume sampling without cross-training either regime.
+        const share = a.conf[0];
+        const learned = p.depth.calForConst(true).q(0, share);
+        p.depth.reset(0);
+        try std.testing.expectEqual(share, p.depth.calForConst(false).q(0, share));
+        var greedy = a;
+        greedy.sampled = false;
+        try p.depth.chooseJoint(&.{greedy}, 0, 0, true, &k);
+        try std.testing.expectEqual(0, k[0]);
+        try p.depth.record(0, 1, 1, null);
+        p.depth.bonus(0, 8);
+        p.depth.reset(0);
+        try std.testing.expect(p.depth.calForConst(false).q(0, share) < share);
+        try std.testing.expectEqual(learned, p.depth.calForConst(true).q(0, share));
+        try p.depth.chooseJoint(&.{a}, 0, 0, true, &k);
+        try std.testing.expectEqual(1, k[0]);
+    }
+}
+
+// A matched two-token prefix, then a low-share third draft that alternates between a match and a miss.
+const RacePass = struct {
+    serial: []const u32,
+    rounds: usize = 0,
+
+    fn propose(ptr: *anyopaque, asks: []const @import("iface.zig").Ask, out: []@import("iface.zig").Proposal) !void {
+        const r: *RacePass = @ptrCast(@alignCast(ptr));
+        for (asks, out) |ask, o| {
+            const start = ask.start - p1.len;
+            try std.testing.expectEqual(r.serial[start], ask.anchor);
+            const keep = 3 - r.rounds % 2;
+            for (o.drafts, o.conf, 0..) |*tok, *prob, j| {
+                const at = start + 1 + j;
+                const want = if (at < r.serial.len) r.serial[at] else 0;
+                tok.* = if (j < keep) want else want ^ 1;
+                prob.* = if (j < 2) 0.95 else 0.03125;
+            }
+            r.rounds += 1;
+        }
+    }
+};
+
+test "dspine2 race learns the trimmed frontier from bonus draws and counts only verified matches" {
+    const model = try twin.Twin.init(gpa, .{ .block = 8 }, 1);
+    defer model.deinit();
+    const smp = B1.sampling;
+    const want = try model.serial(0, &p1, 192, smp, null);
+    defer gpa.free(want);
+    var b: B1 = .{};
+    for ([_]bool{ false, true }) |race| {
+        var probe: RacePass = .{ .serial = want };
+        var nd: @import("drive.zig").NoDraft = .{};
+        var vt = nd.pass().vtable.*;
+        vt.propose = RacePass.propose;
+        const x = try ln.Lanes.init(gpa, model.target(), .{ .ptr = &probe, .vtable = &vt }, b.costs(), .{
+            .shape = .{ .block = 8, .sampled_race = race },
+            .slots = 1,
+            .depth = B1.settings,
+        });
+        defer x.deinit();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 8, 7);
+        defer cfg.deinit(gpa);
+        var clock: lanes.fake.FixedClock = .{};
+        var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
+        defer e.deinit();
+        x.attach(&e);
+        var s = try lanes.Stream.init(gpa, .{ .id = "race", .prompt = &p1, .max_new = 192, .sampling = smp, .drafts = true });
+        defer s.deinit(gpa);
+        try e.addStream(&s);
+        while (e.activeCount() > 0 and s.rounds < 40) try e.step();
+        try std.testing.expectEqual(40, s.rounds);
+        // First two drafts match on every round, the third only on alternate rounds after the initial probe.
+        try std.testing.expectEqual(@as(u64, if (race) 99 else 80), e.accepted);
+        try std.testing.expectEqual(@as(u64, if (race) 119 else 80), e.drafted);
+        try std.testing.expectEqualSlices(u32, want[0..s.emitted().len], s.emitted());
+        while (e.activeCount() > 0) try e.step();
+        try std.testing.expectEqualSlices(u32, want, s.emitted());
+    }
+}
+
+test "dspine2 race preserves the serial target for greedy, full, nucleus and filtered draws" {
+    const dims: twin.Dims = .{ .block = 8, .bigram = 4, .head = 0.35 };
+    for ([_]?lanes.Sampling{ null, B1.sampling, hot, warm }) |smp| {
+        const cases = [_]Case{.{ .prompt = &p1, .sampling = smp, .max_new = 96 }};
+        const r = try run(&cases, .{ .sampled_race = true, .dims = dims, .slots = 1, .joint = 2, .spec = true, .spec_nucleus = true, .depth = .{ .cap = 7, .sampled_cal = true } });
+        defer r.deinit();
+        try expectSerial(&cases, r, dims);
+        try std.testing.expect(r.accepted > 0 and r.accepted < r.drafted);
+        try std.testing.expect(r.widest <= 8 and r.spec.hit > 0);
+    }
+}
+
+test "dspine2 race binary keyed rejection preserves the exact residual and target mass" {
+    // E0 / (E0 + E1) is uniform. One key per quartile integrates the draft (0 below 3/4) and target (0 below 1/4).
+    const log3 = @log(@as(f64, 3));
+    var accepted = [_]usize{ 0, 0 };
+    var rejected = [_]usize{ 0, 0 };
+    for ([_]u64{ 3, 1, 0, 2 }, 0..) |seed, quartile| {
+        const e0 = -@log(lanes.sampling.uniform(seed, 837, 0));
+        const e1 = -@log(lanes.sampling.uniform(seed, 837, 1));
+        try std.testing.expectEqual(quartile, @as(usize, @intFromFloat(4 * e0 / (e0 + e1))));
+        var smp = B1.sampling;
+        smp.seed = seed;
+        const draft: u32 = @intCast(try lanes.sampling.choose(gpa, &.{ log3, 0 }, &.{ 0, 1 }, 837, smp));
+        const target: u32 = @intCast(try lanes.sampling.choose(gpa, &.{ 0, log3 }, &.{ 0, 1 }, 837, smp));
+        const path = try lanes.accept.acceptPath(gpa, &.{ 2, draft }, &.{ -1, 0 }, &.{ target, 2 });
+        defer gpa.free(path);
+        if (path.len == 2) accepted[draft] += 1 else rejected[target] += 1;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, &accepted);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, &rejected);
+}
+
+const GrammarPass = struct {
+    fn propose(_: *anyopaque, _: []const @import("iface.zig").Ask, out: []@import("iface.zig").Proposal) !void {
+        for (out) |o| {
+            @memset(o.drafts, 0);
+            @memset(o.conf, 0);
+            @memcpy(o.drafts[0..3], &[_]u32{ 5, 6, 42 });
+            @memcpy(o.conf[0..3], &[_]f32{ 0.95, 0.95, 0.03125 });
+        }
+    }
+};
+
+/// Run the same priced window with a grammar that either preserves draft 6 or replaces it with 7.
+pub fn grammarRace(replace: bool) ![3]f64 {
+    const model = try twin.Twin.init(gpa, .{ .block = 8 }, 1);
+    defer model.deinit();
+    var b: B1 = .{};
+    var nd: @import("drive.zig").NoDraft = .{};
+    var vt = nd.pass().vtable.*;
+    vt.propose = GrammarPass.propose;
+    const x = try ln.Lanes.init(gpa, model.target(), .{ .ptr = &nd, .vtable = &vt }, b.costs(), .{
+        .shape = .{ .block = 8, .sampled_race = true },
+        .slots = 1,
+        .depth = B1.settings,
+    });
+    defer x.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 8, 7);
+    defer cfg.deinit(gpa);
+    var clock: lanes.fake.FixedClock = .{};
+    var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
+    defer e.deinit();
+    x.attach(&e);
+    const want = [_]u32{ 1, 5, if (replace) 7 else 6, 11 };
+    var seq: lanes.grammar.Sequence = .{ .want = want[0..3], .stop = want[3], .gpa = gpa };
+    defer seq.log.deinit(gpa);
+    var rules: lanes.grammar.Constraint = .init(seq.rules(), 2, null);
+    var s = try lanes.Stream.init(gpa, .{ .id = "grammar", .prompt = &p1, .max_new = 20, .sampling = B1.sampling, .drafts = true, .grammar = &rules });
+    defer s.deinit(gpa);
+    try e.addStream(&s);
+    try e.step();
+    try std.testing.expectEqual(1, s.rounds);
+    try std.testing.expectEqual(2, e.drafted);
+    try std.testing.expectEqual(2, e.accepted);
+    try std.testing.expectEqualSlices(u32, &want, s.emitted());
+    const counts = &x.policy.depth.calForConst(true).race.?.counts;
+    return .{ counts[0][3].reached, counts[1][3].reached, counts[2][0].reached };
 }

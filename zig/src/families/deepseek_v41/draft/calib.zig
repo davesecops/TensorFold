@@ -8,10 +8,40 @@ pub const f_min = 0.2;
 pub const f_max = 3.0;
 pub const q_max = 0.995; // a calibrated chance never reaches 1
 
+/// Learn match rates by position and winning share. Even identical Gumbel races can have a tiny winning share.
+pub const Race = struct {
+    const Counts = struct { matched: f64 = 0, reached: f64 = 0 };
+    const bands = 4;
+    counts: [@import("costs.zig").slot_rows][bands]Counts = @splat(@splat(.{})),
+
+    pub fn validShare(p: f64) bool {
+        return p > 0 and std.math.isFinite(p);
+    }
+
+    fn band(p: f64) usize {
+        return @intFromFloat(@min(p * bands, bands - 1));
+    }
+
+    fn chance(r: *const Race, j: usize, p: f64) f64 {
+        if (!validShare(p) or j >= r.counts.len) return 0;
+        const c = r.counts[j][band(p)];
+        // Two prior observations at the current share until this band has enough evidence.
+        return @min((c.matched + prior * p) / (c.reached + prior), q_max);
+    }
+
+    pub fn observe(r: *Race, j: usize, p: f64, matched: bool) void {
+        if (!validShare(p) or j >= r.counts.len) return;
+        const c = &r.counts[j][band(p)];
+        c.matched = decay * c.matched + @as(f64, @floatFromInt(@intFromBool(matched)));
+        c.reached = decay * c.reached + 1;
+    }
+};
+
 /// Per draft position: decayed kept drafts and summed confidences.
 pub const Calibration = struct {
     kept: []f64,
     prob: []f64,
+    race: ?Race = null,
 
     pub fn init(gpa: Allocator, positions: usize) !Calibration {
         const kept = try gpa.alloc(f64, positions);
@@ -27,13 +57,14 @@ pub const Calibration = struct {
         gpa.free(c.prob);
     }
 
-    pub fn factor(c: Calibration, j: usize) f64 {
+    pub fn factor(c: *const Calibration, j: usize) f64 {
         const at = @min(j, c.kept.len - 1);
         return @min(@max((c.kept[at] + prior) / (c.prob[at] + prior), f_min), f_max);
     }
 
     /// Draft j's chance to be kept given the ones before it were, from the head's confidence `p`.
-    pub fn q(c: Calibration, j: usize, p: f64) f64 {
+    pub fn q(c: *const Calibration, j: usize, p: f64) f64 {
+        if (c.race) |*r| return r.chance(j, p);
         return @min(@max(p, 0.0) * c.factor(j), q_max);
     }
 
@@ -41,6 +72,10 @@ pub const Calibration = struct {
     pub fn record(c: *Calibration, probs: []const f64, keep: usize) void {
         for (probs[0..@min(probs.len, c.kept.len)], 0..) |p, j| {
             if (j >= keep) break;
+            if (c.race) |*r| {
+                r.observe(j, p, j + 1 < keep);
+                continue;
+            }
             c.kept[j] = c.kept[j] * decay + (if (j + 1 < keep) @as(f64, 1.0) else 0.0);
             c.prob[j] = c.prob[j] * decay + @max(p, 0.0);
         }
@@ -153,4 +188,25 @@ test "split calibration isolates greedy and sampled regimes" {
     try std.testing.expect(sc.factor(0, false) > 1.5);
     try std.testing.expect(sc.factor(0, true) < 0.4);
     try std.testing.expect(sc.q(0, 0.5, false) > sc.q(0, 0.5, true));
+}
+
+test "dspine2 race isolates position, share band, first miss and padding across the full block" {
+    const gpa = std.testing.allocator;
+    var c = try Calibration.init(gpa, 16);
+    defer c.deinit(gpa);
+    c.race = .{};
+    const shares: [16]f64 = @splat(0.125);
+    c.record(&shares, 14);
+    try std.testing.expect(c.q(12, 0.125) > 0.125);
+    try std.testing.expect(c.q(13, 0.125) < 0.125);
+    try std.testing.expectEqual(0.125, c.q(14, 0.125));
+    try std.testing.expectEqual(0.75, c.q(12, 0.75));
+    try std.testing.expectEqual(0.0, c.q(12, 0));
+}
+
+test "dspine2 race ignores infinite winning shares" {
+    var r: Race = .{};
+    r.observe(0, std.math.inf(f64), true);
+    try std.testing.expectEqual(0.0, r.chance(0, std.math.inf(f64)));
+    try std.testing.expectEqual(0.75, r.chance(0, 0.75));
 }

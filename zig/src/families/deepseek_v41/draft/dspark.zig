@@ -9,6 +9,7 @@ extern "c" fn exp(x: f64) f64;
 
 /// The drafter's dimensions from the checkpoint's config (dspark_* and sliding_window).
 pub const Shape = struct {
+    sampled_race: bool = false, // pass supports winning-share calibration for sampled targets
     block: u32 = 5, // dspark_block_size: drafts a pass
     noise: u32 = 128799, // dspark_noise_token_id: the block's rows after the anchor
     window: u32 = 128, // sliding_window: context rows a draft row sees

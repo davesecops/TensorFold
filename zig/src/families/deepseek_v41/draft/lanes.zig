@@ -8,7 +8,6 @@ const iface = @import("iface.zig");
 const dspark = @import("dspark.zig");
 const tree = @import("tree.zig");
 const depth = @import("depth.zig");
-const calib = @import("calib.zig");
 const costs_mod = @import("costs.zig");
 const Policy = @import("policy.zig").Policy;
 const spec_mod = @import("spec.zig");
@@ -50,6 +49,7 @@ pub const St = struct {
     n_sib: u32 = 0,
     shown: std.ArrayList(u32) = .empty, // the drafts this round's window verifies (node indices, window order)
     shown_set: bool = false,
+    verified_chain: bool = false, // the verified tokens form a prefix of the held drafts
     ring_end: ?u64 = null, // the drafter holds the committed rows before this position (null: none yet)
     conf_ema: ?f64 = null, // running EMA of mean draft confidence for TF_DSV41_DRAFT_TEMP_ADAPT
     autoskip: @import("autoskip.zig").State = .{},
@@ -365,12 +365,11 @@ pub const Lanes = struct {
             if (w.held > st.n) return error.HeldMismatch;
             @memcpy(tokens[1 .. 1 + w.held], st.held[0..w.held]);
             @memcpy(tokens[1 + w.held ..], w.tokens);
-            const parents = w.parents; // each row's parent row (row 0: -1)
             if (w.masks.len > 0 and !x.target.masks()) return error.StructuresUnsupported;
-            g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows };
+            g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = w.parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows };
             c.* = o.sampled;
             @memcpy(o.drafts, tokens[1..]);
-            if (x.policy.depth.set.hybrid.enabled) st.hybrid.recordWindow(tokens.len, parents, st.mtp_n);
+            if (x.policy.depth.set.hybrid.enabled) st.hybrid.recordWindow(tokens.len, g.parents, st.mtp_n);
         }
         if (x.spec != null) x.armSpec(windows, segs);
         var began: ?i96 = null;
@@ -378,8 +377,10 @@ pub const Lanes = struct {
         try x.target.window(segs, choices);
         const win_ms: f64 = if (began) |start| @as(f64, @floatFromInt(std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds - start)) / 1_000_000.0 else 0.0;
         try @import("lanes_autoskip.zig").observe(x, windows, segs, choices, win_ms);
-        for (windows) |w| {
+        for (windows, segs) |w, g| {
             const st = try x.get(w.stream);
+            st.verified_chain = dsparkRound(st, w, g.parents);
+            if (!st.verified_chain and g.masks.len > 0) try x.policy.maskReplacements(st, g);
             st.base = st.len;
             st.len += w.rows();
             st.window_open = true;
@@ -416,10 +417,8 @@ pub const Lanes = struct {
 
     /// A DSpark round: the window verifies the pass's drafts only (a prefix of the held chain counts too).
     pub fn dsparkRound(st: *const St, w: be.Window, parents: ?[]const i32) bool {
-        if (st.n == 0) return false;
-        const branch = @import("lanes_siblings.zig").nonChainParents(parents);
-        if (w.tokens.len == 0) return !branch;
-        return w.held == 0 and !branch and w.tokens.len <= st.n and std.mem.eql(u32, w.tokens, st.held[0..w.tokens.len]);
+        if (st.n == 0 or @import("lanes_siblings.zig").nonChainParents(parents)) return false;
+        return w.tokens.len == 0 or (w.held == 0 and w.tokens.len <= st.n and std.mem.eql(u32, w.tokens, st.held[0..w.tokens.len]));
     }
 
     /// Collects a speculative pass still running (before any other pass, target or ingest work).
@@ -443,7 +442,7 @@ pub const Lanes = struct {
         var n: usize = 0;
         for (windows, segs, choices) |w, g, c| {
             const st = try x.get(w.stream);
-            if ((!dsparkRound(st, w, g.parents) and !dsparkTreeRound(st, w, g.parents)) or st.autoskip.blocks(x.autoskip, windows.len)) continue;
+            if ((!st.verified_chain and !dsparkTreeRound(st, w, g.parents)) or st.autoskip.blocks(x.autoskip, windows.len)) continue;
             const ts = dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema);
             if (g.parents) |ps| {
                 const wp = @import("lanes_siblings.zig").treeWinPath(g.tokens, ps, c, &path_pool[n]);
@@ -505,6 +504,7 @@ pub const Lanes = struct {
         var n: usize = 0;
         for (requests) |r| {
             const st = try x.get(r.stream);
+            st.verified_chain = false;
             const asks_now = r.depth > 0 and !wide and !st.autoskip.takeSkip(x.autoskip, requests.len);
             var at = st.len;
             if (r.rows) |path| {

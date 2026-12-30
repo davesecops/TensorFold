@@ -21,7 +21,11 @@ pub const Policy = struct {
     sib_wins: u64 = 0,
 
     pub fn init(gpa: Allocator, costs: Costs, opts: ln.Options) !Policy {
-        return .{ .gpa = gpa, .depth = try depth.Depth.init(gpa, costs, opts.shape.block, opts.depth), .sib_rows = opts.sib_rows, .dup = opts.dup };
+        var d = try depth.Depth.init(gpa, costs, opts.shape.block, opts.depth);
+        if (opts.shape.sampled_race and opts.slots == 1 and opts.depth.mode == .cost and !opts.depth.hybrid.enabled) {
+            if (d.sampled_cal) |*cal| cal.race = .{};
+        }
+        return .{ .gpa = gpa, .depth = d, .sib_rows = opts.sib_rows, .dup = opts.dup };
     }
 
     pub fn deinit(p: *Policy) void {
@@ -167,12 +171,35 @@ pub const Policy = struct {
         return null;
     }
 
+    /// The grammar can replace a suffix after pricing. Ignore replaced shares without changing row accounting.
+    pub fn maskReplacements(p: *Policy, st: *const ln.St, g: @import("iface.zig").Segment) !void {
+        if (!st.shown_set or p.depth.calForConst(streamSampled(g.sampling)).race == null) return;
+        if (@import("lanes_siblings.zig").nonChainParents(g.parents)) return;
+        const slot = try p.depth.state(st.slot);
+        const n = @min(st.mtp_n, slot.used_len, g.tokens.len - 1);
+        const changed = std.mem.findDiff(u32, st.held[0..n], g.tokens[1..][0..n]) orelse return;
+        @memset(slot.used[changed..slot.used_len], 0);
+    }
+
+    /// A full chain's bonus tests one more held draft. Reject tree, padded and skipped rows.
+    fn nextMatch(st: *const ln.St, c: lt.Commit) ?bool {
+        if (!st.shown_set or !st.verified_chain or !c.drafted or c.parents != null or c.path.len != c.rows) return null;
+        const j = st.shown.items.len;
+        if (j == 0 or j + 1 != c.rows or j >= st.mtp_n or !calib.Race.validShare(st.conf[j])) return null;
+        return st.held[j] == c.bonus;
+    }
+
     fn commit(ptr: *anyopaque, c: lt.Commit) anyerror!void {
         const p = self(ptr);
         const st = p.owner.state(c.stream) orelse return;
-        defer st.shown_set = false;
+        defer {
+            st.shown_set = false;
+            st.verified_chain = false;
+        }
         @import("lanes_autoskip.zig").observeCommit(p.owner, c);
-        acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
+        const cal = p.depth.calFor(streamSampled(c.stream.sampling));
+        const next = if (cal.race != null) nextMatch(st, c) else null;
+        acclog.commit(st.slot, c, next);
         if (!st.shown_set or !c.drafted) {
             try p.depth.record(st.slot, c.rows, c.path.len, null);
             p.depth.bonus(st.slot, c.bonus);
@@ -185,6 +212,10 @@ pub const Policy = struct {
         }
         if (!any_sib) {
             try p.depth.record(st.slot, c.rows, c.path.len, null);
+            if (next) |matched| {
+                const j = st.shown.items.len;
+                cal.race.?.observe(j, st.conf[j], matched);
+            }
             p.depth.bonus(st.slot, c.bonus);
             return;
         }
@@ -202,3 +233,29 @@ pub const Policy = struct {
         p.depth.bonus(st.slot, c.bonus);
     }
 };
+
+test "dspine2 race learns the next match only on a complete nonempty chain with a live proposal" {
+    const gpa = std.testing.allocator;
+    var st: ln.St = .{ .slot = 0, .shown_set = true, .verified_chain = true, .mtp_n = 2, .n = 2 };
+    defer st.shown.deinit(gpa);
+    try st.shown.append(gpa, 0);
+    st.held[1] = 7;
+    st.conf[1] = 0.125;
+    var c: lt.Commit = .{ .stream = undefined, .drafted = true, .parents = null, .rows = 2, .path = &.{ 0, 1 }, .bonus = 7 };
+    try std.testing.expectEqual(true, Policy.nextMatch(&st, c).?);
+    c.bonus = 8;
+    try std.testing.expectEqual(false, Policy.nextMatch(&st, c).?);
+    c.path = &.{0};
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    c.path = &.{ 0, 1 };
+    c.parents = &.{ -1, 0 };
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    c.parents = null;
+    st.conf[1] = 0;
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    st.conf[1] = std.math.inf(f64);
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+    st.conf[1] = 0.125;
+    st.mtp_n = 1;
+    try std.testing.expect(Policy.nextMatch(&st, c) == null);
+}
