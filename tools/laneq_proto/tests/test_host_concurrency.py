@@ -18,6 +18,7 @@ def main() -> int:
     if not exe.is_file():
         raise RuntimeError(f"test_bench_host binary not found: {exe}")
 
+    serial = os.environ.get("LANEQ_TEST_SERIAL") == "1"
     n_workers = 8
     with tempfile.TemporaryDirectory(prefix="laneq_conc_test_") as td:
         root = Path(td)
@@ -33,14 +34,17 @@ def main() -> int:
         env.pop("LANEQ_REAL_EXL3_DIR", None)
 
         procs = []
+        completed = []
         for idx in range(n_workers):
             w_env = dict(env, TMPDIR=str(root) + ("/" if (idx % 2 == 1) else ""))
             procs.append(
                 subprocess.Popen([str(exe)], env=w_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             )
+            if serial:
+                completed.append(procs[-1].communicate(timeout=60))
         failures = []
         for idx, p in enumerate(procs):
-            out, err = p.communicate(timeout=60)
+            out, err = completed[idx] if serial else p.communicate(timeout=60)
             if p.returncode != 0:
                 failures.append(f"worker {idx} exited {p.returncode}: {err or out}")
         if failures:
@@ -118,8 +122,9 @@ def main() -> int:
         finally:
             os.chmod(ro_dir, 0o700)
 
+    mode = "serial" if serial else "parallel"
     print(
-        f"PASS: test_host_concurrency ({n_workers} parallel runs, sentinel preserved, "
+        f"PASS: test_host_concurrency ({n_workers} {mode} runs, sentinel preserved, "
         f"bad-TMPDIR CWD-safety verified, 0 leftover temp dirs)"
     )
     return 0

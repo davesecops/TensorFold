@@ -1,5 +1,5 @@
-// Offline multithreaded 40-layer DeepSeek-V4.1 MXFP4 -> LQ3P v1 (LaneQ-3.0) pack builder.
-// Encodes routed experts via laneq3p0_pack_mxfp4, verifies independent post-sync readback against
+// Offline multithreaded 40-layer DeepSeek-V4.1 MXFP4 -> LQ3P v1 / LQ26 v2 pack builder.
+// Encodes routed experts using the LaneQ codecs, verifies independent post-sync readback against
 // in-memory digests & zero-padding, enforces read-only --verify-only & source-bound --skip-existing.
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
@@ -18,25 +18,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_WORKERS 24
-
-typedef struct {
-  const char* src_dir;
-  const char* dst_dir;
-  uint32_t    layers[LQ_MAX_LAYERS];
-  uint32_t    num_layers;
-  uint32_t    experts;
-  uint32_t    hidden;
-  uint32_t    expert_width;
-  uint32_t    sign_seed;
-  int         threads;
-  int         dry_run;
-  int         skip_existing;
-  int         verify_only;
-} PackOpts;
+#include "pack_dsv41_cli.h"
 
 typedef struct {
   const LqSafeStore* store;
@@ -61,48 +47,6 @@ static void set_ctx_err(LayerCtx* ctx, const char* msg) {
   if (ctx->err_msg[0] == '\0') snprintf(ctx->err_msg, sizeof(ctx->err_msg), "%s", msg);
   pthread_mutex_unlock(&ctx->err_mu);
   atomic_store(&ctx->failed, 1);
-}
-
-static int parse_u32_strict(const char* s, int base, uint32_t min_v, uint32_t max_v, uint32_t* out) {
-  if (!s || s[0] == '\0' || s[0] < '0' || s[0] > '9') return -1;
-  errno = 0;
-  char* end = NULL;
-  unsigned long long v = strtoull(s, &end, base);
-  if (errno == ERANGE || end == s || *end != '\0' || v < min_v || v > max_v) return -1;
-  *out = (uint32_t)v;
-  return 0;
-}
-
-static int parse_layers_spec(const char* spec, uint32_t out[LQ_MAX_LAYERS], uint32_t* count_out) {
-  uint8_t seen[LQ_MAX_LAYERS] = {0};
-  const char* p = spec;
-  if (!p || *p == '\0') return -1;
-  while (*p) {
-    if (*p < '0' || *p > '9') return -1;
-    errno = 0;
-    char* end = NULL;
-    unsigned long long a = strtoull(p, &end, 10);
-    if (errno == ERANGE || end == p || a >= LQ_MAX_LAYERS) return -1;
-    unsigned long long b = a;
-    if (*end == '-') {
-      p = end + 1;
-      if (*p < '0' || *p > '9') return -1;
-      errno = 0;
-      b = strtoull(p, &end, 10);
-      if (errno == ERANGE || end == p || b < a || b >= LQ_MAX_LAYERS) return -1;
-    }
-    for (unsigned long long i = a; i <= b; ++i) seen[i] = 1u;
-    if (*end == ',') {
-      p = end + 1;
-      if (*p == '\0') return -1;
-    } else if (*end == '\0') break;
-    else return -1;
-  }
-  uint32_t n = 0u;
-  for (uint32_t i = 0; i < LQ_MAX_LAYERS; ++i) if (seen[i]) out[n++] = i;
-  if (n == 0u) return -1;
-  *count_out = n;
-  return 0;
 }
 
 static int pwrite_matrix_packed(int fd, uint64_t off, const LaneQ3p0Packed* p, uint8_t dig_out[32]) {
@@ -161,6 +105,15 @@ static void* pack_worker_fn(void* arg) {
       lq_sha256_update(&src_sh, wbuf, (size_t)Ns[m] * (Ks[m] / 2u));
       lq_sha256_update(&src_sh, sbuf, (size_t)Ns[m] * (Ks[m] / 32u));
 
+      if (h->version == LQ26_VERSION) {
+        const uint64_t mat = h->w2_packed_size / h->experts;
+        uint64_t off = m < 2 ? h->w13_packed_off + (2 * e + m) * mat : h->w2_packed_off + e * mat;
+        if (lq26_write(ctx->out_fd, off, wbuf, sbuf, Ns[m], Ks[m], &ctx->digests[e], m)) {
+          set_ctx_err(ctx, "LQ26 encode/write failed");
+          goto done;
+        }
+        continue;
+      }
       LaneQ3p0Packed pk;
       int rc = laneq3p0_pack_mxfp4(wbuf, sbuf, Ns[m], Ks[m], 1u, h->sign_seed, 1, &pk);
       if (rc != 0) {
@@ -197,77 +150,11 @@ done:
   return NULL;
 }
 
-static void usage(const char* prog) {
-  fprintf(stderr,
-      "Usage: %s --src <native_dir> --dst <out_dir> [options]\n"
-      "  --layers <spec>         e.g. 0-39, 0,1,5-7 (default 0-39)\n"
-      "  --threads <N>           worker threads 1..24 (default 8)\n"
-      "  --limit-experts <N>     cap experts per layer (default 384)\n"
-      "  --hidden <H>            hidden dim (default 5120)\n"
-      "  --expert-width <W>      expert width (default 2304)\n"
-      "  --seed <val>            Rademacher sign seed (default 0xD541C201)\n"
-      "  --dry-run               validate source & print layout without writing\n"
-      "  --skip-existing         reuse verified source-bound layer_XX.lq3 files\n"
-      "  --verify-only           read-only verify layer_XX.lq3 against manifest.json\n", prog);
-}
-
-int pack_dsv41_run(int argc, char** argv) {
-  PackOpts opt;
-  memset(&opt, 0, sizeof(opt));
-  opt.experts = 384u;
-  opt.hidden = LANEQ_DSV41_HIDDEN;
-  opt.expert_width = LANEQ_DSV41_INTER;
-  opt.sign_seed = LQ3P_SIGN_SEED_DEFAULT;
-  opt.threads = 8;
-  for (uint32_t i = 0; i < 40u; ++i) opt.layers[i] = i;
-  opt.num_layers = 40u;
-
-  for (int i = 1; i < argc; ++i) {
-    uint32_t tmp_u32 = 0u;
-    if (strcmp(argv[i], "--src") == 0 && i + 1 < argc) opt.src_dir = argv[++i];
-    else if (strcmp(argv[i], "--dst") == 0 && i + 1 < argc) opt.dst_dir = argv[++i];
-    else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) {
-      if (parse_layers_spec(argv[++i], opt.layers, &opt.num_layers) != 0) {
-        fprintf(stderr, "ERROR: invalid --layers spec\n"); return 2;
-      }
-    } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-      if (parse_u32_strict(argv[++i], 10, 1u, MAX_WORKERS, &tmp_u32) != 0) {
-        fprintf(stderr, "ERROR: invalid --threads (1..%d)\n", MAX_WORKERS); return 2;
-      }
-      opt.threads = (int)tmp_u32;
-    } else if (strcmp(argv[i], "--limit-experts") == 0 && i + 1 < argc) {
-      if (parse_u32_strict(argv[++i], 10, 1u, UINT32_MAX, &opt.experts) != 0) {
-        fprintf(stderr, "ERROR: invalid --limit-experts\n"); return 2;
-      }
-    } else if (strcmp(argv[i], "--hidden") == 0 && i + 1 < argc) {
-      if (parse_u32_strict(argv[++i], 10, 128u, UINT32_MAX, &opt.hidden) != 0) {
-        fprintf(stderr, "ERROR: invalid --hidden\n"); return 2;
-      }
-    } else if (strcmp(argv[i], "--expert-width") == 0 && i + 1 < argc) {
-      if (parse_u32_strict(argv[++i], 10, 128u, UINT32_MAX, &opt.expert_width) != 0) {
-        fprintf(stderr, "ERROR: invalid --expert-width\n"); return 2;
-      }
-    } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
-      if (parse_u32_strict(argv[++i], 0, 0u, UINT32_MAX, &opt.sign_seed) != 0) {
-        fprintf(stderr, "ERROR: invalid --seed\n"); return 2;
-      }
-    } else if (strcmp(argv[i], "--dry-run") == 0) opt.dry_run = 1;
-    else if (strcmp(argv[i], "--skip-existing") == 0) opt.skip_existing = 1;
-    else if (strcmp(argv[i], "--verify-only") == 0) opt.verify_only = 1;
-    else { usage(argv[0]); return 2; }
-  }
-  if (!opt.src_dir || (!opt.dst_dir && !opt.dry_run)) { usage(argv[0]); return 2; }
-  if (opt.verify_only && opt.dry_run) { fprintf(stderr, "ERROR: --verify-only and --dry-run conflict\n"); return 2; }
-  if ((opt.hidden & 127u) != 0u || (opt.expert_width & 127u) != 0u ||
-      (opt.hidden / 32u) > LQ3P_MAX_W13_SIGN_WORDS || (opt.expert_width / 32u) > LQ3P_MAX_W2_SIGN_WORDS) {
-    fprintf(stderr, "ERROR: invalid geometry (experts=%u hidden=%u expert_width=%u)\n",
-            opt.experts, opt.hidden, opt.expert_width);
-    return 2;
-  }
-
+static int run(PackOpts opt) {
+  const char* ext = opt.v2 ? "lq26" : "lq3";
   uint32_t w13_signs[LQ3P_MAX_W13_SIGN_WORDS] = {0}, w2_signs[LQ3P_MAX_W2_SIGN_WORDS] = {0};
-  laneq3p0_gen_global_signs(opt.hidden, opt.sign_seed, w13_signs);
-  laneq3p0_gen_global_signs(opt.expert_width, opt.sign_seed, w2_signs);
+  if (!opt.v2) laneq3p0_gen_global_signs(opt.hidden, opt.sign_seed, w13_signs);
+  if (!opt.v2) laneq3p0_gen_global_signs(opt.expert_width, opt.sign_seed, w2_signs);
 
   char err[256] = {0};
   LqExpectedMeta exp_meta;
@@ -277,6 +164,7 @@ int pack_dsv41_run(int argc, char** argv) {
     return 1;
   }
 
+  exp_meta.v2 = opt.v2;
   LqSafeStore store;
   memset(&store, 0, sizeof(store));
   int store_open = 0;
@@ -290,7 +178,7 @@ int pack_dsv41_run(int argc, char** argv) {
 
   if (opt.dry_run) {
     struct LaneQ3p0PackHeader hdr;
-    if (lq3p_compute_layout(opt.layers[0], opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr) != 0) {
+    if (lq_layout(opt.v2, opt.layers[0], opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr) != 0) {
       fprintf(stderr, "ERROR invalid geometry\n");
       lq_store_close(&store);
       return 1;
@@ -311,8 +199,8 @@ int pack_dsv41_run(int argc, char** argv) {
         }
       }
     }
-    printf("DRY-RUN OK: %u layers x %u experts (H=%u, W=%u, seed=0x%08x) -> %llu bytes/layer (%.2f GiB total)\n",
-           opt.num_layers, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed,
+    printf("DRY-RUN OK: %s %u layers x %u experts (H=%u, W=%u, seed=0x%08x) -> %llu bytes/layer (%.2f GiB total)\n",
+           opt.v2 ? "LQ26 minimum (plus residuals)" : "LQ3P", opt.num_layers, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed,
            (unsigned long long)hdr.total_file_bytes,
            (double)hdr.total_file_bytes * (double)opt.num_layers / (1024.0 * 1024.0 * 1024.0));
     lq_store_close(&store);
@@ -330,6 +218,11 @@ int pack_dsv41_run(int argc, char** argv) {
     return 1;
   }
   if (mrc == 0) {
+    if (strcmp(existing.format, opt.v2 ? "LQ26" : "LQ3P") != 0) {
+      fprintf(stderr, "ERROR: use a separate directory per LaneQ format\n");
+      if (store_open) lq_store_close(&store);
+      return 1;
+    }
     has_existing_manifest = 1;
     manifest_meta_matches = (lq_manifest_matches_meta(&existing, &exp_meta, meta_err, sizeof(meta_err)) == 0);
     if (opt.verify_only && !manifest_meta_matches) {
@@ -357,14 +250,14 @@ int pack_dsv41_run(int argc, char** argv) {
       const LqManifestLayer* ml = lq_manifest_find_layer(&existing, L);
       if (!ml) { fprintf(stderr, "VERIFY FAILED: layer %02u missing from manifest.json\n", L); goto verify_fail; }
       struct LaneQ3p0PackHeader hdr;
-      if (lq3p_compute_layout(L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr) != 0) goto verify_fail;
+      if (lq_layout(opt.v2, L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr) != 0) goto verify_fail;
       memcpy(hdr.w13_sign_bits, w13_signs, sizeof(hdr.w13_sign_bits));
       memcpy(hdr.w2_sign_bits, w2_signs, sizeof(hdr.w2_sign_bits));
 
       char want_fn[64], final_path[4096], got_sha[65];
-      snprintf(want_fn, sizeof(want_fn), "layer_%02u.lq3", L);
+      snprintf(want_fn, sizeof(want_fn), "layer_%02u.%s", L, ext);
       snprintf(final_path, sizeof(final_path), "%s/%s", opt.dst_dir, want_fn);
-      if (strcmp(ml->filename, want_fn) != 0 || ml->bytes != hdr.total_file_bytes) {
+      if (strcmp(ml->filename, want_fn) != 0 || lq_set_length(&hdr, ml->bytes) != 0) {
         fprintf(stderr, "VERIFY FAILED: layer %02u manifest filename/bytes mismatch\n", L);
         goto verify_fail;
       }
@@ -403,12 +296,6 @@ verify_fail:
     return 1;
   }
 
-  if (mkdir(opt.dst_dir, 0755) != 0 && errno != EEXIST) {
-    fprintf(stderr, "ERROR mkdir(%s): %s\n", opt.dst_dir, strerror(errno));
-    lq_store_close(&store);
-    return 1;
-  }
-
   LqManifestLayer built[LQ_MAX_LAYERS];
   memset(built, 0, sizeof(built));
   uint8_t reused[LQ_MAX_LAYERS] = {0};
@@ -419,20 +306,20 @@ verify_fail:
   for (uint32_t li = 0; li < opt.num_layers; ++li) {
     uint32_t L = opt.layers[li];
     struct LaneQ3p0PackHeader hdr;
-    if (lq3p_compute_layout(L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr) != 0) {
+    if (lq_layout(opt.v2, L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr) != 0) {
       fprintf(stderr, "ERROR layout layer %u\n", L);
       lq_store_close(&store);
       return 1;
     }
     memcpy(hdr.w13_sign_bits, w13_signs, sizeof(hdr.w13_sign_bits));
     memcpy(hdr.w2_sign_bits, w2_signs, sizeof(hdr.w2_sign_bits));
-    snprintf(built[li].filename, sizeof(built[li].filename), "layer_%02u.lq3", L);
+    snprintf(built[li].filename, sizeof(built[li].filename), "layer_%02u.%s", L, ext);
     built[li].layer_idx = L;
     built[li].bytes = hdr.total_file_bytes;
 
     if (opt.skip_existing && has_existing_manifest && manifest_meta_matches) {
       char final_path[4096];
-      snprintf(final_path, sizeof(final_path), "%s/layer_%02u.lq3", opt.dst_dir, L);
+      snprintf(final_path, sizeof(final_path), "%s/layer_%02u.%s", opt.dst_dir, L, ext);
       const LqManifestLayer* ml = lq_manifest_find_layer(&existing, L);
       struct stat st_exist;
       if (ml && stat(final_path, &st_exist) == 0) {
@@ -444,13 +331,14 @@ verify_fail:
           return 1;
         }
         if (ml->has_source_sha256 && strcmp(ml->source_sha256, live_src) == 0) {
-          if (lq_verify_layer_file_strict(final_path, &hdr, NULL, ml->sha256, built[li].sha256, err, sizeof(err)) != 0) {
+          if (lq_set_length(&hdr, ml->bytes) != 0 || lq_verify_layer_file_strict(final_path, &hdr, NULL, ml->sha256, built[li].sha256, err, sizeof(err)) != 0) {
             fprintf(stderr, "ERROR corrupt existing layer %02u (refusing to bless): %s\n", L, err);
             lq_store_close(&store);
             return 1;
           }
           snprintf(built[li].source_sha256, sizeof(built[li].source_sha256), "%s", live_src);
           built[li].has_source_sha256 = 1;
+          built[li].bytes = hdr.total_file_bytes;
           reused[li] = 1u;
           printf("[layer %02u] verified existing (%llu B, sha256=%.16s...)\n",
                  L, (unsigned long long)hdr.total_file_bytes, built[li].sha256);
@@ -460,22 +348,29 @@ verify_fail:
     }
   }
 
-  // Phase 2: Build & strictly verify all needed layers into staged .tmp files before publishing any.
+  // Private same-filesystem staging. No predictable path may truncate an existing file.
+  char stage[4096];
+  snprintf(stage, sizeof(stage), "%s/.laneq.XXXXXX", opt.dst_dir);
+  if (!mkdtemp(stage)) {
+    fprintf(stderr, "ERROR creating staging directory: %s\n", strerror(errno));
+    lq_store_close(&store);
+    return 1;
+  }
   for (uint32_t li = 0; li < opt.num_layers; ++li) {
     if (reused[li]) continue;
     uint32_t L = opt.layers[li];
     struct LaneQ3p0PackHeader hdr;
-    (void)lq3p_compute_layout(L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr);
+    (void)lq_layout(opt.v2, L, opt.experts, opt.hidden, opt.expert_width, opt.sign_seed, &hdr);
     memcpy(hdr.w13_sign_bits, w13_signs, sizeof(hdr.w13_sign_bits));
     memcpy(hdr.w2_sign_bits, w2_signs, sizeof(hdr.w2_sign_bits));
 
     char tmp_path[4096];
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, L, (int)getpid());
+    snprintf(tmp_path, sizeof(tmp_path), "%s/%s", stage, built[li].filename);
     double t0 = now_sec();
     LqExpertDigests* digests = (LqExpertDigests*)calloc(opt.experts, sizeof(LqExpertDigests));
     if (!digests) { fprintf(stderr, "ERROR OOM digests\n"); goto build_fail; }
 
-    int out_fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int out_fd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (out_fd < 0) {
       fprintf(stderr, "ERROR open(%s): %s\n", tmp_path, strerror(errno));
       free(digests); goto build_fail;
@@ -508,6 +403,8 @@ verify_fail:
     pthread_mutex_destroy(&ctx.err_mu);
 
     int failed = atomic_load(&ctx.failed);
+    if (opt.v2) failed = lq26_finish(out_fd, &hdr, digests, failed);
+    built[li].bytes = hdr.total_file_bytes;
     if (!failed && fsync(out_fd) != 0) {
       snprintf(ctx.err_msg, sizeof(ctx.err_msg), "fsync failed: %s", strerror(errno));
       failed = 1;
@@ -540,30 +437,14 @@ verify_fail:
     fflush(stdout);
   }
 
-  // Phase 3: Publish all verified staged layers atomically, then update manifest.json.
-  for (uint32_t li = 0; li < opt.num_layers; ++li) {
-    if (!staged[li]) continue;
-    uint32_t L = opt.layers[li];
-    char final_path[4096], tmp_path[4096];
-    snprintf(final_path, sizeof(final_path), "%s/layer_%02u.lq3", opt.dst_dir, L);
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, L, (int)getpid());
-    if (rename(tmp_path, final_path) != 0) {
-      fprintf(stderr, "ERROR rename(%s -> %s): %s\n", tmp_path, final_path, strerror(errno));
-      goto build_fail;
-    }
-    staged[li] = 0u;
-    if (lq_fsync_dir(opt.dst_dir) != 0) {
-      fprintf(stderr, "ERROR fsync dir(%s) after layer %02u: %s\n", opt.dst_dir, L, strerror(errno));
-      goto build_fail;
-    }
-  }
-
-  if (lq_manifest_write(opt.dst_dir, &exp_meta, &existing, has_existing_manifest && manifest_meta_matches,
+  // Build and sync the manifest before changing any published filename.
+  if (lq_manifest_write(stage, &exp_meta, &existing, has_existing_manifest && manifest_meta_matches,
                         built, opt.num_layers, err, sizeof(err)) != 0) {
-    fprintf(stderr, "ERROR writing manifest.json: %s\n", err);
-    lq_store_close(&store);
-    return 1;
+    fprintf(stderr, "ERROR staging manifest.json: %s\n", err);
+    goto build_fail;
   }
+  if (lq_publish(opt.dst_dir, stage, built, staged, opt.num_layers)) goto build_fail;
+  rmdir(stage);
   lq_store_close(&store);
   printf("DONE: %u layers packed & SHA-256 verified in %.2fs -> %s/manifest.json\n",
          opt.num_layers, now_sec() - t_all, opt.dst_dir);
@@ -573,11 +454,35 @@ build_fail:
   for (uint32_t i = 0; i < opt.num_layers; ++i) {
     if (!staged[i]) continue;
     char tmp_path[4096];
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.layer_%02u.lq3.tmp.%d", opt.dst_dir, opt.layers[i], (int)getpid());
+    snprintf(tmp_path, sizeof(tmp_path), "%s/%s", stage, built[i].filename);
     unlink(tmp_path);
   }
+  char staged_manifest[4096];
+  snprintf(staged_manifest, sizeof(staged_manifest), "%s/manifest.json", stage);
+  unlink(staged_manifest);
+  rmdir(stage);
   lq_store_close(&store);
   return 1;
+}
+
+int pack_dsv41_run(int argc, char** argv) {
+  PackOpts opt;
+  if (lq_parse(argc, argv, &opt)) return 2;
+  if (opt.dry_run || opt.verify_only) return run(opt);
+  if (mkdir(opt.dst_dir, 0755) && errno != EEXIST) {
+    fprintf(stderr, "ERROR creating destination: %s\n", strerror(errno));
+    return 1;
+  }
+  // Serialize writers of this pack only, including manifest read/merge.
+  int dir = open(opt.dst_dir, O_RDONLY | O_DIRECTORY);
+  if (dir < 0 || flock(dir, LOCK_EX | LOCK_NB)) {
+    fprintf(stderr, "ERROR locking destination: %s\n", strerror(errno));
+    if (dir >= 0) close(dir);
+    return 1;
+  }
+  int rc = run(opt);
+  close(dir);
+  return rc;
 }
 
 #ifndef PACK_DSV41_NO_MAIN

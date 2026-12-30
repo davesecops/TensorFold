@@ -117,4 +117,5 @@ pub const dspine2_spine = @embedFile("dspine2_spine.metal");
 /// DeepSeek-V4.1 DSpine2-b8 Pass-1 Top-1024 Shortlist and Hoisted 7-Step Single-Vocab E SwiGLU Tail kernels.
 pub const dspine2_tail = @embedFile("dspine2_tail.metal");
 /// DeepSeek-V4.1 LaneQ-3.0 routed MoE kernels (K-H128, planner, Metal 9 Opt decode, half8x8 prefill MMA).
-pub const laneq3p0_routed = @embedFile("laneq3p0_routed.metal");
+pub const laneq3p0_routed = @embedFile("laneq_routed.h") ++ @embedFile("laneq3p0_routed.metal");
+pub const laneq2p6_routed = "#define TF_LQ26 1\n" ++ laneq3p0_routed;

@@ -329,6 +329,44 @@ def analyze_kernel(name: str, func_ir: str, all_funcs: Dict[str, str] | None = N
     }
 
 
+def check_decode(std: str, tag: str, fn: str, info: Dict[str, Any],
+                 spec: Tuple[int, int, bool], failures: List[str]) -> None:
+    rows, strips, staged = spec
+    fused = "_w13_" in fn
+    exp_d128 = 4 * rows
+    exp_d64 = (2 if fused else 1) * strips
+    peak_bytes = (16 * rows // strips + 15) & ~15
+    budget = (128 if staged else 0) + (peak_bytes if fused else 0)
+    info["static_tgsm_budget"] = budget
+    if info["static_tgsm_bytes"] > budget:
+        failures.append(f"{std}/{fn}: static TGSM {info['static_tgsm_bytes']} exceeds {budget} B")
+    for key, expected in {
+        "k_loop_simd_shuffle_total": 0, "other_loops_shuffles": 0,
+        "k_loop_barriers": 0, "other_loops_barriers": 0,
+        "barriers_whole_fn": int(staged) + int(fused),
+        "k_loop_tgsm_writes": 0, "other_loops_tgsm_ops": 0,
+        "k_loop_tgsm_ops": 16 * exp_d64 if staged else 0,
+        "k_loop_constant_loads": (0 if staged else 16 * exp_d64) + (exp_d64 if tag == "laneq2p6" else 0),
+        "k_loop_fma_v2f32": 16 * exp_d64 * rows,
+        "k_loop_fma_f32": exp_d64 * rows if tag == "laneq2p6" else 0,
+    }.items():
+        if info[key] != expected:
+            failures.append(f"{std}/{fn}: {key}={info[key]} != {expected}")
+    if info["k_loop_imul32"] != 0 or info["other_loops_imul32"] != 0:
+        failures.append(
+            f"{std}/{fn}: loop_imul32={info['k_loop_imul32']}+{info['other_loops_imul32']} "
+            f"(callees={info['k_loop_callees']}) {info['imul_samples']}"
+        )
+    if info["k_loop_unclassified_calls"] or info["other_loops_unclassified_calls"]:
+        failures.append(
+            f"{std}/{fn}: unclassified_calls={info['k_loop_unclassified_calls'] + info['other_loops_unclassified_calls']}"
+        )
+    if info["k_loop_dev128_loads"] != exp_d128:
+        failures.append(f"{std}/{fn}: dev128={info['k_loop_dev128_loads']} != {exp_d128}")
+    if info["k_loop_dev64_loads"] != exp_d64:
+        failures.append(f"{std}/{fn}: dev64={info['k_loop_dev64_loads']} != {exp_d64}")
+
+
 def audit_unit_ll(std: str, tag: str, ll_text: str) -> Tuple[Dict[str, Any], List[str]]:
     funcs = parse_functions(ll_text)
     actual_kernels = parse_kernel_entrypoints(ll_text)
@@ -357,40 +395,7 @@ def audit_unit_ll(std: str, tag: str, ll_text: str) -> Tuple[Dict[str, Any], Lis
             failures.append(f"{std}/{fn}: K-loop cyclic SCC not detected")
 
         if fn in EXACT_LANEQ_SPEC:
-            rows, strips, staged = EXACT_LANEQ_SPEC[fn]
-            fused = "_w13_" in fn
-            exp_d128 = 4 * rows
-            exp_d64 = (2 if fused else 1) * strips
-            peak_bytes = (16 * rows // strips + 15) & ~15
-            budget = (128 if staged else 0) + (peak_bytes if fused else 0)
-            info["static_tgsm_budget"] = budget
-            if info["static_tgsm_bytes"] > budget:
-                failures.append(f"{std}/{fn}: static TGSM {info['static_tgsm_bytes']} exceeds {budget} B")
-            for key, expected in {
-                "k_loop_simd_shuffle_total": 0, "other_loops_shuffles": 0,
-                "k_loop_barriers": 0, "other_loops_barriers": 0,
-                "barriers_whole_fn": int(staged) + int(fused),
-                "k_loop_tgsm_writes": 0, "other_loops_tgsm_ops": 0,
-                "k_loop_tgsm_ops": 16 * exp_d64 if staged else 0,
-                "k_loop_constant_loads": (0 if staged else 16 * exp_d64) + (exp_d64 if tag == "laneq2p6" else 0),
-                "k_loop_fma_v2f32": 16 * exp_d64 * rows,
-                "k_loop_fma_f32": exp_d64 * rows if tag == "laneq2p6" else 0,
-            }.items():
-                if info[key] != expected:
-                    failures.append(f"{std}/{fn}: {key}={info[key]} != {expected}")
-            if info["k_loop_imul32"] != 0 or info["other_loops_imul32"] != 0:
-                failures.append(
-                    f"{std}/{fn}: loop_imul32={info['k_loop_imul32']}+{info['other_loops_imul32']} "
-                    f"(callees={info['k_loop_callees']}) {info['imul_samples']}"
-                )
-            if info["k_loop_unclassified_calls"] or info["other_loops_unclassified_calls"]:
-                failures.append(
-                    f"{std}/{fn}: unclassified_calls={info['k_loop_unclassified_calls'] + info['other_loops_unclassified_calls']}"
-                )
-            if info["k_loop_dev128_loads"] != exp_d128:
-                failures.append(f"{std}/{fn}: dev128={info['k_loop_dev128_loads']} != {exp_d128}")
-            if info["k_loop_dev64_loads"] != exp_d64:
-                failures.append(f"{std}/{fn}: dev64={info['k_loop_dev64_loads']} != {exp_d64}")
+            check_decode(std, tag, fn, info, EXACT_LANEQ_SPEC[fn], failures)
     return kernels, failures
 
 

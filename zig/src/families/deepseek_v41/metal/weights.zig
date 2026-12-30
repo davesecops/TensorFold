@@ -86,7 +86,7 @@ pub const Layer = struct {
     x3: ?x3w.Layer = null,
     /// optional EXL3 routed experts replacing native MXFP4 on backbone layers (TF_DSV41_HYBRID_EXL3_DIR)
     x3_routed: ?x3w.Routed = null,
-    /// optional LaneQ-3.0 routed experts replacing native MXFP4 on backbone layers (TF_DSV41_LANEQ_DIR)
+    /// optional LaneQ routed experts replacing native MXFP4 on backbone layers (TF_DSV41_LANEQ_DIR)
     laneq3: ?lq3w.Layer = null,
     /// optional zero-copy TFQ (`moe_L{ll}.tffp6`) routed expert shard replacing MXFP4 on backbone layers
     tfq6: ?tfq6w.Layer = null,
@@ -327,7 +327,7 @@ pub fn placeFp8(l: *Loader, a: std.mem.Allocator, block: []const u8, c: *const C
 }
 
 /// The release's FP8 projections and MXFP4 experts of a layer: queued in `l`, filled into `w`'s arena and table.
-fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.Device, block: []const u8, c: *const Config, layer: u32, use_tfq6: bool, exl3_pack: ?*const Pack, exl3_fsr: ?*@import("fsr_exl3.zig").Pool, laneq3_dir: ?[]const u8) !void {
+fn loadFp8(w: *Layer, l: *Loader, a: std.mem.Allocator, io: std.Io, device: mtl.Device, block: []const u8, c: *const Config, layer: u32, use_tfq6: bool, exl3_pack: ?*const Pack, exl3_fsr: ?*@import("fsr_exl3.zig").Pool, laneq3_dir: ?lq3w.Directory) !void {
     if (use_tfq6 and l.pack.bound != null) return error.BoundTfq6Unsupported;
     const ex = c.expertsOf(layer);
     const skip_mxfp4 = use_tfq6 or exl3_pack != null or laneq3_dir != null;
@@ -440,12 +440,12 @@ pub fn loadFromHybridFsr(a: std.mem.Allocator, io: std.Io, device: mtl.Device, p
     return loadImpl(a, io, device, pack, c, layer, map, c.format, use_tfq6, exl3_pack, exl3_fsr, null);
 }
 
-/// As `loadFromHybridFsr`, optionally loading routed experts from a LaneQ-3.0 pack directory (`TF_DSV41_LANEQ_DIR`).
-pub fn loadFromHybridAll(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config, layer: u32, map: ?*Map, use_tfq6: bool, exl3_pack: ?*const Pack, exl3_fsr: ?*@import("fsr_exl3.zig").Pool, laneq3_dir: ?[]const u8) !Layer {
+/// As `loadFromHybridFsr`, optionally loading routed experts from a LaneQ pack directory (`TF_DSV41_LANEQ_DIR`).
+pub fn loadFromHybridAll(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config, layer: u32, map: ?*Map, use_tfq6: bool, exl3_pack: ?*const Pack, exl3_fsr: ?*@import("fsr_exl3.zig").Pool, laneq3_dir: ?lq3w.Directory) !Layer {
     return loadImpl(a, io, device, pack, c, layer, map, c.format, use_tfq6, exl3_pack, exl3_fsr, laneq3_dir);
 }
 
-fn loadImpl(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config, layer: u32, map: ?*Map, stored: host.config.Format, use_tfq6: bool, exl3_pack: ?*const Pack, exl3_fsr: ?*@import("fsr_exl3.zig").Pool, laneq3_dir: ?[]const u8) !Layer {
+fn loadImpl(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config, layer: u32, map: ?*Map, stored: host.config.Format, use_tfq6: bool, exl3_pack: ?*const Pack, exl3_fsr: ?*@import("fsr_exl3.zig").Pool, laneq3_dir: ?lq3w.Directory) !Layer {
     var l: Loader = .{ .a = a, .pack = pack, .map = map };
     defer l.items.deinit(a);
     var block_buf: [32]u8 = undefined;

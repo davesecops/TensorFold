@@ -175,8 +175,9 @@ pub const Boot = struct {
             if (o.bound != null) return error.HybridBoundUnsupported;
         }
         try validateLaneQOptions(laneq3_dir, hybrid_exl3_dir, false, c.format, tail, o.bound != null);
-        if (laneq3_dir) |ld| try @import("weights_laneq3.zig").validateDir(io, ld, c, first_layer);
-        b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .prefill_ozaki = prefill_ozaki, .ozaki_moe_small = ozaki_moe_small, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on, .exl3_exact = exl3_exact_on, .nax_turbo = o.nax_turbo, .apple9_fast = apple9_fast, .load_x3 = hybrid_exl3_dir != null, .load_laneq3 = laneq3_dir != null, .laneq3_prefill_mma = laneq3_prefill_mma });
+        const routed = if (laneq3_dir) |ld| try @import("weights_laneq3.zig").inspectDir(io, ld, c, first_layer) else null;
+        const format = if (routed) |d| d.format else @import("weights_laneq3.zig").Format.laneq3p0;
+        b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .prefill_ozaki = prefill_ozaki, .ozaki_moe_small = ozaki_moe_small, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on, .exl3_exact = exl3_exact_on, .nax_turbo = o.nax_turbo, .apple9_fast = apple9_fast, .load_x3 = hybrid_exl3_dir != null, .load_laneq3 = routed != null, .laneq_format = format, .laneq3_prefill_mma = laneq3_prefill_mma });
         errdefer b.p.deinit();
         var pack = if (o.bound) |bn| try host.pack.Pack.openBound(a, io, bn) else try host.pack.Pack.open(a, io, dir);
         defer pack.deinit();
@@ -187,8 +188,8 @@ pub const Boot = struct {
         var exl3_pack: ?host.pack.Pack = if (hybrid_exl3_dir) |d| try host.pack.Pack.open(a, io, d) else null;
         defer if (exl3_pack) |*ep| ep.deinit();
         if (hybrid_exl3_dir) |d| std.log.info("dsv41 metal: hybrid native-FP8 dense + EXL3 routed experts from {s}", .{d});
-        if (laneq3_dir) |d| std.log.info("dsv41 metal: hybrid native-FP8 dense + LaneQ-3.0 routed experts from {s} (prefill_mma={s})", .{ d, if (laneq3_prefill_mma) "on" else "off" });
-        b.w = try model_weights.Model.loadRangeHybridLaneQ(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6, if (exl3_pack) |*ep| ep else null, laneq3_dir);
+        if (laneq3_dir) |d| std.log.info("dsv41 metal: hybrid native-FP8 dense + {s} routed experts from {s} (prefill_mma={s})", .{ @tagName(format), d, if (laneq3_prefill_mma) "on" else "off" });
+        b.w = try model_weights.Model.loadRangeHybridLaneQ(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6, if (exl3_pack) |*ep| ep else null, routed);
         errdefer b.w.deinit();
         // TF_DSV41_EXL3_EXACT: the tensor-unit copies are made before the pool is sized, so `fits` counts them
         if (b.p.x3) |*xp| try exact_dense.repackModel(a, b.device, xp, b.w.layers, b.w.top.head_x3, if (b.w.resident) |*r| r.follow() else null, "backbone");
@@ -239,7 +240,7 @@ pub const Boot = struct {
         const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .dspine2 = if (b.ds2) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = cache_bytes, .engram_ram_bytes = if (b.st_rows) |sr| sr.totalRamBytes() else null, .prompt = blk: {
             const pc = defaultPromptChunk(b.p.xnax != null, mtl.ResidencySet.totalRam() orelse 0, limit);
             break :blk .{ .chunk = pc.chunk, .seg = pc.seg, .solo_chunk = solo_chunk, .replay = replay };
-        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = narrow_block, .round_prof = o.round_prof, .front_timing = front_timing, .laneq3_dir = laneq3_dir, .laneq3_bytes = r.laneq3_bytes, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null or b.ds2 != null, o.bound, hybrid_exl3_dir, laneq3_dir, dspine2_dir) });
+        }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = narrow_block, .round_prof = o.round_prof, .front_timing = front_timing, .laneq3_dir = laneq3_dir, .laneq_format = format, .laneq3_bytes = r.laneq3_bytes, .pool = ps, .markov_topk = markov_topk, .trees = trees, .identity = try identity(a, io, dir, b.device, b.ds != null or b.ds2 != null, o.bound, hybrid_exl3_dir, laneq3_dir, dspine2_dir, format == .laneq2p6) });
         front_owned = false;
         return served;
     }
@@ -281,8 +282,9 @@ pub const Boot = struct {
     }
 
     /// What a stored cost table is specific to: the chip, the config, the weight index and whether DSpark is loaded.
-    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8, laneq3_dir: ?[]const u8, dspine2_dir: ?[]const u8) !u64 {
+    fn identity(a: Allocator, io: std.Io, dir: []const u8, device: mtl.Device, drafts: bool, bound: ?*const @import("core").checkpoint_identity.Bound, hybrid_exl3_dir: ?[]const u8, laneq3_dir: ?[]const u8, dspine2_dir: ?[]const u8, v2: bool) !u64 {
         var h = identityHasher(std.mem.span(device.name()), drafts, hybrid_exl3_dir, laneq3_dir, dspine2_dir);
+        if (v2) h.update("LQ26-v2");
         if (bound) |bn| {
             const cfg_bytes = try bn.readConfig(a);
             defer a.free(cfg_bytes);

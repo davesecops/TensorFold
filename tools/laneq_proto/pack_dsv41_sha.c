@@ -239,6 +239,7 @@ int lq_j_str(LqJScan* j, char* out, size_t cap) {
   size_t len = 0u;
   while (j->p < j->n) {
     char c = j->s[j->p++];
+    if ((unsigned char)c < 0x20u) return -1;
     if (c == '"') {
       if (out && cap > 0u) out[len < cap ? len : cap - 1u] = '\0';
       return (out && len >= cap) ? -2 : 0;
@@ -263,6 +264,7 @@ int lq_j_str(LqJScan* j, char* out, size_t cap) {
 int lq_j_u64(LqJScan* j, uint64_t* out) {
   lq_j_ws(j);
   if (j->p >= j->n || j->s[j->p] < '0' || j->s[j->p] > '9') return -1;
+  if (j->s[j->p] == '0' && j->p + 1 < j->n && j->s[j->p + 1] >= '0' && j->s[j->p + 1] <= '9') return -1;
   uint64_t v = 0ull;
   while (j->p < j->n && j->s[j->p] >= '0' && j->s[j->p] <= '9') {
     uint64_t d = (uint64_t)(j->s[j->p++] - '0');
@@ -399,7 +401,7 @@ int lq_verify_layer_file_strict(
     const char* path, const struct LaneQ3p0PackHeader* want,
     const LqExpertDigests* digests, const char* want_file_sha,
     char sha_hex_out[65], char* err, size_t err_cap) {
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) { snprintf(err, err_cap, "cannot open %s", path); return -1; }
   (void)lq_set_nocache(fd);
   struct stat sb;
@@ -409,7 +411,7 @@ int lq_verify_layer_file_strict(
     snprintf(err, err_cap, "fstat(%s): %s", path, strerror(e));
     return -1;
   }
-  if ((uint64_t)sb.st_size != want->total_file_bytes) {
+  if (!S_ISREG(sb.st_mode) || (uint64_t)sb.st_size != want->total_file_bytes) {
     close(fd);
     snprintf(err, err_cap, "size mismatch for %s (got %lld want %llu)",
              path, (long long)sb.st_size, (unsigned long long)want->total_file_bytes);
@@ -433,8 +435,8 @@ int lq_verify_layer_file_strict(
   int rc = read_zero_span(fd, &off, want->w13_packed_off - off, buf, buf_sz, &fsha);
 
   const uint32_t E = want->experts, H = want->hidden, W = want->expert_width;
-  const uint64_t w13_mat = (uint64_t)(W / 8u) * (uint64_t)(H / 128u) * (uint64_t)LANEQ3P0_BYTES_PER_SLAB;
-  const uint64_t w2_mat  = (uint64_t)(H / 8u) * (uint64_t)(W / 128u) * (uint64_t)LANEQ3P0_BYTES_PER_SLAB;
+  const uint64_t w13_mat = (uint64_t)(W / 8u) * (uint64_t)(H / 128u) * (want->version == LQ26_VERSION ? LANEQ2P6_BYTES_PER_SLAB : LANEQ3P0_BYTES_PER_SLAB);
+  const uint64_t w2_mat  = (uint64_t)(H / 8u) * (uint64_t)(W / 128u) * (want->version == LQ26_VERSION ? LANEQ2P6_BYTES_PER_SLAB : LANEQ3P0_BYTES_PER_SLAB);
   const uint64_t w13_sc_raw = (uint64_t)W * 4ull;
   const uint64_t w13_sc_pad = lq3p_align_up(w13_sc_raw, LQ3P_SECTION_ALIGN) - w13_sc_raw;
   const uint64_t w2_sc_raw  = (uint64_t)H * 4ull;
@@ -445,7 +447,7 @@ int lq_verify_layer_file_strict(
     if (rc == 0) rc = read_slice_and_check(fd, &off, w13_mat, buf, buf_sz, &fsha, digests ? digests[e].out_dig[1] : NULL);
   }
   if (rc == 0) rc = read_zero_span(fd, &off, want->w13_scales_off - off, buf, buf_sz, &fsha);
-  for (uint32_t e = 0; rc == 0 && e < E; ++e) {
+  for (uint32_t e = 0; want->version == LQ3P_VERSION && rc == 0 && e < E; ++e) {
     rc = read_slice_and_check(fd, &off, w13_sc_raw, buf, buf_sz, &fsha, digests ? digests[e].out_dig[2] : NULL);
     if (rc == 0) rc = read_zero_span(fd, &off, w13_sc_pad, buf, buf_sz, &fsha);
     if (rc == 0) rc = read_slice_and_check(fd, &off, w13_sc_raw, buf, buf_sz, &fsha, digests ? digests[e].out_dig[3] : NULL);
@@ -456,7 +458,8 @@ int lq_verify_layer_file_strict(
     rc = read_slice_and_check(fd, &off, w2_mat, buf, buf_sz, &fsha, digests ? digests[e].out_dig[4] : NULL);
   }
   if (rc == 0) rc = read_zero_span(fd, &off, want->w2_scales_off - off, buf, buf_sz, &fsha);
-  for (uint32_t e = 0; rc == 0 && e < E; ++e) {
+  if (rc == 0 && want->version == LQ26_VERSION) rc = lq26_check_csr(fd, &off, want, &fsha, digests);
+  for (uint32_t e = 0; want->version == LQ3P_VERSION && rc == 0 && e < E; ++e) {
     rc = read_slice_and_check(fd, &off, w2_sc_raw, buf, buf_sz, &fsha, digests ? digests[e].out_dig[5] : NULL);
     if (rc == 0) rc = read_zero_span(fd, &off, w2_sc_pad, buf, buf_sz, &fsha);
   }

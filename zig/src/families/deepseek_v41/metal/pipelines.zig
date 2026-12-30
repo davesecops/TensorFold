@@ -110,7 +110,7 @@ pub const Pipelines = struct {
     x3: ?exl3.Pipes,
     /// native Metal 4 TFQ routed MoE pipelines; null when no .tffp6 shards are present
     tfq6: ?tfq6.Pipelines = null,
-    /// hybrid LaneQ-3.0 routed MoE pipelines; null when TF_DSV41_LANEQ_DIR is unset
+    /// hybrid LaneQ routed MoE pipelines; null when TF_DSV41_LANEQ_DIR is unset
     laneq3: ?laneq3.Pipelines = null,
     laneq3_prefill_mma: bool = true,
     fold: fold.Pipelines,
@@ -139,8 +139,9 @@ pub const Pipelines = struct {
         apple9_fast: bool = false,
         /// Force loading EXL3 pipelines on a release_fp8 checkpoint (TF_DSV41_HYBRID_EXL3_DIR).
         load_x3: bool = false,
-        /// Force loading LaneQ-3.0 routed pipelines on a release_fp8 checkpoint (TF_DSV41_LANEQ_DIR).
+        /// Force loading LaneQ routed pipelines on a release_fp8 checkpoint (TF_DSV41_LANEQ_DIR).
         load_laneq3: bool = false,
+        laneq_format: @import("weights_laneq3.zig").Format = .laneq3p0,
         /// Opt-out toggle for simdgroup_half8x8 MMA prefill kernels (TF_DSV41_LANEQ_PREFILL_MMA; default true).
         laneq3_prefill_mma: bool = true,
     };
@@ -253,7 +254,7 @@ pub const Pipelines = struct {
         errdefer if (p.lbf11) |*lb| lb.deinit();
         p.x3 = if (c.format == .exl3 or opts.load_x3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .prefill_ozaki = opts.prefill_ozaki, .ozaki_moe_small = opts.ozaki_moe_small, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode, .exact = opts.exl3_exact, .apple9_fast = opts.apple9_fast }) else null;
         errdefer if (p.x3) |*x| x.deinit();
-        p.laneq3 = if (opts.load_laneq3) try laneq3.Pipelines.load(device) else null;
+        p.laneq3 = if (opts.load_laneq3) try laneq3.Pipelines.load(device, opts.laneq_format) else null;
         return p;
     }
 

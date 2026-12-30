@@ -1,4 +1,4 @@
-//! LaneQ-3.0 Metal 3.2/4.0 routed MoE pipelines, scratch layout, and indirect dispatch encoders.
+//! LaneQ Metal 3.2/4.0 routed MoE pipelines, scratch layout, and indirect dispatch encoders.
 const std = @import("std");
 const mtl = @import("metal");
 const sources = @import("kernel_sources");
@@ -83,30 +83,33 @@ comptime {
 }
 
 pub const Pipelines = struct {
-    k_h128: mtl.Pipeline,
+    k_h128: ?mtl.Pipeline,
     plan: mtl.Pipeline,
     w13: [4]mtl.Pipeline,
     w2: [4]mtl.Pipeline,
     prefill_w13_mma: mtl.Pipeline,
     prefill_w2_mma: mtl.Pipeline,
 
-    pub fn load(device: mtl.Device) !Pipelines {
-        return loadSource(device, sources.dsv41.laneq3p0_routed);
+    pub fn load(device: mtl.Device, format: weights_lq3.Format) !Pipelines {
+        return switch (format) {
+            .laneq3p0 => loadSource(device, sources.dsv41.laneq3p0_routed, "tf_dsv41_lq3"),
+            .laneq2p6 => loadSource(device, sources.dsv41.laneq2p6_routed, "tf_dsv41_lq26"),
+        };
     }
 
-    pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
+    fn loadSource(device: mtl.Device, text: []const u8, comptime prefix: []const u8) !Pipelines {
         const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
         defer lib.deinit();
         var p: Pipelines = undefined;
-        p.k_h128 = try initChecked(device, lib, "tf_dsv41_lq3_k_h128_bf16", 128);
-        errdefer p.k_h128.deinit();
+        p.k_h128 = if (comptime std.mem.eql(u8, prefix, "tf_dsv41_lq3")) try initChecked(device, lib, prefix ++ "_k_h128_bf16", 128) else null;
+        errdefer if (p.k_h128) |k| k.deinit();
         p.plan = try initChecked(device, lib, "tf_dsv41_lq3_plan", 1024);
         errdefer p.plan.deinit();
         const w13_names = [4][]const u8{
-            "tf_dsv41_lq3_w13_r1", "tf_dsv41_lq3_w13_r2", "tf_dsv41_lq3_w13_r4", "tf_dsv41_lq3_w13_r8",
+            prefix ++ "_w13_r1", prefix ++ "_w13_r2", prefix ++ "_w13_r4", prefix ++ "_w13_r8",
         };
         const w2_names = [4][]const u8{
-            "tf_dsv41_lq3_w2_r1", "tf_dsv41_lq3_w2_r2", "tf_dsv41_lq3_w2_r4", "tf_dsv41_lq3_w2_r8",
+            prefix ++ "_w2_r1", prefix ++ "_w2_r2", prefix ++ "_w2_r4", prefix ++ "_w2_r8",
         };
         var n13: usize = 0;
         errdefer for (p.w13[0..n13]) |x| x.deinit();
@@ -120,9 +123,9 @@ pub const Pipelines = struct {
             p.w2[i] = try initChecked(device, lib, name, w2_threads[i]);
             n2 += 1;
         }
-        p.prefill_w13_mma = try initChecked(device, lib, "tf_dsv41_lq3_prefill_w13_mma", 128);
+        p.prefill_w13_mma = try initChecked(device, lib, prefix ++ "_prefill_w13_mma", 128);
         errdefer p.prefill_w13_mma.deinit();
-        p.prefill_w2_mma = try initChecked(device, lib, "tf_dsv41_lq3_prefill_w2_mma", 128);
+        p.prefill_w2_mma = try initChecked(device, lib, prefix ++ "_prefill_w2_mma", 128);
         return p;
     }
 
@@ -134,7 +137,7 @@ pub const Pipelines = struct {
     }
 
     pub fn deinit(p: *Pipelines) void {
-        p.k_h128.deinit();
+        if (p.k_h128) |k| k.deinit();
         p.plan.deinit();
         for (p.w13) |x| x.deinit();
         for (p.w2) |x| x.deinit();
@@ -174,7 +177,7 @@ pub const ScratchRefs = struct {
     pairs: Ref = undefined,
 };
 
-/// Lays out LaneQ-3.0 routed scratch buffers (all 256-byte aligned) inside `buf` starting at `off.*`.
+/// Lays out LaneQ routed scratch buffers (all 256-byte aligned) inside `buf` starting at `off.*`.
 pub fn layoutScratch(
     buf: mtl.Buffer,
     off: *usize,
@@ -227,7 +230,7 @@ pub fn encodeRotate(
     rows: u32,
     k: u32,
 ) void {
-    e.setPipeline(p.k_h128);
+    e.setPipeline(p.k_h128.?);
     e.setBuffer(x_in.buf, x_in.off, 0);
     e.setBuffer(signs.buf, signs.off, 1);
     e.setBuffer(x_rot.buf, x_rot.off, 2);

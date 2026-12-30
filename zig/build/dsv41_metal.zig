@@ -240,6 +240,23 @@ pub fn hostSteps(b: *std.Build) void {
     const lq3_step = b.step("test-dsv41-laneq3-host", "DeepSeek-V4.1 Metal: LaneQ-3.0 ABI, F_NOCACHE roundtrip, planner, decode/MMA oracle (Debug and ReleaseSafe)");
     lq3_step.dependOn(&lq3_dbg.step);
     lq3_step.dependOn(&lq3_safe.step);
+    const lq26 = b.step("test-dsv41-laneq26-host", "DeepSeek-V4.1 LaneQ-2.6 pack, CSR, scalar and MMA (Debug and ReleaseSafe)");
+    for ([_]*std.Build.Module{ p.pkg, p_safe.pkg }) |pkg| {
+        const run26 = b.addRunArtifact(b.addTest(.{ .root_module = pkg, .filters = &.{"laneq26"} }));
+        lq26.dependOn(&run26.step);
+    }
+    for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe }) |mode| {
+        const oracle = b.createModule(.{
+            .root_source_file = b.path("zig/src/families/deepseek_v41/metal/laneq26_oracle.zig"),
+            .target = b.graph.host,
+            .optimize = mode,
+            .link_libc = true,
+        });
+        inline for (.{ "laneq_common", "laneq2p6", "laneq3p0", "laneq_oracles" }) |unit| {
+            oracle.addCSourceFile(.{ .file = b.path("tools/laneq_proto/" ++ unit ++ ".c"), .flags = &.{ "-std=c11", "-ffp-contract=off" } });
+        }
+        lq26.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = oracle })).step);
+    }
     const mv_dir = "zig/src/core/";
     const fake = b.createModule(.{ .root_source_file = b.path(mv_dir ++ "metal_mv_fake_metal.zig"), .target = b.graph.host });
     const mv = b.createModule(.{ .root_source_file = b.path(mv_dir ++ "metal_mv.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "kernel_sources", .module = sources } } });

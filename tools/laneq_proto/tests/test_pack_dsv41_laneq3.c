@@ -1,4 +1,4 @@
-// Pure-CPU roundtrip & adversarial regression suite for LQ3P v1 ABI and pack_dsv41_laneq3.
+// Pure-CPU roundtrip & adversarial regression suite for LQ3P v1 and LQ26 v2 and pack_dsv41_laneq3.
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -400,13 +400,13 @@ static char* read_text_alloc(const char* path) {
   return buf;
 }
 
-static void check_round2_regressions(const char* cli, const char* tmp) {
+static void check_round2_regressions(const char* cli, const char* tmp, const char* ext) {
   const uint32_t E = 1u, H = 128u, W = 128u;
   char src[4096], dst[4096], lq0[4096], lq1[4096], man[4096], cmd[4096];
   snprintf(src, sizeof(src), "%s/r2_src", tmp); mkdir(src, 0755);
   snprintf(dst, sizeof(dst), "%s/r2_dst", tmp);
-  snprintf(lq0, sizeof(lq0), "%s/layer_00.lq3", dst);
-  snprintf(lq1, sizeof(lq1), "%s/layer_01.lq3", dst);
+  snprintf(lq0, sizeof(lq0), "%s/layer_00.%s", dst, ext);
+  snprintf(lq1, sizeof(lq1), "%s/layer_01.%s", dst, ext);
   snprintf(man, sizeof(man), "%s/manifest.json", dst);
 
   SynthCfg base = { .num_layers = 2u, .E = E, .H = H, .W = W };
@@ -462,9 +462,9 @@ static void check_round2_regressions(const char* cli, const char* tmp) {
   if (lq_sha256_file(man, NULL, gm) != 0 || strcmp(gm, bm_sha) != 0) die("R2-2a: mutated manifest");
 
   // (b) Layer 1 filename containing escaped literal quote during subset --layers 0.
-  const char* p_l1 = strstr(good_man, "layer_01.lq3");
+  const char* p_l1 = strstr(good_man, "layer_01.");
   if (!p_l1) die("find layer_01");
-  snprintf(bad_man, strlen(good_man) + 128u, "%.*slayer_01\\\".lq3%s", (int)(p_l1 - good_man), good_man, p_l1 + 12);
+  snprintf(bad_man, strlen(good_man) + 128u, "%.*slayer_01\\\".lq3%s", (int)(p_l1 - good_man), good_man, p_l1 + 9 + strlen(ext));
   write_text(man, bad_man);
   if (lq_sha256_file(man, NULL, bm_sha) != 0) die("sha bm2");
   snprintf(cmd, sizeof(cmd), "%s --src %s --dst %s --layers 0 --limit-experts 1 --hidden 128 --expert-width 128 >/dev/null 2>&1", cli, src, dst);
@@ -472,7 +472,7 @@ static void check_round2_regressions(const char* cli, const char* tmp) {
   if (lq_sha256_file(man, NULL, gm) != 0 || strcmp(gm, bm_sha) != 0) die("R2-2b: mutated manifest");
 
   // (c) Wrong filename and bytes=17 on layer 0 during --skip-existing.
-  const char* p_l0 = strstr(good_man, "\"layer_00.lq3\", \"bytes\": ");
+  const char* p_l0 = strstr(good_man, "\"layer_00.");
   const char* p_comma = p_l0 ? strchr(p_l0 + 25, ',') : NULL;
   if (!p_l0 || !p_comma) die("find layer_00 bytes");
   snprintf(bad_man, strlen(good_man) + 128u, "%.*s\"wrong.lq3\", \"bytes\": 17%s", (int)(p_l0 - good_man), good_man, p_comma);
@@ -526,16 +526,25 @@ static void check_round2_regressions(const char* cli, const char* tmp) {
   }
 }
 
+#include "pack_lq26_cases.h"
+
 int main(int argc, char** argv) {
   check_sha256_nist();
   const char* cli = (argc > 1) ? argv[1] : "build/pack_dsv41_laneq3";
   char tmp[128];
-  snprintf(tmp, sizeof(tmp), "/tmp/lq3p_test_%d", (int)getpid());
+  snprintf(tmp, sizeof(tmp), "build/lq3p_test_%d", (int)getpid());
   if (mkdir(tmp, 0755) != 0) die("mkdir tmp");
 
   check_roundtrip_and_p1(cli, tmp);
+  check_publish_rollback(tmp);
+  check_lq26_bytes(cli, tmp);
   check_p2_and_p3(cli, tmp);
-  check_round2_regressions(cli, tmp);
+  char cmd26[4096], tmp26[160];
+  snprintf(cmd26, sizeof(cmd26), "%s --format 2.6 --threads 1", cli);
+  snprintf(tmp26, sizeof(tmp26), "%s/v2", tmp);
+  mkdir(tmp26, 0755);
+  check_round2_regressions(cmd26, tmp26, "lq26");
+  check_round2_regressions(cli, tmp, "lq3");
 
   char cmd[256];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", tmp);

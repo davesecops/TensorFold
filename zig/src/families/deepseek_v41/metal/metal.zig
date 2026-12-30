@@ -79,6 +79,7 @@ test {
     _ = @import("non_bos_guard_test.zig");
     _ = @import("boot_test.zig");
     _ = @import("laneq3_test.zig");
+    _ = @import("laneq26_test.zig");
     _ = fsr;
     _ = fsr_exl3;
     _ = @import("ssd_macro_test.zig");

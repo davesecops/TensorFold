@@ -193,17 +193,20 @@ static int check_spans_no_overlap(
 }
 
 static int store_parse_shard_header(
-    LqSafeStore* st, uint32_t shard_idx, WmTable* wm, size_t* cap_entries, char* err, size_t err_cap) {
+    LqSafeStore* st, uint32_t shard_idx, dev_t dev, ino_t ino, WmTable* wm, size_t* cap_entries, char* err, size_t err_cap) {
   char path[4096];
   int npath = snprintf(path, sizeof(path), "%s/%s", st->base_dir, st->shard_names[shard_idx]);
   if (npath < 0 || (size_t)npath >= sizeof(path)) { snprintf(err, err_cap, "shard path too long"); return -1; }
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
   if (fd < 0) { snprintf(err, err_cap, "cannot open shard %s", path); return -1; }
   (void)lq_set_nocache(fd);
   st->shard_fds[shard_idx] = fd;
 
   struct stat sb;
-  if (fstat(fd, &sb) != 0 || sb.st_size < 8) { snprintf(err, err_cap, "invalid shard size %s", path); return -1; }
+  if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 8 || sb.st_dev != dev || sb.st_ino != ino) {
+    snprintf(err, err_cap, "invalid or replaced shard %s", path);
+    return -1;
+  }
   uint64_t fsz = (uint64_t)sb.st_size;
   uint8_t hlen_le[8];
   if (lq_pread_all(fd, hlen_le, 8u, 0ull) != 0) { snprintf(err, err_cap, "read header len failed %s", path); return -1; }
@@ -461,8 +464,6 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
       }
     }
   }
-  free(phys_devs); phys_devs = NULL;
-  free(phys_inos); phys_inos = NULL;
   for (size_t i = 0; i < wm.count; ++i) wm.items[i].shard_idx = rs.items[wm.items[i].shard_idx].phys_idx;
   raw_shards_free(&rs);
 
@@ -470,8 +471,11 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
 
   size_t cap_entries = 0u;
   for (size_t i = 0; i < st->num_shards; ++i) {
-    if (store_parse_shard_header(st, (uint32_t)i, &wm, &cap_entries, err, err_cap) != 0) goto fail;
+    if (store_parse_shard_header(st, (uint32_t)i, phys_devs[i], phys_inos[i], &wm, &cap_entries, err, err_cap) != 0)
+      goto fail;
   }
+  free(phys_devs); phys_devs = NULL;
+  free(phys_inos); phys_inos = NULL;
   for (size_t i = 0; i < wm.count; ++i) {
     if (wm.items[i].shard_idx != UINT32_MAX && !wm.items[i].resolved) {
       snprintf(err, err_cap, "declared tensor %s missing from shard %s",

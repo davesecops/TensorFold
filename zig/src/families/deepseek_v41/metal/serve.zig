@@ -93,9 +93,10 @@ pub const Options = struct {
     round_prof: bool = false,
     /// log 3-node disaggregated front RDMA + tail GPU timings (TF_DSV41_3NODE_TIMING)
     front_timing: bool = false,
-    /// LaneQ-3.0 routed pack directory provenance (`TF_DSV41_LANEQ_DIR`) and loaded payload bytes for `/v1/memory`
+    /// LaneQ routed pack directory provenance (`TF_DSV41_LANEQ_DIR`) and loaded payload bytes for `/v1/memory`
     laneq3_dir: ?[]const u8 = null,
     laneq3_bytes: u64 = 0,
+    laneq_format: @import("weights_laneq3.zig").Format = .laneq3p0,
 };
 
 /// A position's draft candidates the pass keeps (the shape the lanes size their buffers by).
@@ -337,7 +338,7 @@ pub const Metal = struct {
             .peak = peak,
             .pinned = wired,
             .limit = limit,
-            .routed_pack = if (m.opt.laneq3_dir != null) "laneq3p0" else null,
+            .routed_pack = if (m.opt.laneq3_dir != null) @tagName(m.opt.laneq_format) else null,
             .routed_pack_dir = if (m.opt.laneq3_dir) |ld| blk: {
                 const bn = std.fs.path.basename(ld);
                 break :blk if (bn.len > 0) bn else ld;

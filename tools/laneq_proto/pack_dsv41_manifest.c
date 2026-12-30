@@ -1,4 +1,4 @@
-// Strict LQ3P v1 manifest.json parser, settings verifier, subset-preserving merger, and atomic writer.
+// Strict LQ3P v1 / LQ26 v2 manifest.json parser, settings verifier, subset-preserving merger, and atomic writer.
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -134,7 +134,7 @@ static int parse_layer_obj(LqJScan* j, LqManifestLayer* out, char* err, size_t e
       out->has_source_sha256 = 1;
       seen |= 1u << 4;
     } else {
-      if (lq_j_skip(j, 2) != 0) { snprintf(err, err_cap, "bad layer field"); return -1; }
+      snprintf(err, err_cap, "unknown layer field %s", fk); return -1;
     }
     lq_j_ws(j);
     if (j->p >= j->n) { snprintf(err, err_cap, "truncated layer entry"); return -1; }
@@ -154,7 +154,7 @@ int lq_manifest_read(const char* dst_dir, LqManifest* out, char* err, size_t err
   int np = snprintf(path, sizeof(path), "%s/manifest.json", dst_dir);
   if (np < 0 || (size_t)np >= sizeof(path)) { snprintf(err, err_cap, "manifest path too long"); return -1; }
 
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) {
     if (errno == ENOENT) { snprintf(err, err_cap, "missing %s", path); return 1; }
     snprintf(err, err_cap, "cannot open %s: %s", path, strerror(errno));
@@ -162,7 +162,7 @@ int lq_manifest_read(const char* dst_dir, LqManifest* out, char* err, size_t err
   }
   (void)lq_set_nocache(fd);
   struct stat sb;
-  if (fstat(fd, &sb) != 0 || sb.st_size <= 0 || sb.st_size > (4 * 1024 * 1024)) {
+  if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 || sb.st_size > (4 * 1024 * 1024)) {
     close(fd);
     snprintf(err, err_cap, "invalid manifest size %s", path);
     return -1;
@@ -268,7 +268,7 @@ int lq_manifest_read(const char* dst_dir, LqManifest* out, char* err, size_t err
       }
       req |= 1u << 11;
     } else {
-      if (lq_j_skip(&j, 1) != 0) goto bad;
+      goto bad;
     }
     lq_j_ws(&j);
     if (j.p >= j.n) goto bad;
@@ -276,18 +276,27 @@ int lq_manifest_read(const char* dst_dir, LqManifest* out, char* err, size_t err
     if (j.s[j.p++] != ',') goto bad;
   }
   lq_j_ws(&j);
-  if (j.p != j.n || req != ((1u << 12) - 1u)) goto bad;
+  if (j.p != j.n || req != ((1u << 12) - 1u) || !out->num_layers ||
+      (!is_hex64(out->source_config_sha256) && strcmp(out->source_config_sha256, "none")) ||
+      (!is_hex64(out->source_index_sha256) && strcmp(out->source_index_sha256, "none")) ||
+      !is_hex64(out->w13_sign_bits_sha256) || !is_hex64(out->w2_sign_bits_sha256)) goto bad;
   free(txt);
   // Validate canonical filename and geometry-derived byte length for EVERY stored layer entry.
   struct LaneQ3p0PackHeader lay_hdr;
-  if (lq3p_compute_layout(0u, out->experts, out->hidden, out->expert_width, out->sign_seed, &lay_hdr) != 0) {
+  const int v2 = strcmp(out->format, "LQ26") == 0;
+  if ((!v2 && strcmp(out->format, "LQ3P") != 0) ||
+      out->abi_version != (v2 ? LQ26_VERSION : LQ3P_VERSION) ||
+      out->use_k_h128 != (uint32_t)!v2 ||
+      lq_layout(v2, 0u, out->experts, out->hidden, out->expert_width, out->sign_seed, &lay_hdr) != 0) {
     snprintf(err, err_cap, "invalid manifest geometry");
     return -1;
   }
   for (uint32_t i = 0; i < out->num_layers; ++i) {
     char canon[32];
-    snprintf(canon, sizeof(canon), "layer_%02u.lq3", out->layers[i].layer_idx);
-    if (strcmp(out->layers[i].filename, canon) != 0 || out->layers[i].bytes != lay_hdr.total_file_bytes) {
+    snprintf(canon, sizeof(canon), "layer_%02u.%s", out->layers[i].layer_idx, v2 ? "lq26" : "lq3");
+    struct LaneQ3p0PackHeader expected = lay_hdr;
+    if (strcmp(out->layers[i].filename, canon) != 0 || (v2 && !out->layers[i].has_source_sha256) ||
+        lq_set_length(&expected, out->layers[i].bytes) != 0) {
       snprintf(err, err_cap, "noncanonical manifest entry for layer %02u", out->layers[i].layer_idx);
       return -1;
     }
@@ -301,7 +310,8 @@ bad:
 }
 
 int lq_manifest_matches_meta(const LqManifest* m, const LqExpectedMeta* exp, char* err, size_t err_cap) {
-  if (strcmp(m->format, "LQ3P") != 0 || m->abi_version != LQ3P_VERSION || m->use_k_h128 != 1u) {
+  if (strcmp(m->format, exp->v2 ? "LQ26" : "LQ3P") != 0 ||
+      m->abi_version != (exp->v2 ? LQ26_VERSION : LQ3P_VERSION) || m->use_k_h128 != (uint32_t)!exp->v2) {
     snprintf(err, err_cap, "manifest format/version mismatch");
     return -1;
   }
@@ -387,12 +397,12 @@ int lq_manifest_write(
   char tmp_path[4096], final_path[4096];
   snprintf(tmp_path, sizeof(tmp_path), "%s/.manifest.json.tmp.%d", dst_dir, (int)getpid());
   snprintf(final_path, sizeof(final_path), "%s/manifest.json", dst_dir);
-  FILE* fp = fopen(tmp_path, "wb");
+  FILE* fp = fopen(tmp_path, "wbx");
   if (!fp) { snprintf(err, err_cap, "fopen(%s): %s", tmp_path, strerror(errno)); return -1; }
 
   fprintf(fp,
       "{\n"
-      "  \"format\": \"LQ3P\",\n"
+      "  \"format\": \"%s\",\n"
       "  \"abi_version\": %u,\n"
       "  \"source_model\": \"%s\",\n"
       "  \"source_config_sha256\": \"%s\",\n"
@@ -400,13 +410,13 @@ int lq_manifest_write(
       "  \"experts\": %u,\n"
       "  \"hidden\": %u,\n"
       "  \"expert_width\": %u,\n"
-      "  \"use_k_h128\": 1,\n"
+      "  \"use_k_h128\": %u,\n"
       "  \"sign_seed\": \"0x%08x\",\n"
       "  \"w13_sign_bits_sha256\": \"%s\",\n"
       "  \"w2_sign_bits_sha256\": \"%s\",\n"
       "  \"layers\": [\n",
-      LQ3P_VERSION, esc_name, meta->source_config_sha256, meta->source_index_sha256,
-      meta->experts, meta->hidden, meta->expert_width, meta->sign_seed,
+      meta->v2 ? "LQ26" : "LQ3P", meta->v2 ? LQ26_VERSION : LQ3P_VERSION, esc_name, meta->source_config_sha256, meta->source_index_sha256,
+      meta->experts, meta->hidden, meta->expert_width, (unsigned)!meta->v2, meta->sign_seed,
       meta->w13_sign_bits_sha256, meta->w2_sign_bits_sha256);
   for (uint32_t i = 0; i < out_count; ++i) {
     const LqManifestLayer* ml = &merged[out_indices[i]];
@@ -448,4 +458,44 @@ int lq_manifest_write(
     return -1;
   }
   return 0;
+}
+
+// Each rename is atomic. Preserve old inodes until all layer names and the new
+// manifest have synced. On a synchronous failure restore in reverse order.
+int lq_publish(const char* dst, const char* stage, const LqManifestLayer* layers,
+               const uint8_t* staged, uint32_t count) {
+  uint8_t saved[LQ_MAX_LAYERS + 1] = {0};
+  uint8_t installed[LQ_MAX_LAYERS + 1] = {0};
+  char final[4096], old[4096], next[4096];
+  int failed = 0;
+  for (uint32_t i = 0; i <= count; ++i) {
+    if (i < count && !staged[i]) continue;
+    const char* name = i == count ? "manifest.json" : layers[i].filename;
+    snprintf(final, sizeof(final), "%s/%s", dst, name);
+    snprintf(old, sizeof(old), "%s/old.%u", stage, i);
+    snprintf(next, sizeof(next), "%s/%s", stage, name);
+    struct stat st;
+    if (lstat(final, &st) == 0) {
+      if (!S_ISREG(st.st_mode) || st.st_nlink != 1) { errno = EINVAL; failed = 1; break; }
+      if (link(final, old)) { failed = 1; break; }
+      saved[i] = 1;
+    } else if (errno != ENOENT) { failed = 1; break; }
+    if (rename(next, final)) { failed = 1; break; }
+    installed[i] = 1;
+    if (lq_fsync_dir(dst)) { failed = 1; break; }
+  }
+  if (failed) fprintf(stderr, "ERROR publishing %s: %s\n", final, strerror(errno));
+  for (int i = (int)count; i >= 0; --i) {
+    snprintf(old, sizeof(old), "%s/old.%d", stage, i);
+    if (failed && installed[i]) {
+      const char* name = (uint32_t)i == count ? "manifest.json" : layers[i].filename;
+      snprintf(final, sizeof(final), "%s/%s", dst, name);
+      if (saved[i] ? rename(old, final) : unlink(final))
+        fprintf(stderr, "ERROR restoring %s; inspect %s: %s\n", final, stage, strerror(errno));
+    } else if (saved[i] && unlink(old)) {
+      fprintf(stderr, "WARNING retaining backup %s: %s\n", old, strerror(errno));
+    }
+  }
+  if (failed && lq_fsync_dir(dst)) fprintf(stderr, "ERROR syncing rollback: %s\n", strerror(errno));
+  return failed;
 }

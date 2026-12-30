@@ -59,13 +59,13 @@ $(BUILD)/test_bench_host: $(BUILD)/laneq_bench tests/test_bench_host.cpp $(BENCH
 	$(CXX) $(CXXFLAGS) -lpthread $(BUILD)/laneq_common.o $(BUILD)/laneq2p6.o $(BUILD)/laneq3p0.o $(BUILD)/laneq_oracles.o \
 		$(BUILD)/bench_cli.o $(BUILD)/bench_loader.o tests/test_bench_host.cpp -o $@
 
-PACK_SRCS := laneq_common.c laneq3p0.c pack_dsv41_sha.c pack_dsv41_io.c pack_dsv41_manifest.c
-PACK_HDRS := laneq_abi.h laneq_codec.h laneq_pack_abi.h pack_dsv41_io.h pack_dsv41_manifest.h
+PACK_SRCS := laneq_common.c laneq3p0.c laneq2p6.c pack_dsv41_lq26.c pack_dsv41_cli.c pack_dsv41_sha.c pack_dsv41_io.c pack_dsv41_manifest.c
+PACK_HDRS := pack_dsv41_cli.h laneq_abi.h laneq_codec.h laneq_pack_abi.h pack_dsv41_io.h pack_dsv41_manifest.h
 
 $(BUILD)/pack_dsv41_laneq3: $(PACK_SRCS) pack_dsv41_laneq3.c $(PACK_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) -lpthread $(PACK_SRCS) pack_dsv41_laneq3.c -o $@
 
-$(BUILD)/test_pack_dsv41_laneq3: $(PACK_SRCS) pack_dsv41_laneq3.c tests/test_pack_dsv41_laneq3.c $(PACK_HDRS) | $(BUILD)
+$(BUILD)/test_pack_dsv41_laneq3: $(PACK_SRCS) pack_dsv41_laneq3.c tests/test_pack_dsv41_laneq3.c tests/pack_lq26_cases.h $(PACK_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) -DPACK_DSV41_NO_MAIN -lpthread $(PACK_SRCS) pack_dsv41_laneq3.c tests/test_pack_dsv41_laneq3.c -o $@
 
 test: $(BUILD)/laneq_bench $(BUILD)/pack_dsv41_laneq3 $(BUILD)/test_laneq2p6 $(BUILD)/test_laneq3p0 $(BUILD)/test_adversarial $(BUILD)/test_bench_host $(BUILD)/test_pack_dsv41_laneq3 | $(BUILD)

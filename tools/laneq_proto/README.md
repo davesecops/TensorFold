@@ -33,6 +33,31 @@ weight prefetch across K iterations.
 | 4 | 2 | 2 | staged / staged | staged / staged |
 | 8 | 1 | 2 | staged / staged | staged / staged |
 
+## TensorFold production routed packs (#174)
+
+Build the CPU converter with `make -j1 build/pack_dsv41_laneq3` and use one output
+directory per format. The existing CLI and LQ3P v1 files remain the default.
+For LQ26 pass `--format 2.6` on every conversion, resume and verification.
+
+```sh
+build/pack_dsv41_laneq3 --format 2.6 --threads 1 --src "$NATIVE" --layers 0 --dry-run
+build/pack_dsv41_laneq3 --format 2.6 --threads 1 --src "$NATIVE" --dst "$PACK" --layers 0 --verify-only
+python3 verify_routed_air.py
+```
+
+Dry-run reports the dense payload and empty CSR minimum. Each selected
+correction adds four bytes. A conversion without either inspection flag
+stages all selected layers before publishing. Each rename is atomic and a
+synchronous failure triggers rollback. Keep readers off the directory during
+publication. After interruption, verify the pack before use. Resume with
+`--skip-existing` to check the recorded source and output digests.
+
+Set `TF_DSV41_LANEQ_DIR` to the verified pack directory. Boot selects a
+single ABI from the layer suffixes and rejects mixed or ambiguous sets.
+`/v1/memory` reports `laneq2p6` or `laneq3p0`. Only 3.0 rotates inputs and
+routed activations. Both use the existing `TF_DSV41_LANEQ_PREFILL_MMA`
+switch (default on). Offline AIR proves loop structure. Measure latency on hardware.
+
 ## CPU and offline AIR checks
 
 Run from this directory. Neither command acquires benchmark locks.

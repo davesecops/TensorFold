@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1 hybrid native-FP8 dense + LaneQ-3.0 routed MoE decode and prefill dispatch.
+//! DeepSeek-V4.1 hybrid native-FP8 dense + LaneQ routed MoE decode and prefill dispatch.
 const std = @import("std");
 const mtl = @import("metal");
 const ctx_ = @import("ctx.zig");
@@ -50,7 +50,13 @@ pub fn encodeDecodeRouted(
     const gate_args: gf.Args = .{ .rows = R, .k = H, .n = experts_n, .x_stride = H, .bf16_w = 1 };
     gf.encodeNoBarrier(&x.p.gate_fast, e, cv(gf.Ref, s.hn2), cv(gf.Ref, w.gate_w), cv(gf.Ref, s.logits), gate_args);
     try shared_up(x, e, w, s.hq2);
-    lq3.encodeRotate(lp, e, cv(lq3.Ref, s.hq2), signs_w13, s.laneq3.x_rot, R, H);
+    var sc = s.laneq3;
+    if (lp.k_h128 != null) {
+        lq3.encodeRotate(lp, e, cv(lq3.Ref, s.hq2), signs_w13, sc.x_rot, R, H);
+    } else {
+        sc.x_rot = cv(lq3.Ref, s.hq2);
+        sc.act_rot = cv(lq3.Ref, s.act);
+    }
     ex.use(e, w.backing());
     e.barrier();
 
@@ -60,26 +66,29 @@ pub fn encodeDecodeRouted(
     f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * W, c.swiglu_limit);
     e.barrier();
 
-    // Wave 3: 1-TG GPU bucket planner (r1/r2/r4/r8, slicing >8 hits) overlapped with shared w2 -> sout.
-    lq3.encodePlan(lp, e, cv(lq3.Ref, s.picks), cv(lq3.Ref, s.wts), cv(lq3.Ref, s.plan[3]), s.laneq3, R, topk, experts_n, H, W, false);
-    try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+    // Wave 3: 1-TG GPU bucket planner (r1/r2/r4/r8, slicing >8 hits) produces the indirect grid.
+    lq3.encodePlan(lp, e, cv(lq3.Ref, s.picks), cv(lq3.Ref, s.wts), cv(lq3.Ref, s.plan[3]), sc, R, topk, experts_n, H, W, false);
     e.barrier();
 
-    // Wave 4: Metal 9 Opt indirect W13 (fused W1+W3 + clamp(10.0) + SwiGLU + block-32 E4M3 AQ -> s.act).
-    lq3.encodeW13(lp, e, lq, s.laneq3, cv(lq3.Ref, s.wts), cv(lq3.Ref, s.act), H, W, topk, c.swiglu_limit, false);
+    // Wave 4: shared down reads sactq and writes sout, disjoint from routed W13.
+    // Submit both on the concurrent encoder after the planner's indirect-args barrier.
+    try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+    lq3.encodeW13(lp, e, lq, sc, cv(lq3.Ref, s.wts), cv(lq3.Ref, s.act), H, W, topk, c.swiglu_limit, false);
     e.barrier();
 
     // Wave 5: K-H128 rotation on R * topk active routed activations (s.act -> act_rot).
-    lq3.encodeRotate(lp, e, cv(lq3.Ref, s.act), signs_w2, s.laneq3.act_rot, R * topk, W);
-    e.barrier();
+    if (lp.k_h128 != null) {
+        lq3.encodeRotate(lp, e, cv(lq3.Ref, s.act), signs_w2, sc.act_rot, R * topk, W);
+        e.barrier();
+    }
 
     // Wave 6: Metal 9 Opt indirect W2 -> s.eout (bf16).
-    lq3.encodeW2(lp, e, lq, s.laneq3, cv(lq3.Ref, s.eout), H, W, topk, false);
+    lq3.encodeW2(lp, e, lq, sc, cv(lq3.Ref, s.eout), H, W, topk, false);
     e.barrier();
     return call;
 }
 
-/// Runs routed LaneQ-3.0 experts over prompt rows [o, x.b) into `s.yr`, chunked to `s.laneq3.max_rows`.
+/// Runs routed LaneQ experts over prompt rows [o, x.b) into `s.yr`, chunked to `s.laneq3.max_rows`.
 fn encodePrefillRouted(
     x: anytype,
     e: mtl.ComputeEncoder,
@@ -87,6 +96,7 @@ fn encodePrefillRouted(
     lq: *const weights_lq3.Layer,
     o: u32,
     use_mma: bool,
+    gpu_shared: bool,
 ) !void {
     const lp = if (x.p.laneq3) |*q| q else return error.LaneQPipelinesMissing;
     const c = x.c;
@@ -110,17 +120,27 @@ fn encodePrefillRouted(
         const hq2_ref = x.at(s.hq2, t, 2 * H);
         const yr_ref = x.at(s.yr, t, 4 * H);
 
-        lq3.encodeRotate(lp, e, cv(lq3.Ref, hq2_ref), signs_w13, s.laneq3.x_rot, rows, H);
+        var sc = s.laneq3;
+        if (lp.k_h128 != null) {
+            lq3.encodeRotate(lp, e, cv(lq3.Ref, hq2_ref), signs_w13, sc.x_rot, rows, H);
+        } else {
+            sc.x_rot = cv(lq3.Ref, hq2_ref);
+            sc.act_rot = cv(lq3.Ref, s.act);
+        }
         lq3.encodePlan(lp, e, cv(lq3.Ref, picks_ref), cv(lq3.Ref, wts_ref), cv(lq3.Ref, s.plan[3]), s.laneq3, rows, K, c.experts, H, W, mma_here);
         e.barrier();
 
-        lq3.encodeW13(lp, e, lq, s.laneq3, cv(lq3.Ref, wts_ref), cv(lq3.Ref, s.act), H, W, K, c.swiglu_limit, mma_here);
+        // Shared down covers the full prompt once, alongside the first routed W13 tile wave.
+        if (gpu_shared and t == o) try x.proj(e, x.at(s.sactq, o, 2 * W), w.shared[1], x.at(s.sout, o, 2 * H), x.b - o);
+        lq3.encodeW13(lp, e, lq, sc, cv(lq3.Ref, wts_ref), cv(lq3.Ref, s.act), H, W, K, c.swiglu_limit, mma_here);
         e.barrier();
 
-        lq3.encodeRotate(lp, e, cv(lq3.Ref, s.act), signs_w2, s.laneq3.act_rot, rows * K, W);
-        e.barrier();
+        if (lp.k_h128 != null) {
+            lq3.encodeRotate(lp, e, cv(lq3.Ref, s.act), signs_w2, sc.act_rot, rows * K, W);
+            e.barrier();
+        }
 
-        lq3.encodeW2(lp, e, lq, s.laneq3, cv(lq3.Ref, s.eout), H, W, K, mma_here);
+        lq3.encodeW2(lp, e, lq, sc, cv(lq3.Ref, s.eout), H, W, K, mma_here);
         e.barrier();
 
         const dcall: ex.Call = .{ .rows = rows, .k = H, .n = W, .experts = c.experts, .topk = K };
@@ -157,7 +177,7 @@ pub fn encodePrefill(x: anytype, e: mtl.ComputeEncoder, w: *const weights.Layer,
     if (!fused_norm) try cl.actqRows(x.p, e, hn2, hq2, R, H);
     e.barrier();
 
-    // Dual-ANE shared-expert overlap (TF_DSV41_ANE_SHARED=1, AMX=0%): run shared on ANE beside GPU LaneQ3.
+    // Dual-ANE shared-expert overlap (TF_DSV41_ANE_SHARED=1, AMX=0%): run shared on ANE beside GPU LaneQ.
     if (R >= 1536) if (x.worker) |worker| if (worker.ane_pool != null) if (x.ch) |ch| if (x.queue) |q| {
         g.route(x.p.route, e, @import("non_bos_guard.zig").prompt(x, w, o), R, K, c.routed_scale);
         try ch.handoff(q, worker, .{
@@ -172,14 +192,14 @@ pub fn encodePrefill(x: anytype, e: mtl.ComputeEncoder, w: *const weights.Layer,
             .topk = K,
             .swiglu_limit = c.swiglu_limit,
         });
-        try encodePrefillRouted(x, ch.e, w, lq, o, use_mma);
+        try encodePrefillRouted(x, ch.e, w, lq, o, use_mma, false);
         try ch.resumeAfterHost(q);
         cl.join(x.p, ch.e, yr, sout, mout, R * H);
         ch.e.barrier();
         return;
     };
 
-    // GPU-only path: overlap route with native FP8/BF16-lane shared w1/w3, then routed LaneQ3, then join.
+    // GPU-only path: overlap route with native FP8/BF16-lane shared w1/w3, then routed LaneQ, then join.
     g.route(x.p.route, e, @import("non_bos_guard.zig").prompt(x, w, o), R, K, c.routed_scale);
     try x.proj(e, hq2, w.shared[0], x.at(s.sg, o, 2 * W), R);
     try x.proj(e, hq2, w.shared[2], x.at(s.su, o, 2 * W), R);
@@ -188,8 +208,7 @@ pub fn encodePrefill(x: anytype, e: mtl.ComputeEncoder, w: *const weights.Layer,
     cl.swiglu(x.p, e, x.at(s.sg, o, 2 * W), x.at(s.su, o, 2 * W), x.at(s.sact, o, 2 * W), x.at(s.sactq, o, 2 * W), R * W, c.swiglu_limit);
     e.barrier();
 
-    try x.proj(e, x.at(s.sactq, o, 2 * W), w.shared[1], sout, R);
-    try encodePrefillRouted(x, e, w, lq, o, use_mma);
+    try encodePrefillRouted(x, e, w, lq, o, use_mma, true);
     cl.join(x.p, e, yr, sout, mout, R * H);
     e.barrier();
 }

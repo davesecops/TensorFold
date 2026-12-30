@@ -36,6 +36,7 @@ typedef struct {
 } LqManifest;
 
 typedef struct {
+  int      v2;
   char     source_model[512];
   char     source_config_sha256[65];
   char     source_index_sha256[65];
@@ -66,11 +67,22 @@ int  lq_manifest_write(
     const LqManifestLayer* updated, uint32_t num_updated,
     char* err, size_t err_cap);
 
+int lq_publish(const char* dst, const char* stage, const LqManifestLayer* layers,
+               const uint8_t* staged, uint32_t count);
+
 // Per-expert independent digests: 6 output slices (w1p,w3p,w1s,w3s,w2p,w2s) + 1 source digest.
 typedef struct {
   uint8_t src_dig[32];
   uint8_t out_dig[6][32];
+  uint8_t* csr[3];
+  size_t sizes[3];
 } LqExpertDigests;
+
+int lq26_write(int fd, uint64_t off, const uint8_t* w, const uint8_t* s,
+               uint32_t n, uint32_t k, LqExpertDigests* d, int m);
+int lq26_finish(int fd, struct LaneQ3p0PackHeader* h, LqExpertDigests* d, int failed);
+int lq26_check_csr(int fd, uint64_t* off, const struct LaneQ3p0PackHeader* h,
+                   LqSha256* file, const LqExpertDigests* digests);
 
 int  lq_compute_layer_source_sha256(
     const LqSafeStore* store, uint32_t layer_idx, uint32_t experts, uint32_t H, uint32_t W,

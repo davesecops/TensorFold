@@ -41,7 +41,7 @@ pub const Report = struct {
     refused_bytes: u64,
     /// the layers' and top's own buffers: converted tensors, refused copies, the expert address tables
     arena_bytes: u64,
-    /// LaneQ-3.0 routed pack layers loaded via F_NOCACHE (`TF_DSV41_LANEQ_DIR`)
+    /// LaneQ routed pack layers loaded via F_NOCACHE (`TF_DSV41_LANEQ_DIR`)
     laneq3_layers: u32 = 0,
     laneq3_bytes: u64 = 0,
 
@@ -83,8 +83,8 @@ pub const Model = struct {
         return loadRangeHybridLaneQ(a, io, device, queue, pack, c, first_layer, limit, use_tfq6, exl3_pack, null);
     }
 
-    /// Same as `loadRangeHybrid`, optionally replacing routed experts with an LQ3P v1 pack (`TF_DSV41_LANEQ_DIR`).
-    pub fn loadRangeHybridLaneQ(a: std.mem.Allocator, io: std.Io, device: mtl.Device, queue: mtl.Queue, pack: *const host.pack.Pack, c: *const host.config.Config, first_layer: u32, limit: ?u64, use_tfq6: bool, exl3_pack: ?*const host.pack.Pack, laneq3_dir: ?[]const u8) !*Model {
+    /// Same as `loadRangeHybrid`, optionally replacing routed experts with a LaneQ pack (`TF_DSV41_LANEQ_DIR`).
+    pub fn loadRangeHybridLaneQ(a: std.mem.Allocator, io: std.Io, device: mtl.Device, queue: mtl.Queue, pack: *const host.pack.Pack, c: *const host.config.Config, first_layer: u32, limit: ?u64, use_tfq6: bool, exl3_pack: ?*const host.pack.Pack, laneq3_dir: ?@import("weights_laneq3.zig").Directory) !*Model {
         const guard = host.non_bos_guard;
         const enabled = try guard.parse(@import("sys").environment.rawText("TF_DS_NON_BOS_GUARD"));
         try guard.geometry(enabled, c.layers, c.experts);

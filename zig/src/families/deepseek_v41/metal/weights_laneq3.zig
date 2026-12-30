@@ -1,10 +1,11 @@
-//! Direct-IO (F_NOCACHE) loader and strict LQ3P v1 validator for DeepSeek-V4.1 LaneQ-3.0 routed packs.
+//! Direct-IO (F_NOCACHE) loader and strict validator for LQ3P v1 and LQ26 v2 routed packs.
 const std = @import("std");
 const mtl = @import("metal");
 const host = @import("dsv41");
 const core = @import("core");
 
 const Config = host.config.Config;
+const lq26 = @import("weights_laneq26.zig");
 const pack_read = host.pack_read;
 const direct = core.direct_io;
 
@@ -111,7 +112,7 @@ pub const ExpectedLayout = struct {
 };
 
 pub fn expectedLayout(experts: u32, hidden: u32, expert_width: u32) !ExpectedLayout {
-    if (experts == 0 or hidden == 0 or expert_width == 0) return error.InvalidLaneQGeometry;
+    if (experts == 0 or experts > 1024 or hidden == 0 or expert_width == 0) return error.InvalidLaneQGeometry;
     if ((hidden & 127) != 0 or (expert_width & 127) != 0) return error.InvalidLaneQGeometry;
     if (hidden / 32 > max_w13_sign_words or expert_width / 32 > max_w2_sign_words) return error.InvalidLaneQGeometry;
     const n_slabs_w13 = @as(u64, expert_width / 8) * @as(u64, hidden / 128);
@@ -141,6 +142,7 @@ fn alignUpChecked(v: u64, a: u64) !u64 {
 
 /// Validates every field of `hdr` against `file_size`, `expected_layer`, and `c`.
 pub fn validateHeader(hdr: *const PackHeader, file_size: u64, expected_layer: u32, c: *const Config) !ExpectedLayout {
+    if (std.mem.eql(u8, &hdr.magic, "LQ26")) return lq26.validateHeader(hdr, file_size, expected_layer, c);
     if (!std.mem.eql(u8, &hdr.magic, &magic)) return error.InvalidLaneQMagic;
     if (hdr.version != version) return error.UnsupportedLaneQVersion;
     if (hdr.layer_idx != expected_layer) return error.LaneQLayerMismatch;
@@ -227,24 +229,50 @@ pub fn fillExpertTable(hdr: *const PackHeader, lay: ExpectedLayout, payload_gpu_
     }
 }
 
+pub const Format = enum {
+    laneq3p0,
+    laneq2p6,
+
+    pub fn path(fmt: Format, buf: []u8, dir: []const u8, layer: u32) ![:0]const u8 {
+        if (dir.len == 0 or buf.len < 2) return error.InvalidLaneQDir;
+        const ext = if (fmt == .laneq2p6) "lq26" else "lq3";
+        const raw = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/layer_{d:0>2}.{s}", .{ dir, layer, ext }) catch return error.NameTooLong;
+        buf[raw.len] = 0;
+        return buf[0..raw.len :0];
+    }
+};
+
+pub const Directory = struct { dir: []const u8, format: Format };
+
 pub fn formatLayerPath(buf: []u8, dir: []const u8, layer: u32) ![:0]const u8 {
-    if (dir.len == 0 or buf.len < 2) return error.InvalidLaneQDir;
-    const raw = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/layer_{d:0>2}.lq3", .{ dir, layer }) catch return error.NameTooLong;
-    buf[raw.len] = 0;
-    return buf[0..raw.len :0];
+    return Format.laneq3p0.path(buf, dir, layer);
 }
 
-/// Checks that every `layer_XX.lq3` in `first_layer..c.layers` exists before any GPU allocation begins.
-pub fn validateDir(io: std.Io, dir: []const u8, c: *const Config, first_layer: u32) !void {
-    if (first_layer >= c.layers) return error.LayerOrder;
-    var path_buf: [4096]u8 = undefined;
-    for (first_layer..c.layers) |layer| {
-        const path = try formatLayerPath(&path_buf, dir, @intCast(layer));
-        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return error.MissingLaneQLayer,
-            else => return err,
-        };
+pub fn validateDir(io: std.Io, dir: []const u8, c: *const Config, first: u32) !void {
+    _ = try inspectDir(io, dir, c, first);
+}
+
+/// Pin the format once before allocating buffers. Reject ambiguous and mixed directories.
+pub fn inspectDir(io: std.Io, dir: []const u8, c: *const Config, first: u32) !Directory {
+    if (first >= c.layers) return error.LayerOrder;
+    var selected: ?Format = null;
+    var buf: [4096]u8 = undefined;
+    for (first..c.layers) |layer| {
+        var found = false;
+        for ([_]Format{ .laneq3p0, .laneq2p6 }) |fmt| {
+            const name = try fmt.path(&buf, dir, @intCast(layer));
+            const st = std.Io.Dir.cwd().statFile(io, name, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (st.kind != .file) return error.InvalidLaneQFile;
+            if (found or (selected != null and selected.? != fmt)) return error.MixedLaneQFormats;
+            selected = fmt;
+            found = true;
+        }
+        if (!found) return error.MissingLaneQLayer;
     }
+    return .{ .dir = dir, .format = selected.? };
 }
 
 const RawFile = struct {
@@ -256,9 +284,10 @@ const RawFile = struct {
 
     fn open(gpa: std.mem.Allocator, io: std.Io, path: [:0]const u8) !RawFile {
         // Request F_NOCACHE (macOS) / O_DIRECT (Linux) via pack_read to keep 204 GB pack out of macOS UBC.
-        if (pack_read.openDirectWith(path, true) catch null) |f| {
+        if (try pack_read.openDirectWith(path, true)) |f| {
             return .{ .df = f, .bf = null, .io = io, .gpa = gpa };
         }
+        if (@import("builtin").os.tag == .macos) return error.LaneQNoCacheUnavailable;
         const bf = try std.Io.Dir.cwd().openFile(io, path, .{});
         return .{ .df = null, .bf = bf, .io = io, .gpa = gpa };
     }
@@ -293,14 +322,17 @@ const OpenedLayer = struct {
     payload_len: usize,
 
     fn open(a: std.mem.Allocator, io: std.Io, path: [:0]const u8, layer: u32, c: *const Config) !OpenedLayer {
-        const st = try std.Io.Dir.cwd().statFile(io, path, .{});
-        const file_size: u64 = @intCast(st.size);
-        if (file_size < @sizeOf(PackHeader)) return error.InvalidLaneQFileSize;
         var rf = try RawFile.open(a, io, path);
         errdefer rf.close();
-        var hdr_bytes: [@sizeOf(PackHeader)]u8 align(8) = undefined;
-        try rf.readAll(&hdr_bytes, 0);
-        const hdr: PackHeader = std.mem.bytesToValue(PackHeader, &hdr_bytes);
+        const file: std.Io.File = rf.bf orelse .{ .handle = rf.df.?.fd, .flags = .{ .nonblocking = false } };
+        const st = try file.stat(io);
+        const file_size: u64 = @intCast(st.size);
+        if (st.kind != .file or file_size < header_pad_off) return error.InvalidLaneQFileSize;
+        var page: [header_pad_off]u8 align(8) = undefined;
+        try rf.readAll(&page, 0);
+        if (!std.mem.allEqual(u8, page[@sizeOf(PackHeader)..], 0)) return error.InvalidLaneQHeader;
+        const hdr = std.mem.bytesToValue(PackHeader, page[0..@sizeOf(PackHeader)]);
+        if ((hdr.version == 2) != std.mem.endsWith(u8, path, ".lq26")) return error.MixedLaneQFormats;
         const lay = try validateHeader(&hdr, file_size, layer, c);
         return .{ .rf = rf, .hdr = hdr, .lay = lay, .payload_len = @intCast(hdr.total_file_bytes - hdr.w13_packed_off) };
     }
@@ -313,20 +345,20 @@ pub fn readValidatedCpu(a: std.mem.Allocator, io: std.Io, path: [:0]const u8, la
     const payload = try a.alignedAlloc(u8, .@"64", opened.payload_len);
     errdefer a.free(payload);
     try opened.rf.readAll(payload, opened.hdr.w13_packed_off);
-    try validateScales(&opened.hdr, opened.lay, payload);
+    if (opened.hdr.version == 2) try lq26.validateTables(&opened.hdr, opened.lay, payload, 0, null) else try validateScales(&opened.hdr, opened.lay, payload);
     return .{ .hdr = opened.hdr, .lay = opened.lay, .payload = payload };
 }
 
 /// Reads `{dir}/layer_{layer:0>2}.lq3` via F_NOCACHE directly into per-layer Metal buffers.
-pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: *const Config, layer: u32) !Layer {
+pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: Directory, c: *const Config, layer: u32) !Layer {
     var path_buf: [4096]u8 = undefined;
-    const path = try formatLayerPath(&path_buf, dir, layer);
+    const path = try dir.format.path(&path_buf, dir.dir, layer);
     var opened = try OpenedLayer.open(a, io, path, layer, c);
     defer opened.rf.close();
     const payload = try device.buffer(@max(opened.payload_len, 256), mtl.ResourceOptions.shared_untracked);
     errdefer payload.deinit();
     try opened.rf.readAll(payload.contents()[0..opened.payload_len], opened.hdr.w13_packed_off);
-    try validateScales(&opened.hdr, opened.lay, payload.contents()[0..opened.payload_len]);
+
     const hdr = opened.hdr;
     const lay = opened.lay;
     const payload_len = opened.payload_len;
@@ -338,7 +370,15 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u
     const table = try device.buffer(table_len, mtl.ResourceOptions.shared_untracked);
     errdefer table.deinit();
     @memset(table.contents()[0..table_len], 0);
-    fillExpertTable(&hdr, lay, payload.gpuAddress(), table.slice(ExpertDesc, hdr.experts));
+    const out = table.slice(ExpertDesc, hdr.experts);
+    const bytes = payload.contents()[0..payload_len];
+    if (dir.format == .laneq2p6) {
+        try lq26.validateTables(&hdr, lay, bytes, payload.gpuAddress(), out);
+    } else {
+        try validateScales(&hdr, lay, bytes);
+        _ = std.math.add(u64, payload.gpuAddress(), payload_len) catch return error.InvalidLaneQSectionSize;
+        fillExpertTable(&hdr, lay, payload.gpuAddress(), out);
+    }
     @memcpy(table.contents()[signs_w13_off..][0 .. max_w13_sign_words * 4], std.mem.sliceAsBytes(&hdr.w13_sign_bits));
     @memcpy(table.contents()[signs_w2_off..][0 .. max_w2_sign_words * 4], std.mem.sliceAsBytes(&hdr.w2_sign_bits));
 

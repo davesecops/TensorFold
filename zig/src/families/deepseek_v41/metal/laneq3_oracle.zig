@@ -210,7 +210,7 @@ pub fn matvecPacked(x_rot: []const f32, q_lo: []const u8, q_hi_sgn: []const u8, 
     const qhs_u32: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, q_hi_sgn));
     const n_kb = K / 128;
     for (0..N / 8) |nb| {
-        var acc: [8]f32 = @splat(0.0);
+        var acc = std.mem.zeroes([8][4][2]f32);
         for (0..n_kb) |kb| {
             const slab = nb * n_kb + kb;
             for (0..8) |rn| for (0..4) |g32| {
@@ -225,11 +225,17 @@ pub fn matvecPacked(x_rot: []const f32, q_lo: []const u8, q_hi_sgn: []const u8, 
                     const wp = bookPair(id, neg);
                     const x0 = bf16ToF32(bf16Round(x_rot[k_off + 2 * j]));
                     const x1 = bf16ToF32(bf16Round(x_rot[k_off + 2 * j + 1]));
-                    acc[rn] += x0 * @as(f32, wp[0]) + x1 * @as(f32, wp[1]);
+                    const pair = &acc[rn][g32];
+                    pair[0] = @mulAdd(f32, wp[0], x0, pair[0]);
+                    pair[1] = @mulAdd(f32, wp[1], x1, pair[1]);
                 }
             };
         }
-        for (0..8) |rn| out[nb * 8 + rn] = acc[rn] * row_scale[nb * 8 + rn];
+        for (0..8) |rn| {
+            var q: [4]f32 = undefined;
+            for (&q, acc[rn]) |*sum, pair| sum.* = pair[0] + pair[1];
+            out[nb * 8 + rn] = ((q[0] + q[1]) + (q[2] + q[3])) * row_scale[nb * 8 + rn];
+        }
     }
 }
 
