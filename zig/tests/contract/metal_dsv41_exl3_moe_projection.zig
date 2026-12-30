@@ -58,10 +58,14 @@ fn edit(a: std.mem.Allocator, src: []const u8, from: []const u8, to: []const u8)
 pub fn controlSource(a: std.mem.Allocator, tile: Tile, ctl: Control) ![]u8 {
     const src = sources.core_exl3_tensorops_moe;
     const round = "\n      for (ushort i = 0u; i < 2u * uint(BM); ++i) cT[i] = float(half(cT[i]));";
-    if (tile == .sgmm64) {
-        const store = "y[ulong(slot) * a.y_stride + n] = Y(out);";
-        return edit(a, sgmm_source, "        " ++ store, "        y[ulong(slot) * a.y_stride + n] = Y(TOTAL_M == 64u && row == 48u ? 17.0f : out);");
-    }
+    if (tile == .sgmm64) switch (ctl) {
+        .none => return a.dupe(u8, sgmm_source),
+        .tail => {
+            const store = "y[ulong(slot) * a.y_stride + n] = Y(out);";
+            return edit(a, sgmm_source, "        " ++ store, "        y[ulong(slot) * a.y_stride + n] = Y(TOTAL_M == 64u && row == 48u ? 17.0f : out);");
+        },
+        else => return error.UnsupportedTile,
+    };
     if (tile == .bm32) switch (ctl) {
         .guard, .tail => {
             const store = "y[ulong(slot) * y_stride + n] = bfloat(out);";
@@ -226,6 +230,8 @@ pub const Suite = struct {
         const s = try a.create(Suite);
         s.* = .{ .a = a };
         errdefer s.destroy();
+        const start = kernels.items.len;
+        errdefer kernels.shrinkRetainingCapacity(start);
         const wide = "dsv41 exl3 sgmm moe tf_exl3_to_moe_h5_bm64m";
         try s.add(device, queue, kernels, only, .{ .role = .gate, .tile = .sgmm64 }, wide);
         try s.add(device, queue, kernels, only, .{ .role = .gate, .tile = .sgmm64, .ctl = .tail }, wide ++ " control: row 48");

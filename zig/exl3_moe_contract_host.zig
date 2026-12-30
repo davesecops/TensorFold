@@ -109,6 +109,19 @@ test "MoE contract host: h5 covers all codebooks in every projection role" {
     };
 }
 
+test "MoE contract host: SGMM64 plants row 48 only for the tail control" {
+    const a = std.testing.allocator;
+    const clean = try projections.controlSource(a, .sgmm64, .none);
+    defer a.free(clean);
+    try std.testing.expectEqualStrings(@import("kernel_sources").core_exl3_sgmm_moe, clean);
+    const tail = try projections.controlSource(a, .sgmm64, .tail);
+    defer a.free(tail);
+    try std.testing.expectEqual(1, std.mem.count(u8, tail, "TOTAL_M == 64u && row == 48u ? 17.0f : out"));
+    inline for (.{ .nonfinite, .guard, .h5, .sums }) |ctl| {
+        try std.testing.expectError(error.UnsupportedTile, projections.controlSource(a, .sgmm64, ctl));
+    }
+}
+
 test "MoE contract host: SGMM H5 replacement retains an independently launchable staged BM64" {
     const a = std.testing.allocator;
     const staged = try projections.stagedSource(a);

@@ -19,8 +19,6 @@ const cases = @import("exl3_moe_cases.zig");
 const Shared = @import("exl3_moe_shared.zig").Shared;
 const experts = cases.experts;
 const picks = cases.picks;
-const control_from = "0x83DCD12Du";
-const control_to = "0x83DCD12Eu";
 
 const Kind = cases.Kind;
 const Variant = cases.Variant;
@@ -155,7 +153,7 @@ pub const Proj = struct {
         p.pipes = try lane.Pipes.loadWith(device, .{ .fast_moe = true, .prefill_tensorops = .turbo });
         errdefer p.pipes.deinit();
         if (v.mode == .control) {
-            const text = try std.mem.replaceOwned(u8, a, sources.core_exl3_tensorops_moe, control_from, control_to);
+            const text = try std.mem.replaceOwned(u8, a, sources.core_exl3_tensorops_moe, "0x83DCD12Du", "0x83DCD12Eu");
             defer a.free(text);
             if (std.mem.eql(u8, text, sources.core_exl3_tensorops_moe)) return error.ControlNotPlanted;
             const planted = try moe.Pipelines.loadSource(device, text);
@@ -439,6 +437,8 @@ pub const Suite = struct {
         const s = try a.create(Suite);
         s.* = .{ .a = a };
         errdefer s.destroy();
+        const start = kernels.items.len;
+        errdefer kernels.shrinkRetainingCapacity(start);
         inline for (cases.list) |entry| {
             const name = base ++ entry.name;
             if (only == null or std.mem.indexOf(u8, name, only.?) != null) {

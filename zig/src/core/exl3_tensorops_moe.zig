@@ -223,7 +223,7 @@ pub const Pipelines = struct {
     }
     /// Pure Metal 3.2 simdgroup_matrix grouped MoE lane for Apple9 (M1-M4) GPUs without Metal 4 tensor units.
     pub fn loadSgmm(device: mtl.Device) !Pipelines {
-        var out = try loadSourceWith(device, "#define TF_EXL3_SGMM_MOE 1\n" ++ sources.core_exl3_tensorops_moe, .turbo);
+        var out = try loadSourceWith(device, sources.core_exl3_sgmm_moe, .turbo);
         out.sgmm = true;
         return out;
     }
@@ -561,30 +561,18 @@ test "the MoE plan reserves three heights and six buckets and dispatches h5 at b
     try std.testing.expectEqual(@as(usize, 525484), @sizeOf(Plan));
     try std.testing.expect(@sizeOf(Plan) <= plan_bytes);
     for (halves_list, 0..) |halves, bucket| try std.testing.expectEqual(@as(u32, @intCast(bucket)), bucketOf(halves));
-    try std.testing.expectEqual(@as(u32, 6), bucketOf(7));
-    try std.testing.expectEqual(@as(u32, 6), bucketOf(9));
     try std.testing.expect(halvesSupported(5));
-    try std.testing.expect(!halvesSupported(7));
-    try std.testing.expect(!halvesSupported(9));
-    const blank = x3.ExpertDescriptor{
-        .trellis = 0,
-        .suh = 0,
-        .svh = 0,
-        .bias = 0,
-        .tile_k_stride = 0,
-        .tile_n_stride = 0,
-        .halves = 5,
-        .codebook = 2,
-        .suh_signs = 0,
-        .svh_signs = 0,
-        .has_bias = 0,
-    };
+    var blank = std.mem.zeroes(x3.ExpertDescriptor);
+    blank.halves = 5;
+    blank.codebook = 2;
     var desc = [2]x3.ExpertDescriptor{ blank, blank };
     try std.testing.expect(descriptorsHalvesSupported(desc[0..1]));
-    desc[1].halves = 7;
-    try std.testing.expect(!descriptorsHalvesSupported(&desc));
-    desc[1].halves = 9;
-    try std.testing.expect(!descriptorsHalvesSupported(&desc));
+    for ([_]u32{ 7, 9 }) |halves| {
+        try std.testing.expectEqual(@as(u32, 6), bucketOf(halves));
+        try std.testing.expect(!halvesSupported(halves));
+        desc[1].halves = halves;
+        try std.testing.expect(!descriptorsHalvesSupported(&desc));
+    }
     try std.testing.expectEqual(@as(usize, 525412), @offsetOf(Plan, "bucket_tiles"));
     try std.testing.expectEqual(ind_off + 11 * 16, bucketIndOffset(1, 5));
     try std.testing.expectEqual(ind_off + 18 * 16, rotIndOffset(0));
@@ -600,18 +588,11 @@ test "the greedy 64/32/16 plan fits the tile and x_rot capacities" {
 test "the MoE tensor path takes the served shapes and refuses what the plan cannot hold" {
     const base = Call{ .scratch = .{ .act_bytes = 0, .eout_bytes = 0 }, .rows = 16, .experts = 384, .picks = 6, .hidden = 5120, .width = 2304, .limit = 10.0 };
     try std.testing.expect(supports(base));
-    var c = base;
-    c.rows = 15;
-    try std.testing.expect(!supports(c));
-    c = base;
-    c.experts = 513;
-    try std.testing.expect(!supports(c));
-    c = base;
-    c.picks = 9;
-    try std.testing.expect(!supports(c));
-    c = base;
-    c.width = 100;
-    try std.testing.expect(!supports(c));
+    inline for (.{ "rows", "experts", "picks", "width" }, .{ 15, 513, 9, 100 }) |field, value| {
+        var c = base;
+        @field(c, field) = value;
+        try std.testing.expect(!supports(c));
+    }
     try std.testing.expect(x_rot_bytes == 1264 * 32 * 5120 * 2);
     try std.testing.expectEqual(@as(u32, 64), chooseTileM(24576, 384));
     try std.testing.expectEqual(@as(u32, 32), chooseTileM(12288, 384));
