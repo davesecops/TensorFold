@@ -1,4 +1,4 @@
-//! The opt-in Metal 4 tensor-unit EXL3 prefill: the rotated prepass, its twenty dense kernels, the MoE's twenty-eight.
+//! EXL3 prefill launches for Metal 4 tensor units and the Apple9 SGMM wide tile.
 const std = @import("std");
 const M = @import("limits.zig").MetalLaunch;
 
@@ -14,6 +14,7 @@ fn dense_mhalf(comptime name: []const u8) M {
 }
 
 pub const records = [_]M{
+    .{ .name = "dsv41 exl3 sgmm moe tf_exl3_to_moe_h5_bm64m", .threads = 128, .tg_memory = 16384, .reserved = 128 },
     .{ .name = base ++ "tf_exl3_to_rot_in", .threads = 128, .tg_memory = 0, .reserved = 128, .offline = false },
     dense("tf_exl3_to_dense_h4_bm16", 16),
     dense("tf_exl3_to_dense_h4_bm32", 32),

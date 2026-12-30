@@ -11,7 +11,7 @@ using namespace metal;
 
 #ifdef TF_EXL3_SGMM_MOE
 template <int BM, uint MGROUPS>
-inline void tf_exl3_to_moe_epilogue_groups_sgmm(thread simdgroup_float8x8 (&acc_sg)[uint(BM) / 8u][8],
+__attribute__((always_inline)) inline void tf_exl3_to_moe_epilogue_groups_sgmm(thread simdgroup_float8x8 (&acc_sg)[uint(BM) / 8u][8],
                                                 threadgroup float* red, const device TfExl3Expert& d,
                                                 device bfloat* y, uint y_stride, uint n_base,
                                                 const TfExl3ToMoeTile tile, const device uint* order,
@@ -126,6 +126,11 @@ inline void tf_exl3_to_moe_mhalf_impl(const device TfExl3Expert* descriptors, co
   const bool is_mcg = d.codebook == 1u;
 #ifdef TF_EXL3_SGMM_MOE
   (void)TwoSum;
+  // BM64 keeps its ascending K chain and transposes through the same 32-row scratch twice. BM16 is split-K.
+  if (H == 5u && BM == 32 && fast && is_mcg) {
+    tf_exl3_to_moe_a9_reg_gemm<5u, 64u, 32u, true>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
+    return;
+  }
   if (BM == 16 && fast) {
     if (is_mcg) tf_exl3_to_moe_a9_reg_gemm<H, 2u * uint(BM), uint(BM), true>(d, tile, order, x_rot, y, a, red, sg, lane, bn);
     else tf_exl3_to_moe_a9_reg_gemm<H, 2u * uint(BM), uint(BM), false>(d, tile, order, x_rot, y, a, red, sg, lane, bn);

@@ -187,6 +187,11 @@ pub fn launchOf(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch,
         const text = if (std.mem.eql(u8, fun, "tf_exl3_matmul_rows4x8")) sources.core_exl3_small_m else sources.core_exl3_rows;
         return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text };
     }
+    if (std.mem.startsWith(u8, d.name, "dsv41 exl3 sgmm moe ")) {
+        if (!assemble) return @as(Launch, undefined);
+        const text = "#define TF_EXL3_SGMM_MOE 1\n" ++ sources.core_exl3_tensorops_moe;
+        return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text };
+    }
     if (std.mem.startsWith(u8, d.name, "dsv41 exl3 tensorops moe ")) {
         if (!assemble) return @as(Launch, undefined);
         return .{ .decl = d, .function = fun, .here = sources.core_exl3_tensorops_moe, .pre_m5 = "" };

@@ -110,10 +110,9 @@ inline void tf_attn_update(thread TfAcc& s, uint hh, float sc, thread const floa
 }
 
 // One lane's partial dot of a key with q: its 16 FMAs in dim order.
-inline float tf_attn_dot(thread const float* q, TfKey k) {
-  float x[16];
-  tf_attn_x16(k, x);
+inline float tf_attn_dot(thread const float* q, thread const float* x) {
   float v = 0.0f;
+#pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i) v = tf_attn_step(v, q[i], x[i]);
   return v;
 }
@@ -258,7 +257,11 @@ inline void tf_attn_join(thread TfAccN<HS>& t, uint hh, float mc, float lc, thre
   const float l1 = t.l[hh] * a;
   const float l2 = lc * b;
   t.l[hh] = l1 + l2;
-  for (uint i = 0; i < 16; ++i) {
+  // Static indexing lets AIR scalarize both prompt states. Keep decode's loop unchanged.
+  if (HS == TF_ATTN_PH) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) t.acc[hh][i] = t.acc[hh][i] * a + ac[i] * b;
+  } else for (uint i = 0; i < 16; ++i) {
     const float x1 = t.acc[hh][i] * a;
     const float x2 = ac[i] * b;
     t.acc[hh][i] = x1 + x2;
@@ -333,15 +336,17 @@ inline void tf_attn_store_out(thread TfAccN<HS>& s, uint hh, float sink, const d
 
 // Sink, normalisation, the inverse RoPE of the last 64 dims and the store of a head's row.
 template <typename T, uint HS>
-inline void tf_attn_store(thread TfAccN<HS>& s, uint hh, float sink, const device float* cs, device T* out, uint lane) {
+__attribute__((always_inline)) inline void tf_attn_store(thread TfAccN<HS>& s, uint hh, float sink, const device float* cs, device T* out, uint lane) {
   const float m = s.m[hh];
   const float top = sink > m ? sink : m;
   const float af = precise::exp(m - top);
   const float e = precise::exp(sink - top);
   const float den = fma(s.l[hh], af, e);
   float x[16];
+#pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i) x[i] = (s.acc[hh][i] * af) / den;
   if (lane >= 28) {
+#pragma clang loop unroll(full)
     for (uint i = 0; i < 16; i += 2) {
       const uint pr = 8 * (lane - 28) + i / 2;
       const float c = cs[pr], sn = cs[32 + pr];
@@ -351,6 +356,7 @@ inline void tf_attn_store(thread TfAccN<HS>& s, uint hh, float sink, const devic
       x[i + 1] = no;
     }
   }
+#pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i) out[16 * lane + i] = T(x[i]);
 }
 
@@ -439,121 +445,79 @@ template <typename T, bool PF>
 
 // A simdgroup's heads share each key's loads; keys come from device memory, a run's indices four at a time.
 
-// One key for PH heads, lane l holding head l % PH's score: a head whose max rose is rescaled, then each head adds it.
-
-// The steps and their order are tf_attn_update's, so each head's sums carry the decode kernel's bits.
-inline void tf_attn_pkey(thread TfAccN<TF_ATTN_PH>& s, thread const float (*q)[16], TfKey k, float scale, uint lane) {
-  float x[16], v[TF_ATTN_PH];
-  tf_attn_x16(k, x);
-  for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
-    v[hh] = 0.0f;
-    for (uint i = 0; i < 16; ++i) v[hh] = tf_attn_step(v[hh], q[hh][i], x[i]);
-  }
-  const float w = tf_attn_reduce2(v[0], v[1], lane) * scale;
+// Keep the query and running state in SSA across key pairs, including the rare single-key tail.
+__attribute__((always_inline)) inline void tf_attn_papply(thread TfAccN<TF_ATTN_PH>& s, float w,
+                                                         thread const float* x, uint lane) {
   if (TF_CTL == 1 && simd_any(w != w)) return;
-  const uint mine = lane % TF_ATTN_PH;
-  float mm = s.m[0];
-  for (uint hh = 1; hh < TF_ATTN_PH; ++hh) mm = mine == hh ? s.m[hh] : mm;
+  float mm = (lane & 1u) ? s.m[1] : s.m[0];
   const bool rise = w > mm;
   if (simd_any(rise)) {
     const float a = precise::exp(mm - w);
+#pragma clang loop unroll(full)
     for (uint hh = 0; hh < TF_ATTN_PH; ++hh)
       if (simd_broadcast(rise ? 1u : 0u, hh) != 0) {
         const float ah = simd_broadcast(a, hh);
         s.l[hh] = s.l[hh] * ah;
+#pragma clang loop unroll(full)
         for (uint i = 0; i < 16; ++i) s.acc[hh][i] = s.acc[hh][i] * ah;
         s.m[hh] = simd_broadcast(w, hh);
       }
     mm = rise ? w : mm;
   }
   const float p = precise::exp(w - mm);
+#pragma clang loop unroll(full)
   for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
     const float ph = simd_broadcast(p, hh);
     s.l[hh] = s.l[hh] + ph;
+#pragma clang loop unroll(full)
     for (uint i = 0; i < 16; ++i) s.acc[hh][i] = fma(ph, x[i], s.acc[hh][i]);
   }
   s.n += 1;
 }
 
-#define TF_ATTN_DOT2_DIM(I, AV, BV)                                                                      \
-  for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {                                                             \
-    va[hh] = tf_attn_step(va[hh], q[hh][I], (AV));                                                       \
-    vb[hh] = tf_attn_step(vb[hh], q[hh][I], (BV));                                                       \
-  }
-#define TF_ATTN_ACC_DIM(I, XV)                                                                          \
-  for (uint hh = 0; hh < TF_ATTN_PH; ++hh) s.acc[hh][I] = fma(ph[hh], (XV), s.acc[hh][I]);
-
-inline void tf_attn_key_apply_k(thread TfAccN<TF_ATTN_PH>& s, float w, TfKey k, uint lane) {
-  if (TF_CTL == 1 && simd_any(w != w)) return;
-  const uint mine = lane % TF_ATTN_PH;
-  float mm = s.m[0];
-  for (uint hh = 1; hh < TF_ATTN_PH; ++hh) mm = mine == hh ? s.m[hh] : mm;
-  const bool rise = w > mm;
-  if (simd_any(rise)) {
-    const float a = precise::exp(mm - w);
-    for (uint hh = 0; hh < TF_ATTN_PH; ++hh)
-      if (simd_broadcast(rise ? 1u : 0u, hh) != 0) {
-        const float ah = simd_broadcast(a, hh);
-        s.l[hh] = s.l[hh] * ah;
-        for (uint i = 0; i < 16; ++i) s.acc[hh][i] = s.acc[hh][i] * ah;
-        s.m[hh] = simd_broadcast(w, hh);
-      }
-    mm = rise ? w : mm;
-  }
-  const float p = precise::exp(w - mm);
-  float ph[TF_ATTN_PH];
-  for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
-    ph[hh] = simd_broadcast(p, hh);
-    s.l[hh] = s.l[hh] + ph[hh];
-  }
-    { const float xv = tf_attn_lo(k.a[0]); TF_ATTN_ACC_DIM(0, xv); }
-    { const float xv = tf_attn_hi(k.a[0]); TF_ATTN_ACC_DIM(1, xv); }
-    { const float xv = tf_attn_lo(k.a[1]); TF_ATTN_ACC_DIM(2, xv); }
-    { const float xv = tf_attn_hi(k.a[1]); TF_ATTN_ACC_DIM(3, xv); }
-    { const float xv = tf_attn_lo(k.a[2]); TF_ATTN_ACC_DIM(4, xv); }
-    { const float xv = tf_attn_hi(k.a[2]); TF_ATTN_ACC_DIM(5, xv); }
-    { const float xv = tf_attn_lo(k.a[3]); TF_ATTN_ACC_DIM(6, xv); }
-    { const float xv = tf_attn_hi(k.a[3]); TF_ATTN_ACC_DIM(7, xv); }
-    { const float xv = tf_attn_lo(k.b[0]); TF_ATTN_ACC_DIM(8, xv); }
-    { const float xv = tf_attn_hi(k.b[0]); TF_ATTN_ACC_DIM(9, xv); }
-    { const float xv = tf_attn_lo(k.b[1]); TF_ATTN_ACC_DIM(10, xv); }
-    { const float xv = tf_attn_hi(k.b[1]); TF_ATTN_ACC_DIM(11, xv); }
-    { const float xv = tf_attn_lo(k.b[2]); TF_ATTN_ACC_DIM(12, xv); }
-    { const float xv = tf_attn_hi(k.b[2]); TF_ATTN_ACC_DIM(13, xv); }
-    { const float xv = tf_attn_lo(k.b[3]); TF_ATTN_ACC_DIM(14, xv); }
-    { const float xv = tf_attn_hi(k.b[3]); TF_ATTN_ACC_DIM(15, xv); }
-  s.n += 1;
+__attribute__((always_inline)) inline void tf_attn_pkey(thread TfAccN<TF_ATTN_PH>& s, thread const float (*q)[16],
+                                                       TfKey k, float scale, uint lane) {
+  float x[16];
+  tf_attn_x16(k, x);
+  const float w = tf_attn_reduce2(tf_attn_dot(q[0], x), tf_attn_dot(q[1], x), lane) * scale;
+  tf_attn_papply(s, w, x, lane);
 }
 
-inline void tf_attn_pkey2(thread TfAccN<TF_ATTN_PH>& s, thread const float (*q)[16], TfKey ka, TfKey kb, float scale, uint lane) {
-  float va[TF_ATTN_PH], vb[TF_ATTN_PH];
-  for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
-    va[hh] = 0.0f;
-    vb[hh] = 0.0f;
+// Share one SIMD exponential across both heads and keys only when neither maximum moves.
+__attribute__((always_inline)) inline void tf_attn_pkey2(thread TfAccN<TF_ATTN_PH>& s, thread const float (*q)[16],
+                                                        TfKey ka, TfKey kb, float scale, uint lane) {
+  float xa[16], xb[16];
+  tf_attn_x16(ka, xa);
+  tf_attn_x16(kb, xb);
+  float va[TF_ATTN_PH] = {}, vb[TF_ATTN_PH] = {};
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; ++i) {
+#pragma clang loop unroll(full)
+    for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
+      va[hh] = tf_attn_step(va[hh], q[hh][i], xa[i]);
+      vb[hh] = tf_attn_step(vb[hh], q[hh][i], xb[i]);
+    }
   }
-  { const float av = tf_attn_lo(ka.a[0]), bv = tf_attn_lo(kb.a[0]); TF_ATTN_DOT2_DIM(0, av, bv); }
-  { const float av = tf_attn_hi(ka.a[0]), bv = tf_attn_hi(kb.a[0]); TF_ATTN_DOT2_DIM(1, av, bv); }
-  { const float av = tf_attn_lo(ka.a[1]), bv = tf_attn_lo(kb.a[1]); TF_ATTN_DOT2_DIM(2, av, bv); }
-  { const float av = tf_attn_hi(ka.a[1]), bv = tf_attn_hi(kb.a[1]); TF_ATTN_DOT2_DIM(3, av, bv); }
-  { const float av = tf_attn_lo(ka.a[2]), bv = tf_attn_lo(kb.a[2]); TF_ATTN_DOT2_DIM(4, av, bv); }
-  { const float av = tf_attn_hi(ka.a[2]), bv = tf_attn_hi(kb.a[2]); TF_ATTN_DOT2_DIM(5, av, bv); }
-  { const float av = tf_attn_lo(ka.a[3]), bv = tf_attn_lo(kb.a[3]); TF_ATTN_DOT2_DIM(6, av, bv); }
-  { const float av = tf_attn_hi(ka.a[3]), bv = tf_attn_hi(kb.a[3]); TF_ATTN_DOT2_DIM(7, av, bv); }
-  { const float av = tf_attn_lo(ka.b[0]), bv = tf_attn_lo(kb.b[0]); TF_ATTN_DOT2_DIM(8, av, bv); }
-  { const float av = tf_attn_hi(ka.b[0]), bv = tf_attn_hi(kb.b[0]); TF_ATTN_DOT2_DIM(9, av, bv); }
-  { const float av = tf_attn_lo(ka.b[1]), bv = tf_attn_lo(kb.b[1]); TF_ATTN_DOT2_DIM(10, av, bv); }
-  { const float av = tf_attn_hi(ka.b[1]), bv = tf_attn_hi(kb.b[1]); TF_ATTN_DOT2_DIM(11, av, bv); }
-  { const float av = tf_attn_lo(ka.b[2]), bv = tf_attn_lo(kb.b[2]); TF_ATTN_DOT2_DIM(12, av, bv); }
-  { const float av = tf_attn_hi(ka.b[2]), bv = tf_attn_hi(kb.b[2]); TF_ATTN_DOT2_DIM(13, av, bv); }
-  { const float av = tf_attn_lo(ka.b[3]), bv = tf_attn_lo(kb.b[3]); TF_ATTN_DOT2_DIM(14, av, bv); }
-  { const float av = tf_attn_hi(ka.b[3]), bv = tf_attn_hi(kb.b[3]); TF_ATTN_DOT2_DIM(15, av, bv); }
   const float wa = tf_attn_reduce2(va[0], va[1], lane) * scale;
   const float wb = tf_attn_reduce2(vb[0], vb[1], lane) * scale;
-  tf_attn_key_apply_k(s, wa, ka, lane);
-  tf_attn_key_apply_k(s, wb, kb, lane);
+  const float m = (lane & 1u) ? s.m[1] : s.m[0];
+  if (simd_all(wa <= m && wb <= m)) {
+    // Even/odd lanes hold heads 0/1. Within each quad lanes 2/3 handle the second key.
+    const float p = precise::exp(((lane & 2u) ? wb : wa) - m);
+#pragma clang loop unroll(full)
+    for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
+      const float pa = simd_broadcast(p, hh);
+      const float pb = simd_broadcast(p, hh + 2u);
+      s.l[hh] = (s.l[hh] + pa) + pb;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 16; ++i) s.acc[hh][i] = fma(pb, xb[i], fma(pa, xa[i], s.acc[hh][i]));
+    }
+    s.n += 2;
+    return;
+  }
+  tf_attn_papply(s, wa, xa, lane);
+  tf_attn_papply(s, wb, xb, lane);
 }
-#undef TF_ATTN_DOT2_DIM
-#undef TF_ATTN_ACC_DIM
 
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(32 * TF_ATTN_RR * TF_ATTN_HG)]] void tf_dsv41_attn_pre(
@@ -565,6 +529,7 @@ template <typename T>
   const TfAttnMeta m = M[r];
   const float scale = (TF_CTL == 5 && ra == 1) ? a.scale * 1.0000001f : a.scale;
   float q[TF_ATTN_PH][16];
+#pragma clang loop unroll(full)
   for (uint hh = 0; hh < TF_ATTN_PH; ++hh) {
     const ulong at = (ulong(r) * a.heads + h0 + hh) * (TF_ATTN_D / 8) + 2 * lane;
     tf_attn_x16(TfKey{Q[at], Q[at + 1]}, q[hh]);
@@ -604,6 +569,7 @@ template <typename T>
       }
     }
     if (c.n == 0) continue;
+#pragma clang loop unroll(full)
     for (uint hh = 0; hh < TF_ATTN_PH; ++hh) tf_attn_join(s, hh, c.m[hh], c.l[hh], c.acc[hh]);
   }
   #pragma unroll

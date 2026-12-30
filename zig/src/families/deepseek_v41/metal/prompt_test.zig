@@ -48,3 +48,7 @@ test "a saved chunk is let go exactly once, on the wait, the clear, the restart 
     try std.testing.expect(!pr.held[0].isChunk(.{ .tail = @ptrFromInt(0x2000), .a = 0, .n = 8 }));
     try std.testing.expect(!pr.held[0].isChunk(.{ .tail = @ptrFromInt(0x1000), .a = 8, .n = 8 }));
 }
+
+test {
+    _ = @import("prompt_attention_test.zig");
+}

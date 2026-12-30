@@ -272,7 +272,7 @@ pub const Suite = struct {
             const name = if (out == .f32) "tf_base_dsv41_attn_pre_f32" else "tf_base_dsv41_attn_pre_bf16";
             const original = try rig_.pipeline(s.device, text, name);
             defer original.deinit();
-            for ([_]usize{ 2, 4, 8, 64 }) |heads| for ([_]usize{ 0, 37, 512 }) |keys| {
+            for ([_]usize{ 2, 4, 8, 64 }) |heads| for ([_]usize{ 0, 3, 4, 37, 127, 128, 129, 511, 512 }) |keys| {
                 if (!try p.prepare(sh(3, heads, keys), .random, seed)) return error.Refused;
                 const bytes = p.rig.bytes(rr(p.b.o), p.count() * c.size(spec(p.v, p.name).out));
                 @memset(bytes, 0xff);

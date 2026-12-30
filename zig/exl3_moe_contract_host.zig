@@ -84,3 +84,92 @@ test "MoE contract host: h5 covers all codebooks in every projection role" {
         try std.testing.expect(seen);
     };
 }
+
+test "MoE contract host: SGMM H5 replacement retains an independently launchable staged BM64" {
+    const a = std.testing.allocator;
+    const staged = try projections.stagedSource(a);
+    defer a.free(staged);
+    try std.testing.expect(std.mem.startsWith(u8, staged, "#define TF_EXL3_SGMM_MOE 1\n"));
+    try std.testing.expect(!std.mem.eql(u8, staged, projections.sgmm_source));
+    const s = projections.spec(.{ .role = .gate, .bm32 = true, .sgmm64 = true }, "probe");
+    try std.testing.expectEqual(64, s.tiles[0].size);
+    try std.testing.expectEqual(49, s.served[0].rows);
+    try std.testing.expect(s.replaces != null);
+}
+
+// Rebuild the four 8x8 fragments for comparison with the scalar bit walk in format.unpack.
+fn registerTile(q: *const [20]u32, tile: *[16][16]f16) void {
+    for (0..32) |lane| {
+        const li = (lane & 17) | ((lane & 6) << 1) | ((lane & 8) >> 2);
+        const start = (li * 20 + 626) % 640;
+        const word = start / 32;
+        const bit: u5 = @intCast(start % 32);
+        const next = q[(word + 1) % 20];
+        const c0 = (q[word] << bit) | (if (bit == 0) 0 else next >> (0 -% bit));
+        const c1 = next << bit;
+        const fm = (lane / 4 & 4) + (lane / 2 & 3);
+        const col_pair = (lane / 4 & 2) * 2 + (lane & 1) * 2;
+        for (0..8) |j| {
+            const off = (5 * j + (j & 1)) / 2;
+            const state: u16 = @truncate(if (off <= 16) c0 >> @intCast(16 - off) else (c0 << @intCast(off - 16)) | (c1 >> @intCast(48 - off)));
+            const pair: [2]f16 = @bitCast(((@as(u32, state) *% 0xcbac1fed) & 0x8fff8fff) ^ 0x3b603b60);
+            tile[fm + 8 * (j / 4)][col_pair + 8 * (j / 2 % 2) + j % 2] = pair[0] + pair[1];
+        }
+    }
+}
+
+test "MoE contract host: H5 MCG register fragments match scalar unpack for every stream bit" {
+    var prng = std.Random.DefaultPrng.init(172);
+    var q: [20]u32 = undefined;
+    for (0..672) |i| {
+        if (i < 640) {
+            @memset(&q, 0);
+            q[i / 32] = @as(u32, 1) << @intCast(i % 32);
+        } else prng.random().bytes(std.mem.asBytes(&q));
+        var want: [256]f16 = undefined;
+        var tile: [16][16]f16 = undefined;
+        exl3_projection.format.unpack(.{ .halves = 5 }, .mcg, std.mem.bytesAsSlice(i16, std.mem.asBytes(&q)), 1, 1, &want);
+        registerTile(&q, &tile);
+        for (0..16) |n| for (0..16) |k| {
+            try std.testing.expectEqual(@as(u16, @bitCast(want[k * 16 + n])), @as(u16, @bitCast(tile[n][k])));
+        };
+    }
+}
+
+test "MoE contract host: wide plan threshold and transposed BM64 output cover each live slot once" {
+    const moe = exl3_tensorops_moe;
+    try std.testing.expectEqual(32, moe.chooseTileM(2048 * 6, 384));
+    try std.testing.expectEqual(64, moe.chooseTileM(2049 * 6, 384));
+    try std.testing.expectEqual(64, moe.chooseTileM(4096 * 6, 384));
+    try std.testing.expectEqual(16, moe.chooseTileM(248 * 6, 384));
+    // Scatter absolute source coordinates in a non-identity order with a nonzero tile and slot offset.
+    const untouched = std.math.maxInt(u32);
+    for (49..65) |live| {
+        var got: [66][128]u32 = @splat(@splat(untouched));
+        for (0..2) |pass| {
+            var red: [32][128]u32 = undefined;
+            for (0..4) |sg| for (0..4) |rm| for (0..4) |cn| {
+                for (0..8) |i| for (0..8) |j| {
+                    const col = sg * 32 + cn * 8 + i;
+                    const row = (pass * 4 + rm) * 8 + j;
+                    red[rm * 8 + j][col] = @intCast((48 + row) * 128 + col);
+                };
+            };
+            for (0..4) |sg| for (0..8) |ri| {
+                const r = sg + ri * 4;
+                const row = pass * 32 + r;
+                if (row >= live) continue;
+                const slot = 1 + row * 13 % 64;
+                for (0..32) |lane| for (0..4) |q| {
+                    const n = lane + q * 32;
+                    try std.testing.expectEqual(untouched, got[slot][n]);
+                    got[slot][n] = red[r][n];
+                };
+            };
+        }
+        for (got, 0..) |row, slot| for (row, 0..) |value, col| {
+            const src = if (slot == 0 or slot == 65) 64 else (slot - 1) * 5 % 64;
+            try std.testing.expectEqual(if (src < live) (src + 48) * 128 + col else untouched, value);
+        };
+    }
+}
