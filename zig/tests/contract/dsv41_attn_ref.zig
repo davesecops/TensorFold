@@ -41,9 +41,13 @@ pub const Attn = struct {
         const rows = shape.rows;
         const heads = shape.n / D;
         const meta = try a.alloc(attn.Meta, rows);
+        errdefer a.free(meta);
         const idx = try a.alloc(i32, rows * attn.max_selected);
+        errdefer a.free(idx);
         const q = try a.alloc(u16, rows * heads * D);
+        errdefer a.free(q);
         const comp = try a.alloc(u16, o.comp_rows * D);
+        errdefer a.free(comp);
         const sink = try a.alloc(f32, heads);
         // The window buffer and RoPE table are sized once the positions are drawn.
         return .{ .a = a, .o = o, .rows = rows, .heads = heads, .ncomp = shape.k, .q = q, .win = &.{}, .comp = comp, .idx = idx, .meta = meta, .sink = sink, .cs = &.{}, .qf = &.{}, .winf = &.{}, .compf = &.{} };
@@ -302,3 +306,49 @@ pub const Attn = struct {
         }
     }
 };
+
+/// The projection owns the inputs only after upload succeeds. The rig can be retried after any partial upload.
+pub fn prepare(p: anytype, shape: c.Shape, opts: Opts, mode: rows_.Fill, seed: u64) !void {
+    var f = try Attn.init(p.a, shape, opts);
+    errdefer f.deinit();
+    try f.fill(mode, seed);
+    errdefer p.rig.reset();
+    try p.upload(&f);
+    p.f = f;
+}
+
+fn exerciseRetry(a: std.mem.Allocator) !void {
+    const Probe = struct {
+        a: std.mem.Allocator,
+        rig: struct {
+            slots: usize = 0,
+
+            pub fn reset(r: *@This()) void {
+                r.slots = 0;
+            }
+        } = .{},
+        f: ?Attn = null,
+        fail: bool = true,
+
+        pub fn upload(p: *@This(), f: *const Attn) !void {
+            try std.testing.expectEqual(@as(usize, 3 * 2 * D), f.qf.len);
+            p.rig.slots += 1;
+            if (p.fail) return error.UploadFailed;
+        }
+    };
+    var p: Probe = .{ .a = a };
+    const shape: c.Shape = .{ .rows = 3, .n = 2 * D, .k = 129 };
+    const opts: Opts = .{ .layout = .prompt, .comp_rows = 16 };
+    prepare(&p, shape, opts, .random, 3) catch |err| {
+        if (err != error.UploadFailed) return err;
+    };
+    try std.testing.expect(p.f == null and p.rig.slots == 0);
+    p.fail = false;
+    try prepare(&p, shape, opts, .random, 3);
+    defer p.f.?.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p.rig.slots);
+}
+
+test "CSA2 contract host: partial input allocation and failed upload unwind before a clean retry" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseRetry, .{});
+}

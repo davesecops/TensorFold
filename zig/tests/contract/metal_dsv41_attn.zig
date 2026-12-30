@@ -109,11 +109,10 @@ pub const Proj = struct {
         if (p.v.mode == .two_sg and (shape.k > attn.short_keys or shape.rows > attn.prefetch_rows)) return false;
         if (p.v.layout == .prompt) attn.checkPromptHeads(@intCast(shape.n / D)) catch return false;
         attn.check(.{ .rows = @intCast(shape.rows), .heads = @intCast(shape.n / D), .out = p.v.out }) catch return false;
-        var f = ref.Attn.init(p.a, shape, .{ .layout = p.v.layout }) catch return false;
-        errdefer f.deinit();
-        try f.fill(fill, seed);
-        p.f = f;
-        try p.upload(&f);
+        ref.prepare(p, shape, .{ .layout = p.v.layout }, fill, seed) catch |err| switch (err) {
+            error.BadAttnShape => return false,
+            else => return err,
+        };
         return true;
     }
 
@@ -220,6 +219,9 @@ pub const Suite = struct {
     pub fn create(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, kernels: *std.ArrayList(g.Kernel), only: ?[]const u8) !*Suite {
         const s = try a.create(Suite);
         s.* = .{ .a = a, .device = device, .queue = queue, .only = only };
+        errdefer s.destroy();
+        const start = kernels.items.len;
+        errdefer kernels.shrinkRetainingCapacity(start);
         for (list) |entry| {
             if (only) |text| if (std.mem.indexOf(u8, entry.name, text) == null) continue;
             const p = try a.create(Proj);
@@ -286,9 +288,10 @@ pub const Suite = struct {
                     defer slot.* = fixed;
                     try p.run();
                 }
-                const equal = std.mem.eql(u8, bytes, want);
+                const decode = try p.replaced();
+                const equal = std.mem.eql(u8, bytes, want) and std.mem.eql(u8, decode, want);
                 if (!equal) t.failed += 1;
-                std.debug.print("{s} {s} {s}: {d} heads, {d} selected, {d} output bytes against the original kernel\n", .{ if (equal) "PASS" else "FAIL", queue_name, @tagName(out), heads, keys, bytes.len });
+                std.debug.print("{s} {s} {s}: {d} heads, {d} selected, {d} output bytes against serial prompt and decode\n", .{ if (equal) "PASS" else "FAIL", queue_name, @tagName(out), heads, keys, bytes.len });
             };
         }
     }
@@ -395,11 +398,7 @@ pub const Suite = struct {
         for ([_]usize{ 1, 4, 16, 32, 8192 }) |rows| {
             var p = try Proj.init(s.a, s.device, s.queue, .{ .out = .bf16, .layout = if (rows == 8192) .prompt else .decode }, "timing");
             defer p.deinit();
-            var f = try ref.Attn.init(s.a, sh(rows, 64, 512), .{ .layout = p.v.layout, .comp_rows = 65536, .timing = true });
-            errdefer f.deinit();
-            try f.fill(.random, 7);
-            p.f = f;
-            try p.upload(&f);
+            try ref.prepare(&p, sh(rows, 64, 512), .{ .layout = p.v.layout, .comp_rows = 65536, .timing = true }, .random, 7);
             const reps: usize = if (rows == 8192) 1 else 32;
             var best: f64 = std.math.inf(f64);
             for (0..7) |_| {
@@ -421,11 +420,7 @@ pub const Suite = struct {
         }) |case| for ([_]usize{ 1, 4, 16, 32 }) |rows| {
             var p = try Proj.init(s.a, s.device, s.queue, .{ .out = .bf16, .layout = .decode, .mode = case.mode }, "timing");
             defer p.deinit();
-            var f = try ref.Attn.init(s.a, sh(rows, 64, case.k), .{ .layout = .decode, .comp_rows = 4096, .timing = true });
-            errdefer f.deinit();
-            try f.fill(.random, 7);
-            p.f = f;
-            try p.upload(&f);
+            try ref.prepare(&p, sh(rows, 64, case.k), .{ .layout = .decode, .comp_rows = 4096, .timing = true }, .random, 7);
             var best: f64 = std.math.inf(f64);
             for (0..7) |_| {
                 const t0 = std.Io.Clock.awake.now(io);

@@ -104,11 +104,10 @@ pub const Proj = struct {
         p.drop();
         if (shape.rows == 0 or shape.n == 0 or shape.n % D != 0) return false;
         sgmm.check(.{ .rows = @intCast(shape.rows), .heads = @intCast(shape.n / D), .out = p.v.out }) catch return false;
-        var f = ref.Attn.init(p.a, shape, .{ .layout = p.v.layout }) catch return false;
-        errdefer f.deinit();
-        try f.fill(fill, seed);
-        p.f = f;
-        try p.upload(&f);
+        ref.prepare(p, shape, .{ .layout = p.v.layout }, fill, seed) catch |err| switch (err) {
+            error.BadAttnShape => return false,
+            else => return err,
+        };
         return true;
     }
 
@@ -214,6 +213,9 @@ pub const Suite = struct {
     pub fn create(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, kernels: *std.ArrayList(g.Kernel), only: ?[]const u8) !*Suite {
         const s = try a.create(Suite);
         s.* = .{ .a = a, .device = device, .queue = queue, .only = only };
+        errdefer s.destroy();
+        const start = kernels.items.len;
+        errdefer kernels.shrinkRetainingCapacity(start);
         for (list) |entry| {
             if (only) |text| if (std.mem.indexOf(u8, entry.name, text) == null) continue;
             const p = try a.create(Proj);
@@ -252,13 +254,12 @@ pub const Suite = struct {
 
         var fs: [3]ref.Attn = undefined;
         var made: usize = 0;
-        errdefer for (fs[0..made]) |*f| f.deinit();
+        defer for (fs[0..made]) |*f| f.deinit();
         for (rows_per, 0..) |nr, i| {
             fs[i] = try ref.Attn.init(s.a, sh(nr, heads, if (i == 1) 0 else 192), .{ .layout = .decode, .comp_rows = 512 });
             made += 1;
             try fs[i].fill(.random, seed + 100 + i);
         }
-        defer for (&fs) |*f| f.deinit();
 
         const q_all = try s.a.alloc(u16, total_rows * heads * D);
         defer s.a.free(q_all);
@@ -474,11 +475,7 @@ pub const Suite = struct {
         }) |case| {
             var p = try Proj.init(s.a, s.device, s.queue, .{ .out = .bf16, .layout = case.layout, .split = case.split }, "timing");
             defer p.deinit();
-            var f = try ref.Attn.init(s.a, sh(case.rows, 64, 512), .{ .layout = case.layout, .comp_rows = 65536, .timing = true });
-            errdefer f.deinit();
-            try f.fill(.random, 7);
-            p.f = f;
-            try p.upload(&f);
+            try ref.prepare(&p, sh(case.rows, 64, 512), .{ .layout = case.layout, .comp_rows = 65536, .timing = true }, .random, 7);
             var best: f64 = std.math.inf(f64);
             for (0..7) |_| {
                 const t0 = std.Io.Clock.awake.now(io);

@@ -1,4 +1,4 @@
-//! Each grouped projection role: independent float64 sums, replacement bits, and controls for both tile heights.
+//! Each grouped projection role: independent float64 sums, replacement bits, and controls for each tile height.
 const std = @import("std");
 const mtl = @import("metal");
 const tf = @import("tensorfold");
@@ -14,32 +14,32 @@ const moe = tf.exl3_tensorops_moe;
 const base = "dsv41 exl3 tensorops moe projection ";
 const Control = enum { none, nonfinite, guard, h5, tail, sums };
 
-pub const Variant = struct { halves: u16 = 5, role: cases.Kind, bm32: bool, sgmm64: bool = false, unaligned: bool = false, ctl: Control = .none };
+pub const Tile = enum { bm16, bm32, sgmm64 };
+pub const Variant = struct { halves: u16 = 5, role: cases.Kind, tile: Tile, unaligned: bool = false, ctl: Control = .none };
 
 const sgmm_tiles = [_]c.Shape{
-    cases.sh(49, 128, 5120), cases.sh(63, 256, 2304), cases.sh(64, 128, 512),
-    cases.sh(65, 256, 256),  cases.sh(113, 256, 256), cases.sh(128, 256, 256),
+    cases.sh(49, 128, 5120), cases.sh(63, 5120, 2304), cases.sh(64, 2304, 5120),
+    cases.sh(65, 256, 256),  cases.sh(113, 256, 256),  cases.sh(128, 256, 256),
 };
-pub const sgmm_source = "#define TF_EXL3_SGMM_MOE 1\n" ++ sources.core_exl3_tensorops_moe;
+const sgmm_source = sources.core_exl3_sgmm_moe;
 
 /// Run the original BM64 K loop on the same descriptors, rotated rows and tile plan.
 pub fn stagedSource(a: std.mem.Allocator) ![]u8 {
     const guard = "if (H == 5u && BM == 32 && fast && is_mcg)";
-    if (std.mem.count(u8, sgmm_source, guard) != 1) return error.ControlNotPlanted;
-    return std.mem.replaceOwned(u8, a, sgmm_source, guard, "if (false)");
+    return edit(a, sgmm_source, guard, "if (false)");
 }
 
 pub fn spec(v: Variant, name: []const u8) c.Spec {
-    var s = row.spec(.{ .halves = v.halves, .book = .mul1 }, name);
-    if (v.sgmm64) {
+    var s = row.spec(.{ .halves = v.halves, .book = if (v.tile == .sgmm64) .mcg else .mul1 }, name);
+    if (v.tile == .sgmm64) {
         s.served = &sgmm_tiles;
         s.tiles[0] = .{ .size = 64, .min = 49 };
         s.replaces = "staged H5 MCG BM64 SGMM on identical rows";
         s.nan = .{ .stated = "identical non-finite bytes to staged SGMM" };
         return s;
     }
-    s.served = if (v.role == .down) (if (v.bm32) &down32 else &down16) else (if (v.bm32) &up32 else &up16);
-    s.tiles[0] = .{ .size = if (v.bm32) 32 else 8, .min = 1 };
+    s.served = if (v.role == .down) (if (v.tile == .bm32) &down32 else &down16) else (if (v.tile == .bm32) &up32 else &up16);
+    s.tiles[0] = .{ .size = if (v.tile == .bm32) 32 else 8, .min = 1 };
     s.replaces = "tf_exl3_matmul_hoisted on identical h5 projection rows";
     return s;
 }
@@ -49,17 +49,46 @@ const up32 = [_]c.Shape{ cases.sh(17, 256, 512), cases.sh(31, 384, 256), cases.s
 const down16 = [_]c.Shape{ cases.sh(8, 512, 256), cases.sh(15, 256, 384) };
 const down32 = [_]c.Shape{ cases.sh(17, 512, 256), cases.sh(31, 256, 384), cases.sh(33, 512, 256) };
 
-pub fn controlSource(a: std.mem.Allocator, ctl: Control) ![]u8 {
+fn edit(a: std.mem.Allocator, src: []const u8, from: []const u8, to: []const u8) ![]u8 {
+    if (std.mem.count(u8, src, from) != 1) return error.ControlNotPlanted;
+    return std.mem.replaceOwned(u8, a, src, from, to);
+}
+
+// H5 BM32 runs the m_half epilogue. BM16 dispatches the generic split-K kernel.
+pub fn controlSource(a: std.mem.Allocator, tile: Tile, ctl: Control) ![]u8 {
+    const src = sources.core_exl3_tensorops_moe;
+    const round = "\n      for (ushort i = 0u; i < 2u * uint(BM); ++i) cT[i] = float(half(cT[i]));";
+    if (tile == .sgmm64) {
+        const store = "y[ulong(slot) * a.y_stride + n] = Y(out);";
+        return edit(a, sgmm_source, "        " ++ store, "        y[ulong(slot) * a.y_stride + n] = Y(TOTAL_M == 64u && row == 48u ? 17.0f : out);");
+    }
+    if (tile == .bm32) switch (ctl) {
+        .guard, .tail => {
+            const store = "y[ulong(slot) * y_stride + n] = bfloat(out);";
+            const mark = "inline void tf_exl3_to_moe_epilogue_groups(";
+            const start = std.mem.indexOf(u8, src, mark) orelse return error.ControlNotPlanted;
+            const body = if (ctl == .guard)
+                try edit(a, src[start..], store, store ++ "\n        if (slot == 0u && n == 0u) y[-1] = bfloat(0.0f);")
+            else
+                try edit(a, src[start..], "if (row >= tile.tile_rows) continue;", "if (row >= tile.tile_rows || row == 16u) continue;");
+            defer a.free(body);
+            return std.mem.concat(a, u8, &.{ src[0..start], body });
+        },
+        .sums => {
+            const ops = "op.run(sA0k, tB0, cT);\n      op.run(sA1k, tB1, cT);";
+            return edit(a, src, ops, ops ++ round);
+        },
+        else => {},
+    };
     const from, const to = switch (ctl) {
-        .none => return a.dupe(u8, sources.core_exl3_tensorops_moe),
+        .none => return a.dupe(u8, src),
         .nonfinite => .{ "  tf_exl3_to_moe_hadamard(v, lane);", "  for (uint q = 0u; q < 4u; ++q) if (!isfinite(v[q])) v[q] = 0.0f;\n  tf_exl3_to_moe_hadamard(v, lane);" },
         .guard => .{ "\n      y[ulong(slot) * a.y_stride + n] = Y(out);", "\n      y[ulong(slot) * a.y_stride + n] = Y(out);\n      if (slot == 0u && n == 0u) y[-1] = Y(0.0f);" },
-        .sums => .{ "op.run(sA, tB, cT);", "op.run(sA, tB, cT);\n      for (ushort i = 0u; i < 2u * uint(BM); ++i) cT[i] = float(half(cT[i]));" },
+        .sums => .{ "op.run(sA, tB, cT);", "op.run(sA, tB, cT);" ++ round },
         .h5 => .{ "(5u * M + 4u + (M & 1u))", "(4u * M + 4u + (M & 1u))" },
-        .tail => .{ "if (r >= tile.tile_rows) continue;", "if (r >= tile.tile_rows || r == 16u) continue;" },
+        .tail => return error.UnsupportedTile,
     };
-    if (std.mem.count(u8, sources.core_exl3_tensorops_moe, from) != 1) return error.ControlNotPlanted;
-    return std.mem.replaceOwned(u8, a, sources.core_exl3_tensorops_moe, from, to);
+    return edit(a, src, from, to);
 }
 
 pub const Proj = struct {
@@ -75,16 +104,21 @@ pub const Proj = struct {
     pub fn init(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, v: Variant, name: []const u8) !Proj {
         const p = try a.create(row.Proj);
         errdefer a.destroy(p);
-        p.* = try row.Proj.init(a, device, queue, .{ .halves = v.halves, .book = if (v.sgmm64) .mcg else .mul1 }, name);
+        p.* = try row.Proj.init(a, device, queue, .{ .halves = v.halves, .book = if (v.tile == .sgmm64) .mcg else .mul1 }, name);
         errdefer p.deinit();
-        if (v.sgmm64) {
+        if (v.tile == .sgmm64) {
             const src = try stagedSource(a);
             defer a.free(src);
             var staged = try moe.Pipelines.loadSource(device, src);
             errdefer staged.deinit();
-            return .{ .inner = p, .rig = &p.rig, .v = v, .name = name, .pipes = try moe.Pipelines.loadSgmm(device), .staged = staged };
+            const pipes = if (v.ctl == .none) try moe.Pipelines.loadSgmm(device) else blk: {
+                const planted = try controlSource(a, v.tile, v.ctl);
+                defer a.free(planted);
+                break :blk try moe.Pipelines.loadSource(device, planted);
+            };
+            return .{ .inner = p, .rig = &p.rig, .v = v, .name = name, .pipes = pipes, .staged = staged };
         }
-        const src = try controlSource(a, v.ctl);
+        const src = try controlSource(a, v.tile, v.ctl);
         defer a.free(src);
         return .{ .inner = p, .rig = &p.rig, .v = v, .name = name, .pipes = try moe.Pipelines.loadSource(device, src) };
     }
@@ -99,7 +133,7 @@ pub const Proj = struct {
 
     pub fn prepare(p: *Proj, requested: c.Shape, fill: g.Fill, seed: u64) !bool {
         var shape = requested;
-        if (p.v.sgmm64) shape.rows = @max(49, shape.rows) else if (p.v.bm32) shape.rows = @max(17, shape.rows) else if (shape.rows >= 16) return false;
+        if (p.v.tile == .sgmm64) shape.rows = @max(49, shape.rows) else if (p.v.tile == .bm32) shape.rows = @max(17, shape.rows) else if (shape.rows >= 16) return false;
         if (!try p.inner.prepare(shape, fill, seed)) return false;
         if (p.v.unaligned) {
             const bytes = std.mem.sliceAsBytes(p.inner.words);
@@ -133,7 +167,7 @@ pub const Proj = struct {
     }
 
     pub fn run(p: *Proj) !void {
-        if (p.v.sgmm64) return p.runWide(&p.pipes, p.inner.y);
+        if (p.v.tile == .sgmm64) return p.runWide(&p.pipes, p.inner.y);
         const s = p.inner.shape;
         const pass = p.rig.begin();
         ex.useMatrix(pass.e, p.inner.m);
@@ -162,7 +196,7 @@ pub const Proj = struct {
     }
 
     pub fn check(p: *Proj, at: g.Gate) !?[]const u8 {
-        if (p.v.sgmm64) {
+        if (p.v.tile == .sgmm64) {
             const got = try p.rig.outputBytes();
             if (!std.mem.eql(u8, got, try p.replaced())) return "non-finite bytes differ from staged BM64";
             for (0..p.count()) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
@@ -192,19 +226,21 @@ pub const Suite = struct {
         const s = try a.create(Suite);
         s.* = .{ .a = a };
         errdefer s.destroy();
-        try s.add(device, queue, kernels, only, .{ .role = .gate, .bm32 = true, .sgmm64 = true }, "dsv41 exl3 sgmm moe tf_exl3_to_moe_h5_bm64m");
+        const wide = "dsv41 exl3 sgmm moe tf_exl3_to_moe_h5_bm64m";
+        try s.add(device, queue, kernels, only, .{ .role = .gate, .tile = .sgmm64 }, wide);
+        try s.add(device, queue, kernels, only, .{ .role = .gate, .tile = .sgmm64, .ctl = .tail }, wide ++ " control: row 48");
         inline for (.{ false, true }) |bm32| inline for (.{ cases.Kind.gate, .up, .down }) |role| inline for (.{ false, true }) |unaligned| {
             const name = base ++ @tagName(role) ++ (if (bm32) " BM32" else " BM16") ++ (if (unaligned) " two-byte aligned" else " aligned");
-            try s.add(device, queue, kernels, only, .{ .role = role, .bm32 = bm32, .unaligned = unaligned }, name);
+            try s.add(device, queue, kernels, only, .{ .role = role, .tile = if (bm32) .bm32 else .bm16, .unaligned = unaligned }, name);
         };
         inline for (.{ 4, 6, 8, 10, 12 }) |halves| {
             const name = std.fmt.comptimePrint("{s}h{d} BM32 accumulator", .{ base, halves });
-            try s.add(device, queue, kernels, only, .{ .halves = halves, .role = .gate, .bm32 = true }, name);
+            try s.add(device, queue, kernels, only, .{ .halves = halves, .role = .gate, .tile = .bm32 }, name);
         }
         inline for (.{ Control.nonfinite, .guard, .h5, .tail, .sums }) |ctl| inline for (.{ false, true }) |bm32| {
             if (ctl == .tail and !bm32) continue;
             const name = base ++ "control " ++ @tagName(ctl) ++ (if (bm32) " BM32" else " BM16");
-            try s.add(device, queue, kernels, only, .{ .role = .gate, .bm32 = bm32, .ctl = ctl }, name);
+            try s.add(device, queue, kernels, only, .{ .role = .gate, .tile = if (bm32) .bm32 else .bm16, .ctl = ctl }, name);
         };
         return s;
     }

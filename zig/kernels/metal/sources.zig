@@ -111,6 +111,7 @@ pub const ozaki_moe_b2 = @embedFile("core/exl3_ozaki_moe_b2.metal");
 pub const ozaki_moe_small = @embedFile("core/exl3_ozaki_moe_small.metal") ++ @embedFile("core/exl3_ozaki_moe_small_multi.metal") ++ @embedFile("core/exl3_ozaki_moe_epilogue.metal");
 /// Metal 4 tensor-unit grouped MoE over disk-native expert descriptors, the same opt-in path.
 pub const core_exl3_tensorops_moe = @embedFile("core/exl3_tensorops_moe_common.metal") ++ @embedFile("core/exl3_tensorops_moe.metal") ++ @embedFile("core/exl3_tensorops_moe_mhalf.metal");
+pub const core_exl3_sgmm_moe = "#define TF_EXL3_SGMM_MOE 1\n" ++ core_exl3_tensorops_moe;
 /// The EXL3 projection with its 2-16 row bodies and the gate/up pair's SwiGLU (`core/exl3_rows.metal`).
 pub const core_exl3_rows = core_exl3_projection ++ @embedFile("core/exl3_rows.metal");
 pub const core_exl3_small_m = core_exl3_rows ++ @embedFile("core/exl3_small_m.metal");

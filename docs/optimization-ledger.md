@@ -30,6 +30,10 @@ Shared helpers that hold the cross-family parts:
 - `zig/src/core/prompt_tail.zig`: the last layer's kept tile ([#2229]) and the chunks nothing reads ([#2432]).
 - `zig/src/core/state_walk.zig`: one walk for kept prompt states ([#2215]).
 
+DeepSeek V4.1 Metal prompt (#172) uses register SGMM on aligned H5 MCG expert tiles of 49–64 rows
+and shares a SIMD exponential across two CSA2 keys when both head maxima hold. M3 Ultra output parity,
+cold TTFT and decode qualification are pending.
+
 Flash Next CUDA sampled reductions: one check in top-k and batched verify/draft completions prepared (#2920);
 CUDA candidate bytes, parity and served/speed qualification are pending.
 

@@ -93,14 +93,14 @@ inline half tf_exl3_to_moe_mul1(ushort state) {
   return fma(hs, as_type<half>(ushort(0x1EEEu)), as_type<half>(ushort(0xC931u)));
 }
 
-// Bit-exact register-only mcg decode (0/65536 diffs vs FP64 oracle; zero 4-byte sum).
+// Register-only MCG decode uses the same half addition as the staged weight path.
 inline half tf_exl3_to_moe_mcg(ushort state) {
   const uint mul = (TF_EXL3_TO_MOE_MUL1 != 0x83DCD12Du) ? 0xCBAC1FEEu : 0xCBAC1FEDu;
   const half2 h = as_type<half2>(((uint(state) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u);
   return h.x + h.y;
 }
 
-// Paired bit-exact mcg decode: dual-issue packed half2 add (0/65536 diffs vs FP64 oracle).
+// Decode two MCG weights with a packed half2 add.
 inline half2 tf_exl3_to_moe_mcg_pair(ushort sa, ushort sb) {
   const uint mul = (TF_EXL3_TO_MOE_MUL1 != 0x83DCD12Du) ? 0xCBAC1FEEu : 0xCBAC1FEDu;
   const half2 ha = as_type<half2>(((uint(sa) * mul) & 0x8FFF8FFFu) ^ 0x3B603B60u);

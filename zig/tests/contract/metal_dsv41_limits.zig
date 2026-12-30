@@ -189,7 +189,7 @@ pub fn launchOf(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch,
     }
     if (std.mem.startsWith(u8, d.name, "dsv41 exl3 sgmm moe ")) {
         if (!assemble) return @as(Launch, undefined);
-        const text = "#define TF_EXL3_SGMM_MOE 1\n" ++ sources.core_exl3_tensorops_moe;
+        const text = sources.core_exl3_sgmm_moe;
         return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text };
     }
     if (std.mem.startsWith(u8, d.name, "dsv41 exl3 tensorops moe ")) {

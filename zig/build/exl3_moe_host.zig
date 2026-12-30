@@ -20,8 +20,8 @@ pub fn add(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module, 
         },
     });
     root.addImport("tensorfold", root);
-    const checks = b.addTest(.{ .root_module = root, .filters = &.{"MoE contract host:"} });
-    b.step("test-exl3-moe-contract-host", "MoE numerical registrations, source controls and independent stress declarations").dependOn(&b.addRunArtifact(checks).step);
+    const checks = b.addTest(.{ .root_module = root, .filters = &.{ "MoE contract host:", "CSA2 contract host:" } });
+    b.step("test-exl3-moe-contract-host", "MoE numerical registrations, controls and prompt attention fixture cleanup").dependOn(&b.addRunArtifact(checks).step);
     const compile_root = b.createModule(.{
         .root_source_file = b.path("zig/exl3_moe_contract_compile.zig"),
         .target = b.graph.host,

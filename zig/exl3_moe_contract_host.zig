@@ -1,4 +1,4 @@
-//! Compile the registered routed fixtures and test their host-visible coverage without a Metal device.
+//! Compile the registered prompt fixtures and test their host-visible coverage without a Metal device.
 const std = @import("std");
 const contract = @import("contract");
 const fixtures = @import("tests/contract/metal_dsv41_exl3_tensorops_moe.zig");
@@ -10,15 +10,38 @@ pub const exl3_projection_row_ref = ex.exl3_projection_row_ref;
 pub const exl3_projection_decode = ex.exl3_projection_decode;
 pub const exl3_fast = ex.exl3_fast;
 pub const exl3_tensorops_moe = ex.exl3_tensorops_moe;
-pub const dsv41_metal = @import("dsv41_metal");
+// Match tensorfold's contract exports. The serve package's attn is the layer, csa2_attn the kernel API.
+pub const dsv41_metal = struct {
+    const family = @import("dsv41_metal");
+    pub const host = family.host;
+    pub const exl3_lane = family.exl3_lane;
+    pub const prompt_scratch = family.prompt_scratch;
+    pub const attn = family.csa2_attn;
+    pub const csa2_sgmm = family.csa2_sgmm;
+    pub const segs = family.segs;
+};
+
+test {
+    _ = @import("tests/contract/dsv41_attn_ref.zig");
+}
 
 pub fn compileFixture() void {
     var kernels: std.ArrayList(contract.gates.Kernel) = .empty;
+    defer kernels.deinit(std.testing.allocator);
     const suite = fixtures.Suite.create(std.testing.allocator, undefined, undefined, &kernels, null) catch return;
     defer suite.destroy();
-    defer kernels.deinit(std.testing.allocator);
+    const attn = @import("tests/contract/metal_dsv41_attn.zig");
+    const attention = attn.Suite.create(std.testing.allocator, undefined, undefined, &kernels, null) catch return;
+    defer attention.destroy();
+    const sgmm = @import("tests/contract/metal_dsv41_csa2_sgmm.zig");
+    const matrix = sgmm.Suite.create(std.testing.allocator, undefined, undefined, &kernels, null) catch return;
+    defer matrix.destroy();
     var tally: contract.gates.Tally = .{};
     contract.gates.runAll(std.testing.allocator, kernels.items, 17, &tally) catch return;
+    attention.invariance(std.testing.io, 17, &tally) catch return;
+    attention.timing(std.testing.io) catch return;
+    matrix.segsParity(17, &tally) catch return;
+    matrix.timing(std.testing.io) catch return;
 }
 
 test "MoE contract host: registered cases retain replacement bits and explicit row tails" {
@@ -38,16 +61,17 @@ test "MoE contract host: registered cases retain replacement bits and explicit r
 }
 
 test "MoE contract host: every shader control changes exactly one source site" {
-    inline for (.{ .nonfinite, .guard, .h5, .tail, .sums }) |ctl| {
-        const text = try projections.controlSource(std.testing.allocator, ctl);
+    inline for (.{ projections.Tile.bm16, .bm32 }) |tile| inline for (.{ .nonfinite, .guard, .h5, .tail, .sums }) |ctl| {
+        if (tile == .bm16 and ctl == .tail) continue;
+        const text = try projections.controlSource(std.testing.allocator, tile, ctl);
         defer std.testing.allocator.free(text);
         try std.testing.expect(!std.mem.eql(u8, text, @import("kernel_sources").core_exl3_tensorops_moe));
-    }
+    };
 }
 
 test "MoE contract host: projection stress uses independent float64 and reduced accumulators" {
     inline for (.{ false, true }) |bm32| inline for (.{ cases.Kind.gate, .up, .down }) |role| {
-        const s = projections.spec(.{ .role = role, .bm32 = bm32 }, "probe");
+        const s = projections.spec(.{ .role = role, .tile = if (bm32) .bm32 else .bm16 }, "probe");
         try std.testing.expect(s.replaces != null);
         try std.testing.expect(s.sums.f16 >= 4);
         try std.testing.expect(!s.sums.exact);
@@ -90,10 +114,17 @@ test "MoE contract host: SGMM H5 replacement retains an independently launchable
     const staged = try projections.stagedSource(a);
     defer a.free(staged);
     try std.testing.expect(std.mem.startsWith(u8, staged, "#define TF_EXL3_SGMM_MOE 1\n"));
-    try std.testing.expect(!std.mem.eql(u8, staged, projections.sgmm_source));
-    const s = projections.spec(.{ .role = .gate, .bm32 = true, .sgmm64 = true }, "probe");
+    const planted = try projections.controlSource(a, .sgmm64, .tail);
+    defer a.free(planted);
+    const source = @import("kernel_sources").core_exl3_sgmm_moe;
+    try std.testing.expect(!std.mem.eql(u8, staged, source));
+    try std.testing.expect(!std.mem.eql(u8, planted, source));
+    try std.testing.expect(!std.mem.eql(u8, planted, staged));
+    const s = projections.spec(.{ .role = .gate, .tile = .sgmm64 }, "probe");
     try std.testing.expectEqual(64, s.tiles[0].size);
     try std.testing.expectEqual(49, s.served[0].rows);
+    try std.testing.expectEqual(cases.sh(63, 5120, 2304), s.served[1]);
+    try std.testing.expectEqual(cases.sh(64, 2304, 5120), s.served[2]);
     try std.testing.expect(s.replaces != null);
 }
 
