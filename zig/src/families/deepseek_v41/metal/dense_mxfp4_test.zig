@@ -425,7 +425,7 @@ test "dense_mxfp4 source: register-only GEMV E2M1, zero-shuffle interleaved MMA,
         raw_s[col] = @intCast(127 + col / 8);
     }
     var dual_buf: [32 * 33]u8 = undefined;
-    dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
+    try dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
     // Verify shared [N/8, G, 8] scale buffer matches STRIPE8 scale order byte-for-byte (no duplicate scale buffer).
     for (0..4) |tile| for (0..8) |sub| try std.testing.expectEqual(raw_s[tile * 8 + sub], dual_buf[32 * 32 + tile * 8 + sub]);
     var x_e0: [3 * 32]u16 = @splat(0);
@@ -573,4 +573,28 @@ test "dense_mxfp4 dual-layout pack and dot-product parity across KCs, groups, an
         ev_full.run(mma_out);
         try std.testing.expect(!std.mem.eql(u16, mma_out, ref_out));
     }
+}
+
+test "dense_mxfp4 parity domain: finite intermediate dots match; unscaled MMA overflows at X=2^126, w=+4, s=1/4" {
+    const a = std.testing.allocator;
+    const ctx = try parseEvalCtx(sources.dsv41.dense_mxfp4);
+    var wc: [32 * 32]u8 = @splat(0);
+    var ws: [1]u8 = .{127};
+    wc[0] = 0x38; // FP8 +1.0 -> MXFP4 nibble +4.0 with E8M0 scale 125 (1/4).
+    var dual_buf: [32 * 33]u8 = undefined;
+    try dmx.packRaw(a, &wc, &ws, 32, 32, &dual_buf);
+    try std.testing.expectEqual(@as(u8, 125), dual_buf[32 * 32]);
+    // Parity holds whenever unscaled 32-element dots stay finite in FP32 (e.g. 2^124 * 4 = 2^126 -> 0x7d80).
+    var x_ok: [32]u16 = @splat(0);
+    x_ok[0] = 0x7d80;
+    var ev: EvalView = .{ .x_bf16 = &x_ok, .packed_buf = &dual_buf, .rows = 1, .k = 32, .n = 32, .groups = 1, .kc = 4, .use_mma = false, .ctx = ctx };
+    try std.testing.expectEqual(@as(u16, 0x7d80), ev.elem(0, 0, 0));
+    ev.use_mma = true;
+    try std.testing.expectEqual(@as(u16, 0x7d80), ev.elem(0, 0, 0));
+    // At X=2^126 (0x7e80), unscaled MMA dot (2^128) overflows FP32 before * 1/4 (0x7f80), while GEMV stays 0x7e80.
+    x_ok[0] = 0x7e80;
+    ev.use_mma = false;
+    try std.testing.expectEqual(@as(u16, 0x7e80), ev.elem(0, 0, 0));
+    ev.use_mma = true;
+    try std.testing.expectEqual(@as(u16, 0x7f80), ev.elem(0, 0, 0));
 }

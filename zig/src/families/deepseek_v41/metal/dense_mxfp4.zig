@@ -119,7 +119,7 @@ pub fn PipelinesOf(comptime M: type) type {
             for (p.pipes) |pipe| pipe.deinit();
         }
 
-        /// Dual view: [0..count/2) STRIPE8 codes, [count/2..count) interleaved codes, [count..+count/32) shared scales.
+        /// Dual view: [0..w) STRIPE8, [w..2w) interleaved, [2w..+s) shared S; exact parity on finite intermediate dots.
         pub fn encode(p: @This(), e: M.ComputeEncoder, x: BufRef, view: BufRef, y: BufRef, rows: u32, k: u32, n: u32, groups: u32) !void {
             const plan = try planDispatch(rows, k, n, groups, (x.off % 16) == 0);
             const count = try std.math.mul(u32, try std.math.mul(u32, k, n), groups);
@@ -189,12 +189,18 @@ pub fn packStripe8Codes(w_src: []const u8, dst_w: []u8, n: usize, k: usize) void
     for (1..workers) |i| if (threads[i]) |t| t.join() else job.run(tiles * i / workers, tiles * (i + 1) / workers);
 }
 
-/// Pack dual-layout decode view: STRIPE8 codes, tq.interleave codes, and one shared [N/8, G, 8] E8M0 scale buffer.
-pub fn packDual(pair: named.QuantPair, dst: []u8, n: usize, k: usize) void {
+/// Pack dual-layout decode view (STRIPE8 + interleaved + shared [N/8, G, 8] scales); rejects E8M0 255 or nonzero 0.
+pub fn packDual(pair: named.QuantPair, dst: []u8, n: usize, k: usize) !void {
     std.debug.assert(n > 0 and n % 8 == 0 and k > 0 and k % 32 == 0);
     const w_len = n * k / 2;
     const s_len = n * k / 32;
     std.debug.assert(pair.w.len == w_len and pair.s.len == s_len and dst.len >= 2 * w_len + s_len);
+    for (pair.s, 0..) |sc, blk| {
+        if (sc == 255) return error.BadDenseMxScale;
+        if (sc == 0) {
+            for (pair.w[blk * 16 ..][0..16]) |b| if ((b & 0x77) != 0) return error.BadDenseMxScale;
+        }
+    }
     packStripe8Codes(pair.w, dst[0..w_len], n, k);
     tq.interleave(pair, dst[w_len .. 2 * w_len + s_len], n, k);
 }
@@ -219,7 +225,7 @@ pub fn packRaw(a: std.mem.Allocator, codes: []const u8, scales: []const u8, k: u
     const pair = try named.quantFp8BlockToMxfp4(a, codes, scales, n, k);
     defer a.free(pair.w);
     defer a.free(pair.s);
-    packDual(pair, dst, n, k);
+    try packDual(pair, dst, n, k);
 }
 
 /// Requantize one FP8 block matrix at a time into dual-layout decode storage.

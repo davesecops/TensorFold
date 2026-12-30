@@ -94,21 +94,33 @@ test "dense_mxfp4 packRaw refuses invalid FP8 codes, out-of-range scales, and un
     try std.testing.expectError(error.BadDenseMxSize, dmx.packRaw(a, &wc, &ws, 32, 32, dst[0 .. 32 * 17]));
 }
 
-test "dense_mxfp4 edge scales (0 zero-block, 1, 32, 127, 172, 240, 241, 254) and -0.0 match between GEMV and MMA" {
+test "dense_mxfp4 edge scales (0 zero-block, 1..254) match and packDual rejects E8M0 255 or nonzero 0" {
     const ctx = try mx_test.parseEvalCtx(sources.dsv41.dense_mxfp4);
     var raw_w: [32 * 16]u8 align(16) = @splat(0);
     var raw_s: [32]u8 align(16) = undefined;
     var dual_buf: [32 * 33]u8 = undefined;
+    // Reject out-of-domain E8M0 endpoints where STRIPE8 GEMV and verbatim MMA diverge (255, or 0 with nonzero code).
+    @memset(&raw_s, 255);
+    try std.testing.expectError(error.BadDenseMxScale, dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32));
+    raw_w[0] = 0x02;
+    try std.testing.expectError(error.BadDenseMxScale, dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32));
+    @memset(&raw_s, 0);
+    try std.testing.expectError(error.BadDenseMxScale, dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32));
+    raw_w[0] = 0x10;
+    try std.testing.expectError(error.BadDenseMxScale, dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32));
+
     var x_e0: [3 * 32]u16 = @splat(0);
     for (0..3) |r| x_e0[r * 32] = mx_test.bf16Round(1.0);
     for ([_]u8{ 0, 1, 32, 127, 172, 240, 241, 254 }) |esc| {
         @memset(&raw_s, esc);
         @memset(&raw_w, 0);
         raw_w[0] = 0x08;
-        if (esc != 0) for (1..32) |col| {
+        if (esc == 0) {
+            raw_w[16] = 0x88;
+        } else for (1..32) |col| {
             raw_w[col * 16] = 0x02;
-        };
-        dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
+        }
+        try dmx.packDual(.{ .w = &raw_w, .s = &raw_s }, &dual_buf, 32, 32);
         var g_out: [3 * 32]u16 = undefined;
         var m_out: [3 * 32]u16 = undefined;
         var ve: mx_test.EvalView = .{ .x_bf16 = &x_e0, .packed_buf = &dual_buf, .rows = 3, .k = 32, .n = 32, .groups = 1, .kc = 4, .use_mma = false, .ctx = ctx };
