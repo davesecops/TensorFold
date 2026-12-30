@@ -432,13 +432,20 @@ int lq_store_open(LqSafeStore* st, const char* dir, char* err, size_t err_cap) {
   // Group shard strings by physical file identity (st_dev, st_ino) so aliased paths share one shard & overlap check.
   phys_devs = (dev_t*)calloc(rs.count, sizeof(dev_t));
   phys_inos = (ino_t*)calloc(rs.count, sizeof(ino_t));
-  if (!phys_devs || !phys_inos) { snprintf(err, err_cap, "OOM phys shards"); goto fail; }
+  // Preserve every indexed input, including non-routed shards. Routed identities are pinned by fstat below.
+  st->inputs = calloc(rs.count + 2, sizeof(*st->inputs));
+  if (!st->inputs || !phys_devs || !phys_inos) { snprintf(err, err_cap, "OOM phys shards"); goto fail; }
+  st->inputs[st->num_inputs++] = (LqIdentity){sb.st_dev, sb.st_ino};
+  snprintf(idx_path, sizeof(idx_path), "%s/config.json", dir);
+  if (!stat(idx_path, &sb)) st->inputs[st->num_inputs++] = (LqIdentity){sb.st_dev, sb.st_ino};
+  else if (errno != ENOENT) { snprintf(err, err_cap, "cannot stat config.json"); goto fail; }
   for (size_t i = 0; i < rs.count; ++i) {
     char spath[4096];
     int sn = snprintf(spath, sizeof(spath), "%s/%s", st->base_dir, rs.items[i].name);
     if (sn < 0 || (size_t)sn >= sizeof(spath)) { snprintf(err, err_cap, "shard path too long"); goto fail; }
     struct stat ssb;
     if (stat(spath, &ssb) == 0) {
+      st->inputs[st->num_inputs++] = (LqIdentity){ssb.st_dev, ssb.st_ino};
       rs.items[i].dev = ssb.st_dev;
       rs.items[i].ino = ssb.st_ino;
       rs.items[i].has_stat = 1u;
@@ -518,6 +525,7 @@ void lq_store_close(LqSafeStore* st) {
   for (size_t i = 0; i < st->num_entries; ++i) free(st->entries[i].name);
   free(st->entries);
   free(st->hash_buckets);
+  free(st->inputs);
   free(st->base_dir);
   memset(st, 0, sizeof(*st));
 }

@@ -397,10 +397,7 @@ static int read_slice_and_check(
   return 0;
 }
 
-int lq_verify_layer_file_strict(
-    const char* path, const struct LaneQ3p0PackHeader* want,
-    const LqExpertDigests* digests, const char* want_file_sha,
-    char sha_hex_out[65], char* err, size_t err_cap) {
+int lq_open_layer(const char* path, const struct LaneQ3p0PackHeader* want, char* err, size_t err_cap) {
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) { snprintf(err, err_cap, "cannot open %s", path); return -1; }
   (void)lq_set_nocache(fd);
@@ -424,14 +421,23 @@ int lq_verify_layer_file_strict(
     return -1;
   }
 
+  return fd;
+}
+
+int lq_verify_layer_file_strict(
+    const char* path, const struct LaneQ3p0PackHeader* want,
+    const LqExpertDigests* digests, const char* want_file_sha,
+    char sha_hex_out[65], char* err, size_t err_cap) {
+  int fd = lq_open_layer(path, want, err, err_cap);
+  if (fd < 0) return -1;
   const size_t buf_sz = 4u * 1024u * 1024u;
   uint8_t* buf = (uint8_t*)malloc(buf_sz);
   if (!buf) { close(fd); snprintf(err, err_cap, "OOM verifying %s", path); return -1; }
 
   LqSha256 fsha;
   lq_sha256_init(&fsha);
-  lq_sha256_update(&fsha, &got, sizeof(got));
-  uint64_t off = sizeof(got);
+  lq_sha256_update(&fsha, want, sizeof(*want));
+  uint64_t off = sizeof(*want);
   int rc = read_zero_span(fd, &off, want->w13_packed_off - off, buf, buf_sz, &fsha);
 
   const uint32_t E = want->experts, H = want->hidden, W = want->expert_width;

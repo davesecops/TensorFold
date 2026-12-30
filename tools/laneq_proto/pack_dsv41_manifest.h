@@ -1,4 +1,4 @@
-// Manifest read/verify/merge/atomic-write helpers for LQ3P v1 packs.
+// Manifest read/verify/merge/atomic-write helpers for LQ3P and LQ26 packs.
 #ifndef PACK_DSV41_MANIFEST_H
 #define PACK_DSV41_MANIFEST_H
 
@@ -8,6 +8,18 @@
 #include <stdint.h>
 
 #define LQ_MAX_LAYERS 64u
+
+typedef struct {
+  const char* name;
+  const char* ext;
+  uint32_t version;
+  uint32_t rotate;
+} LqFormat;
+
+static inline LqFormat lq_format(int v2) {
+  return v2 ? (LqFormat){"LQ26", "lq26", LQ26_VERSION, 0}
+            : (LqFormat){"LQ3P", "lq3", LQ3P_VERSION, 1};
+}
 
 typedef struct {
   uint32_t layer_idx;
@@ -67,7 +79,7 @@ int  lq_manifest_write(
     const LqManifestLayer* updated, uint32_t num_updated,
     char* err, size_t err_cap);
 
-int lq_publish(const char* dst, const char* stage, const LqManifestLayer* layers,
+int lq_publish(const LqSafeStore* store, const char* dst, const char* stage, const LqManifestLayer* layers,
                const uint8_t* staged, uint32_t count);
 
 // Per-expert independent digests: 6 output slices (w1p,w3p,w1s,w3s,w2p,w2s) + 1 source digest.
@@ -87,6 +99,7 @@ int lq26_check_csr(int fd, uint64_t* off, const struct LaneQ3p0PackHeader* h,
 int  lq_compute_layer_source_sha256(
     const LqSafeStore* store, uint32_t layer_idx, uint32_t experts, uint32_t H, uint32_t W,
     char hex_out[65], char* err, size_t err_cap);
+int lq_open_layer(const char* path, const struct LaneQ3p0PackHeader* want, char* err, size_t err_cap);
 int  lq_verify_layer_file_strict(
     const char* path, const struct LaneQ3p0PackHeader* want,
     const LqExpertDigests* digests, const char* want_file_sha,

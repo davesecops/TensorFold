@@ -79,7 +79,7 @@ int lq_parse(int argc, char** argv, PackOpts* out) {
     if (strcmp(argv[i], "--src") == 0 && i + 1 < argc) opt.src_dir = argv[++i];
     else if (strcmp(argv[i], "--dst") == 0 && i + 1 < argc) opt.dst_dir = argv[++i];
     else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
-      if (format_set++) return 2;
+      if (format_set++) { fprintf(stderr, "ERROR: duplicate --format\n"); return 2; }
       opt.v2 = strcmp(argv[++i], "2.6") == 0;
       if (!opt.v2 && strcmp(argv[i], "3.0") != 0) { usage(argv[0]); return 2; }
     }
@@ -93,8 +93,8 @@ int lq_parse(int argc, char** argv, PackOpts* out) {
       }
       opt.threads = (int)tmp_u32;
     } else if (strcmp(argv[i], "--limit-experts") == 0 && i + 1 < argc) {
-      if (parse_u32_strict(argv[++i], 10, 1u, UINT32_MAX, &opt.experts) != 0) {
-        fprintf(stderr, "ERROR: invalid --limit-experts\n"); return 2;
+      if (parse_u32_strict(argv[++i], 10, 1u, 1024u, &opt.experts) != 0) {
+        fprintf(stderr, "ERROR: invalid --limit-experts (1..1024)\n"); return 2;
       }
     } else if (strcmp(argv[i], "--hidden") == 0 && i + 1 < argc) {
       if (parse_u32_strict(argv[++i], 10, 128u, UINT32_MAX, &opt.hidden) != 0) {
@@ -115,7 +115,8 @@ int lq_parse(int argc, char** argv, PackOpts* out) {
     else { usage(argv[0]); return 2; }
   }
   if (!opt.src_dir || (!opt.dst_dir && !opt.dry_run)) { usage(argv[0]); return 2; }
-  if ((opt.v2 && seed_set) || (opt.dst_dir && strlen(opt.dst_dir) > 4000) || opt.experts > 1024) return 2;
+  if (opt.v2 && seed_set) { fprintf(stderr, "ERROR: --format 2.6 does not accept --seed\n"); return 2; }
+  if (opt.dst_dir && strlen(opt.dst_dir) > 4000) { fprintf(stderr, "ERROR: --dst too long\n"); return 2; }
   if (opt.v2) opt.sign_seed = 0;
   if (opt.verify_only && opt.dry_run) { fprintf(stderr, "ERROR: --verify-only and --dry-run conflict\n"); return 2; }
   if ((opt.hidden & 127u) != 0u || (opt.expert_width & 127u) != 0u ||

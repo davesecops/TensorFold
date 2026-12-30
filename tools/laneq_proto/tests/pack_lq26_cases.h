@@ -1,4 +1,44 @@
 // LQ26 CLI cases using the shared synthetic safetensors fixtures.
+static void check_output_conflicts(const char* tmp) {
+  char src[256], dst[256], layer[512], shard[512], orphan[512], before[65], after[65];
+  snprintf(src, sizeof(src), "%s/conflict_src", tmp);
+  snprintf(dst, sizeof(dst), "%s/conflict_dst", tmp);
+  snprintf(shard, sizeof(shard), "%s/shardA.safetensors", src);
+  snprintf(layer, sizeof(layer), "%s/layer_00.lq26", dst);
+  snprintf(orphan, sizeof(orphan), "%s/layer_00.lq3", dst);
+  const char* target = "../conflict_dst/layer_00.lq26";
+  mkdir(src, 0755);
+  mkdir(dst, 0755);
+  SynthCfg cfg = { .num_layers = 1, .E = 1, .H = 256, .W = 128 };
+  write_synth(src, &cfg, NULL, NULL, NULL, NULL, NULL, NULL);
+  char* av[] = { "pack", "--src", src, "--dst", dst, "--layers", "0", "--limit-experts", "1",
+                 "--hidden", "256", "--expert-width", "128", "--threads", "1", "--format", "2.6", "--verify-only" };
+  if (rename(shard, layer) || symlink(target, shard) || lq_sha256_file(shard, NULL, before)) die("source setup");
+  if (!pack_dsv41_run(17, av) || lq_sha256_file(shard, NULL, after) || strcmp(before, after))
+    die("single-link source target replaced");
+  if (unlink(shard) || rename(layer, shard)) die("source restore");
+  if (close(open(orphan, O_WRONLY | O_CREAT | O_EXCL, 0600)) || !pack_dsv41_run(17, av)) die("orphan admitted");
+  if (unlink(orphan) || pack_dsv41_run(17, av)) die("orphan retry");
+  if (close(open(orphan, O_WRONLY | O_CREAT | O_EXCL, 0600)) || !pack_dsv41_run(18, av)) die("mixed verify");
+  av[17] = "--skip-existing";
+  if (!pack_dsv41_run(18, av)) die("mixed resume");
+}
+
+static void check_cli_errors(const char* cli, const char* tmp) {
+  char cmd[8192], long_dst[4002], dest_arg[4096];
+  memset(long_dst, 'x', sizeof(long_dst) - 1);
+  long_dst[sizeof(long_dst) - 1] = 0;
+  snprintf(dest_arg, sizeof(dest_arg), "--dst %s", long_dst);
+  const char* args[] = {"--format 2.6 --format 3.0", "--format 2.6 --seed 1", "--limit-experts 1025", dest_arg};
+  const char* names[] = {"--format", "--seed", "--limit-experts", "--dst"};
+  for (size_t i = 0; i < 4; ++i) {
+    snprintf(cmd, sizeof(cmd), "%s --src %s --dry-run %s 2>%s/err", cli, tmp, args[i], tmp);
+    if (run_cmd_rc(cmd) != 2) die("CLI option accepted");
+    snprintf(cmd, sizeof(cmd), "grep -q -- '%s' %s/err", names[i], tmp);
+    if (run_cmd_rc(cmd)) die("unnamed CLI refusal");
+  }
+}
+
 static void check_publish_rollback(const char* tmp) {
   char src[256], dst[256], layer[512], manifest[512];
   snprintf(src, sizeof(src), "%s/publish_src", tmp);

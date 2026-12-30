@@ -187,7 +187,8 @@ def test_real_metal_negative_and_atomic_makefile() -> None:
 
         # 3. Repair -> `make -j4 air` MUST pass and publish both metallibs + receipt + stamp!
         lq26_path.write_text(orig_lq26)
-        r_ok = _run(["make", "-j4", "build/laneq_metal32.metallib", "build/laneq_metal40.metallib"], tmp)
+        jobs = "-j1" if os.environ.get("LANEQ_TEST_SERIAL") == "1" else "-j4"
+        r_ok = _run(["make", jobs, "build/laneq_metal32.metallib", "build/laneq_metal40.metallib"], tmp)
         if r_ok.returncode != 0:
             raise RuntimeError(f"Repaired parallel make failed:\n{r_ok.stdout}\n{r_ok.stderr}")
         m32 = tmp / "build" / "laneq_metal32.metallib"

@@ -284,16 +284,17 @@ int lq_manifest_read(const char* dst_dir, LqManifest* out, char* err, size_t err
   // Validate canonical filename and geometry-derived byte length for EVERY stored layer entry.
   struct LaneQ3p0PackHeader lay_hdr;
   const int v2 = strcmp(out->format, "LQ26") == 0;
-  if ((!v2 && strcmp(out->format, "LQ3P") != 0) ||
-      out->abi_version != (v2 ? LQ26_VERSION : LQ3P_VERSION) ||
-      out->use_k_h128 != (uint32_t)!v2 ||
+  const LqFormat fmt = lq_format(v2);
+  if (strcmp(out->format, fmt.name) != 0 ||
+      out->abi_version != fmt.version ||
+      out->use_k_h128 != fmt.rotate ||
       lq_layout(v2, 0u, out->experts, out->hidden, out->expert_width, out->sign_seed, &lay_hdr) != 0) {
     snprintf(err, err_cap, "invalid manifest geometry");
     return -1;
   }
   for (uint32_t i = 0; i < out->num_layers; ++i) {
     char canon[32];
-    snprintf(canon, sizeof(canon), "layer_%02u.%s", out->layers[i].layer_idx, v2 ? "lq26" : "lq3");
+    snprintf(canon, sizeof(canon), "layer_%02u.%s", out->layers[i].layer_idx, fmt.ext);
     struct LaneQ3p0PackHeader expected = lay_hdr;
     if (strcmp(out->layers[i].filename, canon) != 0 || (v2 && !out->layers[i].has_source_sha256) ||
         lq_set_length(&expected, out->layers[i].bytes) != 0) {
@@ -310,8 +311,9 @@ bad:
 }
 
 int lq_manifest_matches_meta(const LqManifest* m, const LqExpectedMeta* exp, char* err, size_t err_cap) {
-  if (strcmp(m->format, exp->v2 ? "LQ26" : "LQ3P") != 0 ||
-      m->abi_version != (exp->v2 ? LQ26_VERSION : LQ3P_VERSION) || m->use_k_h128 != (uint32_t)!exp->v2) {
+  const LqFormat fmt = lq_format(exp->v2);
+  if (strcmp(m->format, fmt.name) != 0 ||
+      m->abi_version != fmt.version || m->use_k_h128 != fmt.rotate) {
     snprintf(err, err_cap, "manifest format/version mismatch");
     return -1;
   }
@@ -400,6 +402,7 @@ int lq_manifest_write(
   FILE* fp = fopen(tmp_path, "wbx");
   if (!fp) { snprintf(err, err_cap, "fopen(%s): %s", tmp_path, strerror(errno)); return -1; }
 
+  const LqFormat fmt = lq_format(meta->v2);
   fprintf(fp,
       "{\n"
       "  \"format\": \"%s\",\n"
@@ -415,8 +418,8 @@ int lq_manifest_write(
       "  \"w13_sign_bits_sha256\": \"%s\",\n"
       "  \"w2_sign_bits_sha256\": \"%s\",\n"
       "  \"layers\": [\n",
-      meta->v2 ? "LQ26" : "LQ3P", meta->v2 ? LQ26_VERSION : LQ3P_VERSION, esc_name, meta->source_config_sha256, meta->source_index_sha256,
-      meta->experts, meta->hidden, meta->expert_width, (unsigned)!meta->v2, meta->sign_seed,
+      fmt.name, fmt.version, esc_name, meta->source_config_sha256, meta->source_index_sha256,
+      meta->experts, meta->hidden, meta->expert_width, fmt.rotate, meta->sign_seed,
       meta->w13_sign_bits_sha256, meta->w2_sign_bits_sha256);
   for (uint32_t i = 0; i < out_count; ++i) {
     const LqManifestLayer* ml = &merged[out_indices[i]];
@@ -462,7 +465,7 @@ int lq_manifest_write(
 
 // Each rename is atomic. Preserve old inodes until all layer names and the new
 // manifest have synced. On a synchronous failure restore in reverse order.
-int lq_publish(const char* dst, const char* stage, const LqManifestLayer* layers,
+int lq_publish(const LqSafeStore* store, const char* dst, const char* stage, const LqManifestLayer* layers,
                const uint8_t* staged, uint32_t count) {
   uint8_t saved[LQ_MAX_LAYERS + 1] = {0};
   uint8_t installed[LQ_MAX_LAYERS + 1] = {0};
@@ -477,6 +480,15 @@ int lq_publish(const char* dst, const char* stage, const LqManifestLayer* layers
     struct stat st;
     if (lstat(final, &st) == 0) {
       if (!S_ISREG(st.st_mode) || st.st_nlink != 1) { errno = EINVAL; failed = 1; break; }
+      for (size_t j = 0; j < store->num_inputs; ++j) {
+        if (store->inputs[j].dev == st.st_dev && store->inputs[j].ino == st.st_ino) {
+          fprintf(stderr, "ERROR refusing to replace a source inode at %s\n", final);
+          errno = EINVAL;
+          failed = 1;
+          break;
+        }
+      }
+      if (failed) break;
       if (link(final, old)) { failed = 1; break; }
       saved[i] = 1;
     } else if (errno != ENOENT) { failed = 1; break; }

@@ -471,6 +471,17 @@ static void check_round2_regressions(const char* cli, const char* tmp, const cha
   if (run_cmd_rc(cmd) == 0) die("R2-2b: embedded quote in L1 filename passed subset --layers 0");
   if (lq_sha256_file(man, NULL, gm) != 0 || strcmp(gm, bm_sha) != 0) die("R2-2b: mutated manifest");
 
+  if (!strcmp(ext, "lq26")) {
+    const char* count = strstr(p_l1, "\"bytes\": ");
+    if (!count) die("missing L1 byte count");
+    count += strlen("\"bytes\": ");
+    char* end;
+    unsigned long long bytes = strtoull(count, &end, 10);
+    snprintf(bad_man, strlen(good_man) + 128u, "%.*s%llu%s", (int)(count - good_man), good_man, bytes + 4, end);
+    write_text(man, bad_man);
+    if (!run_cmd_rc(cmd)) die("subset preserved plausible but incorrect CSR length");
+  }
+
   // (c) Wrong filename and bytes=17 on layer 0 during --skip-existing.
   const char* p_l0 = strstr(good_man, "\"layer_00.");
   const char* p_comma = p_l0 ? strchr(p_l0 + 25, ',') : NULL;
@@ -536,6 +547,8 @@ int main(int argc, char** argv) {
   if (mkdir(tmp, 0755) != 0) die("mkdir tmp");
 
   check_roundtrip_and_p1(cli, tmp);
+  check_output_conflicts(tmp);
+  check_cli_errors(cli, tmp);
   check_publish_rollback(tmp);
   check_lq26_bytes(cli, tmp);
   check_p2_and_p3(cli, tmp);

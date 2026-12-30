@@ -116,6 +116,7 @@ pub const Suites = struct {
     device: mtl.Device,
     queue: mtl.Queue,
     route_256: bool,
+    laneq26: *@import("metal_dsv41_laneq26.zig").Suite,
     fp8: *dsv41_fp8_rows.Suite,
     fp8_mma: *dsv41_fp8_mma.Suite,
     fp8_tile: *dsv41_fp8_tile.Suite,
@@ -181,6 +182,8 @@ pub const Suites = struct {
         errdefer csa2_sgmm.destroy();
         const dspark_attn = try dsv41_dspark_attn.Suite.create(a, device, queue, kernels, only);
         errdefer dspark_attn.destroy();
+        const laneq26 = try @import("metal_dsv41_laneq26.zig").Suite.create(a, device, queue, kernels, only);
+        errdefer laneq26.destroy();
         const experts = try dsv41_experts.Suite.create(a, device, queue, kernels, only);
         errdefer experts.destroy();
         const x3 = try dsv41_x3.Suite.create(a, device, queue, kernels, only);
@@ -253,7 +256,7 @@ pub const Suites = struct {
         errdefer exl3_exact.destroy();
         const gate_fast = try dsv41_gate_fast.Suite.create(a, device, queue, kernels, only);
         errdefer gate_fast.destroy();
-        return .{ .a = a, .device = device, .queue = queue, .route_256 = wanted(only, "metal dsv41 route backbone plan 256 tf_dsv41_route_gate_plan_256"), .fp8 = fp8, .fp8_mma = fp8_mma, .fp8_tile = fp8_tile, .topk = topk, .topk_bounded = topk_bounded, .cand = cand, .attn = attn, .csa2_sgmm = csa2_sgmm, .dspark_attn = dspark_attn, .experts = experts, .x3 = x3, .xmma = xmma, .ix = ix, .engram = engram, .glue = glue, .compress = compress, .mv = mv, .mv_mma = mv_mma, .vision = vision, .hc = hc, .fold = fold, .glue_tmp = glue_tmp, .fused = fused, .fused2 = fused2, .fused3 = fused3, .fused4 = fused4, .fused5 = fused5, .glue_tmp2 = glue_tmp2, .segs = segs, .segs_ix = segs_ix, .exl3_row = exl3_row, .exl3_prefill = exl3_prefill, .exl3_rows = exl3_rows, .small_m = small, .exl3_fast = exl3_fast, .exl3_fast_multi = exl3_fast_multi, .exl3_tensorops = exl3_tensorops, .exl3_tensorops_moe = exl3_tensorops_moe, .exl3_ozaki = exl3_ozaki, .exl3_ozaki_moe = exl3_ozaki_moe, .exl3_ozaki_batch = exl3_ozaki_batch, .exl3_fast_decode = exl3_fast_decode, .exl3_exact = exl3_exact, .exl3_fast_epi = exl3_fast_epi, .gate_fast = gate_fast };
+        return .{ .a = a, .device = device, .queue = queue, .route_256 = wanted(only, "metal dsv41 route backbone plan 256 tf_dsv41_route_gate_plan_256"), .fp8 = fp8, .fp8_mma = fp8_mma, .fp8_tile = fp8_tile, .topk = topk, .topk_bounded = topk_bounded, .cand = cand, .attn = attn, .csa2_sgmm = csa2_sgmm, .dspark_attn = dspark_attn, .laneq26 = laneq26, .experts = experts, .x3 = x3, .xmma = xmma, .ix = ix, .engram = engram, .glue = glue, .compress = compress, .mv = mv, .mv_mma = mv_mma, .vision = vision, .hc = hc, .fold = fold, .glue_tmp = glue_tmp, .fused = fused, .fused2 = fused2, .fused3 = fused3, .fused4 = fused4, .fused5 = fused5, .glue_tmp2 = glue_tmp2, .segs = segs, .segs_ix = segs_ix, .exl3_row = exl3_row, .exl3_prefill = exl3_prefill, .exl3_rows = exl3_rows, .small_m = small, .exl3_fast = exl3_fast, .exl3_fast_multi = exl3_fast_multi, .exl3_tensorops = exl3_tensorops, .exl3_tensorops_moe = exl3_tensorops_moe, .exl3_ozaki = exl3_ozaki, .exl3_ozaki_moe = exl3_ozaki_moe, .exl3_ozaki_batch = exl3_ozaki_batch, .exl3_fast_decode = exl3_fast_decode, .exl3_exact = exl3_exact, .exl3_fast_epi = exl3_fast_epi, .gate_fast = gate_fast };
     }
 
     pub fn destroy(s: *Suites) void {
@@ -293,6 +296,7 @@ pub const Suites = struct {
         s.xmma.destroy();
         s.x3.destroy();
         s.experts.destroy();
+        s.laneq26.destroy();
         s.dspark_attn.destroy();
         s.csa2_sgmm.destroy();
         s.attn.destroy();

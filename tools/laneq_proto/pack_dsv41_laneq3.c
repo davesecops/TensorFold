@@ -151,7 +151,7 @@ done:
 }
 
 static int run(PackOpts opt) {
-  const char* ext = opt.v2 ? "lq26" : "lq3";
+  const char* ext = lq_format(opt.v2).ext;
   uint32_t w13_signs[LQ3P_MAX_W13_SIGN_WORDS] = {0}, w2_signs[LQ3P_MAX_W2_SIGN_WORDS] = {0};
   if (!opt.v2) laneq3p0_gen_global_signs(opt.hidden, opt.sign_seed, w13_signs);
   if (!opt.v2) laneq3p0_gen_global_signs(opt.expert_width, opt.sign_seed, w2_signs);
@@ -207,6 +207,17 @@ static int run(PackOpts opt) {
     return 0;
   }
 
+  // The runtime rejects mixed packs, including unlisted layers left by interrupted builds.
+  for (uint32_t i = 0; i < LQ_MAX_LAYERS; ++i) {
+    char path[4096];
+    struct stat sb;
+    snprintf(path, sizeof(path), "%s/layer_%02u.%s", opt.dst_dir, i, lq_format(!opt.v2).ext);
+    if (lstat(path, &sb) == 0 || errno != ENOENT) {
+      fprintf(stderr, "ERROR: conflicting or inaccessible LaneQ layer %s in --dst\n", path);
+      if (store_open) lq_store_close(&store);
+      return 1;
+    }
+  }
   LqManifest existing;
   int has_existing_manifest = 0;
   int manifest_meta_matches = 0;
@@ -218,7 +229,7 @@ static int run(PackOpts opt) {
     return 1;
   }
   if (mrc == 0) {
-    if (strcmp(existing.format, opt.v2 ? "LQ26" : "LQ3P") != 0) {
+    if (strcmp(existing.format, lq_format(opt.v2).name) != 0) {
       fprintf(stderr, "ERROR: use a separate directory per LaneQ format\n");
       if (store_open) lq_store_close(&store);
       return 1;
@@ -294,6 +305,28 @@ static int run(PackOpts opt) {
 verify_fail:
     if (store_open) lq_store_close(&store);
     return 1;
+  }
+
+  // Confirm variable CSR lengths against the headers of layers a subset update would preserve.
+  if (opt.v2 && manifest_meta_matches) {
+    uint8_t selected[LQ_MAX_LAYERS] = {0};
+    for (uint32_t i = 0; i < opt.num_layers; ++i) selected[opt.layers[i]] = 1;
+    for (uint32_t i = 0; i < existing.num_layers; ++i) {
+      const LqManifestLayer* ml = &existing.layers[i];
+      if (selected[ml->layer_idx]) continue;
+      char path[4096];
+      snprintf(path, sizeof(path), "%s/%s", opt.dst_dir, ml->filename);
+      struct LaneQ3p0PackHeader h;
+      int fd = -1;
+      if (!lq_layout(1, ml->layer_idx, opt.experts, opt.hidden, opt.expert_width, 0, &h) &&
+          !lq_set_length(&h, ml->bytes)) fd = lq_open_layer(path, &h, err, sizeof(err));
+      if (fd < 0) {
+        fprintf(stderr, "ERROR preserving layer %02u: %s\n", ml->layer_idx, err);
+        lq_store_close(&store);
+        return 1;
+      }
+      close(fd);
+    }
   }
 
   LqManifestLayer built[LQ_MAX_LAYERS];
@@ -443,7 +476,7 @@ verify_fail:
     fprintf(stderr, "ERROR staging manifest.json: %s\n", err);
     goto build_fail;
   }
-  if (lq_publish(opt.dst_dir, stage, built, staged, opt.num_layers)) goto build_fail;
+  if (lq_publish(&store, opt.dst_dir, stage, built, staged, opt.num_layers)) goto build_fail;
   rmdir(stage);
   lq_store_close(&store);
   printf("DONE: %u layers packed & SHA-256 verified in %.2fs -> %s/manifest.json\n",

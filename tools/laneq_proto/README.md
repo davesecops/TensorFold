@@ -63,12 +63,23 @@ switch (default on). Offline AIR proves loop structure. Measure latency on hardw
 Run from this directory. Neither command acquires benchmark locks.
 
 ```sh
-nice -n 19 make clean
-nice -n 19 make all
+nice -n 19 make -j1 clean
+nice -n 19 make -j1 all
 ```
 
-The build compiles both metallibs in safe math mode, verifies the exact
-35-entry kernel set per standard, and runs eight CPU suites. The AIR gate
+When sharing a host that requires single-thread execution, use the serial
+test configuration below. It forces the synchronous fallback for each C
+worker and runs the eight temporary-directory cases sequentially. It cannot
+qualify concurrent execution. Clean before and after to isolate these flags.
+
+```sh
+nice -n 19 make -j1 clean
+nice -n 19 make -j1 test LANEQ_TEST_SERIAL=1 CC="clang -include tests/serial.h"
+nice -n 19 make -j1 clean
+```
+
+The regular build compiles both metallibs in safe math mode, verifies the exact
+35-entry kernel set per standard, and runs nine CPU suites. The AIR gate
 checks for stack allocations through callees, bounds static LaneQ threadgroup
 memory, and rejects integer multiplies, shuffles, barriers and shared writes
 in LaneQ loops. It checks exact K128 lookup, device load and FP32 FMA counts.

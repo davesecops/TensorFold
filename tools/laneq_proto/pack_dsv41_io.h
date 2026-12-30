@@ -3,6 +3,7 @@
 #define PACK_DSV41_IO_H
 
 #include <stddef.h>
+#include <sys/types.h>
 #include <stdint.h>
 
 typedef struct {
@@ -47,7 +48,11 @@ typedef struct {
   uint64_t nbytes;
 } LqTensorEntry;
 
+typedef struct { dev_t dev; ino_t ino; } LqIdentity;
+
 typedef struct {
+  LqIdentity* inputs;
+  size_t num_inputs;
   char* base_dir;
   char** shard_names;
   int*   shard_fds;

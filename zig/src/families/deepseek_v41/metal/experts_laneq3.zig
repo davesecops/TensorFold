@@ -223,7 +223,7 @@ pub fn checkShape(rows: u32, k: u32, n: u32, experts: u32, topk: u32) !void {
 /// Token / routed-activation K-only global +/-1 signs + 128-pt FWHT rotation.
 pub fn encodeRotate(
     p: *const Pipelines,
-    e: mtl.ComputeEncoder,
+    e: anytype,
     x_in: Ref,
     signs: Ref,
     x_rot: Ref,
@@ -242,7 +242,7 @@ pub fn encodeRotate(
 /// Deterministic GPU planner: buckets r1/r2/r4/r8 (slicing >8 hits) + optional MMA prefill tiles.
 pub fn encodePlan(
     p: *const Pipelines,
-    e: mtl.ComputeEncoder,
+    e: anytype,
     ids: Ref,
     wts: Ref,
     where: Ref,
@@ -283,7 +283,7 @@ pub fn encodePlan(
 /// Fused W1+W3 + clamped SwiGLU + block-32 E4M3 act_quant across scalar buckets + optional MMA prefill.
 pub fn encodeW13(
     p: *const Pipelines,
-    e: mtl.ComputeEncoder,
+    e: anytype,
     lq: *const weights_lq3.Layer,
     sc: ScratchRefs,
     wts: Ref,
@@ -334,7 +334,7 @@ pub fn encodeW13(
 /// W2 down-projection across scalar buckets + optional MMA prefill into bf16 `eout`.
 pub fn encodeW2(
     p: *const Pipelines,
-    e: mtl.ComputeEncoder,
+    e: anytype,
     lq: *const weights_lq3.Layer,
     sc: ScratchRefs,
     eout: Ref,

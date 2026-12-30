@@ -37,8 +37,12 @@ pub fn validateHeader(h: *const Header, size: u64, layer: u32, c: *const Config)
     return layout;
 }
 
-/// Build the same 96-byte expert table as v1. The four words here address
-/// qw, tails, tags and CSR respectively. Entries immediately follow offsets.
+// Use v1's four address slots in the order read by the LQ26 Metal descriptor.
+fn descriptor(qw: u64, tails: u64, tags: u64, csr: u64) pack.MatrixDesc {
+    return .{ .q_lo = qw, .q_hi_sgn = tails, .row_scale = tags, .pad0 = csr };
+}
+
+/// Each CSR offset array is followed immediately by its entries.
 pub fn validateTables(h: *const Header, lay: pack.ExpectedLayout, payload: []const u8, addr: u64, out: ?[]pack.ExpertDesc) !void {
     if (payload.len != h.total_file_bytes - pack.header_pad_off) return error.InvalidLaneQFileSize;
     if (out) |dst| if (dst.len != h.experts) return error.InvalidLaneQGeometry;
@@ -52,7 +56,7 @@ pub fn validateTables(h: *const Header, lay: pack.ExpectedLayout, payload: []con
             const k = if (m == 2) h.expert_width else h.hidden;
             const strips = (if (m == 2) h.hidden else h.expert_width) / 8;
             const dense = addr + (if (m == 2) 2 * @as(u64, h.experts) + e else 2 * e + m) * mat;
-            dst.* = .{ .q_lo = dense, .q_hi_sgn = dense + slabs * 256, .row_scale = dense + slabs * 320, .pad0 = addr + cursor };
+            dst.* = descriptor(dense, dense + slabs * 256, dense + slabs * 320, addr + cursor);
             const remaining = std.mem.bytesAsSlice(u32, payload[cursor..]);
             if (remaining.len < strips + 1 or remaining[0] != 0) return error.InvalidLaneQResidual;
             const entries = remaining[strips + 1 ..];

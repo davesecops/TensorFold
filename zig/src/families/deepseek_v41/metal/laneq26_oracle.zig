@@ -1,5 +1,4 @@
-//! Host-only LQ26 contract. Feed the real C packer's bytes to independent
-//! Apple9 scalar and padded simdgroup tile implementations.
+//! Host LQ26 contract for the C packer, Apple9 scalar decode and padded simdgroup tiles.
 const std = @import("std");
 const t = std.testing;
 const aq = @import("laneq3_oracle.zig");
@@ -21,6 +20,7 @@ extern fn laneq2p6_pack_mxfp4([*]const u8, [*]const u8, u32, u32, c_int, *Packed
 extern fn laneq2p6_free(*Packed) void;
 extern fn laneq2p6_gemm_bf16_oracle(*const Packed, [*]const u16, u32, [*]f32) c_int;
 extern fn laneq2p6_w13_swiglu_oracle(*const Packed, *const Packed, [*]const u16, [*]const f32, u32, f32, u32, [*]u16) c_int;
+extern fn laneq_f32_to_bf16(f32) u16;
 extern fn laneq_apply_swiglu_bf16([*]const f32, [*]const f32, [*]const f32, u32, u32, f32, u32, [*]u16) void;
 
 const book = [_]u32{
@@ -62,8 +62,7 @@ fn scalar(w: Packed, x: []const u16, y: []f32) void {
     }
 }
 
-// Unpack each lane as one little-endian 80-bit stream. Each 8x8 multiply
-// accumulates into its own FP32 tile, including inactive, zero-padded rows.
+// Unpack 80 bits per lane and accumulate 8x8 FP32 tiles including zero-padded rows.
 fn mma(w: Packed, x: []const u16, pairs: ?[]const u32, hits: usize, topk: u32, out: []f32) void {
     for (0..w.n / 8) |strip| {
         var y = std.mem.zeroes([32][8]f32);
@@ -103,6 +102,30 @@ fn mma(w: Packed, x: []const u16, pairs: ?[]const u32, hits: usize, topk: u32, o
             @memcpy(out[r * w.n + strip * 8 ..][0..8], &y[r]);
         }
     }
+}
+
+// A single output in K8 order, independent of the tile unpack, token gather and scatter.
+fn referenceMmaStore(w: Packed, n: usize, x: []const u16) u16 {
+    var sum: f32 = 0;
+    for (0..w.k / 8) |b| {
+        var dot: f32 = 0;
+        const lane = ((n / 8) * (w.k / 128) + b / 16) * 32 + (n % 8) * 4 + b / 4 % 4;
+        const mode = (w.tags[lane / 2] >> @intCast(4 * (lane % 2))) & 15;
+        for (0..8) |j| {
+            const k = b * 8 + j;
+            const code = aq.lq3Get5(w.qw[lane * 2], w.qw[lane * 2 + 1], w.tails[lane], @intCast(k / 2 % 16));
+            const value = half(book[code] >> @intCast((j % 2) * 16));
+            const weight: f16 = @floatCast(value * (modes[mode] / 128));
+            const input: f16 = @floatCast(bf(x[k]));
+            dot += @as(f32, weight) * @as(f32, input);
+        }
+        sum += dot;
+    }
+    for (w.offsets[n / 8]..w.offsets[n / 8 + 1]) |i| {
+        const v = w.entries.?[i];
+        if ((v >> 13) & 7 == n % 8) sum = @mulAdd(f32, half(v >> 16), bf(x[v & 8191]), sum);
+    }
+    return laneq_f32_to_bf16(sum);
 }
 
 fn activate(g: []const f32, u: []const f32, rw: f32, out: []u16) void {
@@ -185,14 +208,37 @@ test "laneq26 independent padded MMA versus C and Zig scalar W13, SwiGLU, AQ and
         scalar(w2, act[r * n ..], &down);
         try t.expectEqualSlices(f32, ref[r * h ..][0..h], &down);
     }
-    for (ref, y[0 .. hits * h]) |a, b| try t.expectApproxEqAbs(a, b, 0.00001);
+    for (ref, y[0 .. hits * h], 0..) |a, b, i| {
+        try t.expectApproxEqAbs(a, b, 0.00001);
+        try t.expectEqual(laneq_f32_to_bf16(a), round(a));
+        try t.expectEqual(referenceMmaStore(w2, i % h, tiled[i / h * n ..]), round(b));
+        // The K8 and four-lane sums straddle three BF16 midpoints in this fixed fixture.
+        const bits: [2]u16 = switch (i) {
+            115 => .{ 0xb63d, 0xb63e },
+            1085 => .{ 0xc002, 0xc001 },
+            1200 => .{ 0xbb34, 0xbb35 },
+            else => .{ round(a), round(a) },
+        };
+        try t.expectEqual(bits, [2]u16{ round(a), round(b) });
+    }
     // Only corrupt the MMA activation. W2 must observe the different buffer.
     @memset(&tiled, round(1));
     mma(w2, &tiled, null, hits, topk, &y);
     try t.expect(@abs(y[0] - ref[0]) > 0.01);
 }
 
-test "laneq26 AQ matches C ties, signed zero and block-wide NaN" {
+test "laneq26 E4M3 rounds halfway down and up to even with unit scale" {
+    var vals: [32]f32 = @splat(0);
+    vals[0] = 448;
+    vals[1] = 1.0625;
+    vals[2] = 1.1875;
+    vals[3] = -0.0;
+    vals[4] = -1.1875;
+    aq.actQuantBlock32(&vals);
+    for ([_]u16{ 0x43e0, 0x3f80, 0x3fa0, 0x8000, 0xbfa0 }, 0..) |bits, i| try t.expectEqual(bits, round(vals[i]));
+}
+
+test "laneq26 AQ matches C signed zero and block-wide NaN" {
     var up: [32]f32 = @splat(0);
     const gate: [32]f32 = @splat(1);
     up[0] = -0.0;
