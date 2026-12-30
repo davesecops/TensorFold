@@ -32,7 +32,7 @@ __attribute__((always_inline)) inline float dmx_fast_scale(uchar e) {
   return as_type<float>((uint(e) + 14u) << 23u);
 }
 
-// Split-scale fma(p * 2^14 * 2^(e-127), 1, acc): exact for every E8M0 byte 0..254, NaN for 255.
+// Scale fma(p * 2^14 * 2^(e-127), 1, acc): exact for E8M0 0..254 (normal FP32; subnormals FTZ on GPU), NaN for 255.
 inline float dmx_scaled_fma(float p, uchar e, float acc) {
   if (e <= 240u) return fma(p, dmx_fast_scale(e), acc);
   if (e == 255u) return NAN;

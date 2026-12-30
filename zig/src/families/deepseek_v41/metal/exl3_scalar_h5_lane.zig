@@ -1,4 +1,4 @@
-//! Wave 4.1 default Apple9 h5 MCG routed MoE lane: K-major Arm B-mcg + rotate_gu + 128T swiglu + presorted combpost.
+//! Default Apple9 h5 MCG routed MoE lane: K-major Arm B-mcg + rotate_gu + 128T swiglu + presorted combpost.
 const std = @import("std");
 const mtl = @import("metal");
 const x3 = @import("exl3_proj").exl3_projection;
@@ -69,7 +69,7 @@ pub fn scratchLayout(rows: u32, hidden: u32, expert_width: u32, topk: u32) !Scra
     };
 }
 
-/// True when `t` and `(rows, hidden, expert_width, topk, scratch_avail)` qualify for Wave 4 Apple9 scalar h5 MCG.
+/// True when `t` and `(rows, hidden, expert_width, topk, scratch_avail)` qualify for Apple9 scalar h5 MCG.
 pub fn eligible(t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, rows: u32, scratch_avail: usize, prefer_moe128: bool) bool {
     if (!t.h5_mcg or prefer_moe128 or t.count == 0 or !x3_fast.encode.routed32_default) return false;
     if (hidden < 128 or expert_width < 128 or hidden % 128 != 0 or expert_width % 128 != 0) return false;
@@ -200,10 +200,7 @@ pub fn hybridFinish(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e
         dispatchMoeRows(fp, e, hp.scratch, t.gate, at(hp.rows_plan, x3_fast.moe_rows_plan_bytes), hp.gu_sums_gate, a_gu);
     }
     e.barrier();
-    e.setPipeline(a9.swiglu_prerotate);
-    bind(e, &.{ hp.gu_sums_gate, hp.gu_sums_up, asRef(wts), pk, t.gate, t.down, hp.scratch });
-    e.setValue(xe.A9H5SwigluArgs{ .k = expert_width, .slots = hp.slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
-    e.dispatchGroups(.{ .width = (expert_width / 128 + 3) / 4, .height = hp.slots }, .{ .width = 128 });
+    xe.encodeA9H5SwigluPreRotate(a9, e, hp.gu_sums_gate, hp.gu_sums_up, wts, pk, t, hp.scratch, expert_width, hp.slots, limit);
     e.barrier();
     const a_dn = fastArgs(expert_width, hidden, hp.slots, t.count);
     if (hp.direct) {
@@ -226,7 +223,7 @@ pub fn hybridFinish(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e
     if (hc == null) e.barrier();
 }
 
-/// Complete standalone Wave 4 Apple9 scalar h5 MCG routed MoE pass (FSR Part B and full-EXL3).
+/// Complete standalone Apple9 scalar h5 MCG routed MoE pass (FSR Part B and full-EXL3).
 pub fn encodeRouted(fp: *const x3_fast.Pipelines, a9: *const xe.A9H5Pipelines, e: mtl.ComputeEncoder, t: xe.Tables, in: anytype, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, scratch: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) !void {
     const hp = try hybridStart(fp, a9, e, t, in, picks, scratch, rows, hidden, expert_width, topk);
     hybridFinish(fp, a9, e, hp, t, picks, wts, shared_down, out, rows, hidden, expert_width, topk, limit, has_shared, hc);

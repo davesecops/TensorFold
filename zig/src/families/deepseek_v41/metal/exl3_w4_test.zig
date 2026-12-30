@@ -1,4 +1,4 @@
-//! CPU oracles for Wave 4.1: K-major Arm B-mcg r1..r4, 128T hoisted swiglu, Arm A, presort, and scalar h5 dispatch.
+//! CPU oracles for Apple9 h5 MCG MoE: K-major Arm B-mcg r1..r4, 128T hoisted swiglu, Arm A, presort, and dispatch.
 const std = @import("std");
 const xe = @import("experts_exl3_a9h5.zig");
 const experts_x3 = @import("experts_exl3.zig");
@@ -259,7 +259,7 @@ test "EXL3 scratch caps Wave 4.1 K-major Arm B-mcg r1..r4 bit-exact parity, rest
     try std.testing.expectEqual(@as(usize, (2304 / 16) * 80), try mat.kStride());
     try std.testing.expectEqual(@as(usize, 80), mat.nStride());
 
-    // Verify exl3_fast_moe_rows.metal restored Wave 2 Arm B-mcg loops and removed neighbor-shuffle regression.
+    // Verify exl3_fast_moe_rows.metal uses K-major Arm B-mcg loops without neighbor-shuffle helpers.
     const fast_src = sources.core_exl3_fast;
     for ([_][]const u8{ "tf_exl3_fast_rows_loop", "tf_exl3_fast_routed_loop32<5, 1u, true>", "TF_ROWS_BLOCK TF_ROWS_BLOCK TF_ROWS_BLOCK TF_ROWS_BLOCK", "tf_exl3_fast_moe_rows_plan" }) |need|
         try std.testing.expect(std.mem.indexOf(u8, fast_src, need) != null);
@@ -267,12 +267,18 @@ test "EXL3 scratch caps Wave 4.1 K-major Arm B-mcg r1..r4 bit-exact parity, rest
         try std.testing.expect(std.mem.indexOf(u8, fast_src, banned) == null);
 
     // Verify tf_dsv41_a9_h5_swiglu_prerotate runs 128T (4 SGs/TG), hoists descriptors once, and reads picks directly.
+    try std.testing.expectEqual(xe.SwigluGrid{ .grid_x = 5, .grid_y = 6, .threads = 128 }, xe.swigluPreRotateGrid(2304, 6));
+    try std.testing.expectEqual(xe.SwigluGrid{ .grid_x = 5, .grid_y = 48, .threads = 128 }, xe.swigluPreRotateGrid(2304, 48));
+    try std.testing.expectEqual(xe.SwigluGrid{ .grid_x = 1, .grid_y = 6, .threads = 128 }, xe.swigluPreRotateGrid(512, 6));
+    try std.testing.expectEqual(xe.SwigluGrid{ .grid_x = 2, .grid_y = 6, .threads = 128 }, xe.swigluPreRotateGrid(640, 6));
+    try std.testing.expectEqual(xe.SwigluGrid{ .grid_x = 4, .grid_y = 12, .threads = 128 }, xe.swigluPreRotateGrid(2048, 12));
     const a9_src = sources.dsv41.experts_exl3;
     const sw_start = std.mem.indexOf(u8, a9_src, "[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_a9_h5_swiglu_prerotate(") orelse return error.MissingSwigluKernel;
     const sw_end = std.mem.indexOfPos(u8, a9_src, sw_start, "void tf_dsv41_a9_h5_combpost(") orelse return error.MissingCombpostKernel;
     const sw_body = a9_src[sw_start..sw_end];
-    for ([_][]const u8{ "const device ushort* g_sv = gd->sv;", "const device ushort* u_sv = ud->sv;", "const device ushort* d_su = dd->su;", "picks[row]", "(tg.x * (tptg.x / 32u) + sg) * 128u", "g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs" }) |need|
+    for ([_][]const u8{ "const device ushort* g_sv = gd->sv;", "const device ushort* u_sv = ud->sv;", "const device ushort* d_su = dd->su;", "picks[row]", "(tg.x * 4u + sg) * 128u", "g_sv, g_bias, g_signs, g_has_bias, u_sv, u_bias, u_signs, u_has_bias, d_su, d_signs" }) |need|
         try std.testing.expect(std.mem.indexOf(u8, sw_body, need) != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, sw_body, "tptg"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, sw_body, "gateup_routes"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sw_body, "gd->sv;"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sw_body, "ud->sv;"));

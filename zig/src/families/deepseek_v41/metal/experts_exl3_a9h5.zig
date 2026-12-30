@@ -14,6 +14,13 @@ pub const A9H5RotGuArgs = extern struct { k: u32, slots: u32, topk: u32, experts
 pub const A9H5SwigluArgs = extern struct { k: u32, slots: u32, experts: u32, act_quant: u32 = 1, limit: f32 = 10.0, weighted: u32 = 1, pad0: u32 = 0, pad1: u32 = 0 };
 pub const A9H5CombArgs = extern struct { rows: u32, n: u32, picks: u32, experts: u32, shared_stride: u32, y_stride: u32, has_shared: u32 = 1, has_hc: u32 = 0 };
 
+pub const SwigluGrid = struct { grid_x: u32, grid_y: u32, threads: u32 };
+
+/// 4-SG/TG launch geometry for `tf_dsv41_a9_h5_swiglu_prerotate` (512 columns/TG, 128 threads/TG).
+pub fn swigluPreRotateGrid(expert_width: u32, slots: u32) SwigluGrid {
+    return .{ .grid_x = (expert_width / 128 + 3) / 4, .grid_y = slots, .threads = 128 };
+}
+
 comptime {
     std.debug.assert(@sizeOf(A9H5PlanArgs) == 32 and @sizeOf(A9H5Job) == 40 and @sizeOf(A9H5Plan) == 4816);
     std.debug.assert(@sizeOf(A9H5Args) == 40 and @sizeOf(A9H5RotGuArgs) == 32);

@@ -109,8 +109,9 @@ test "dense MXFP4 native and grouped decode match CPU dot products across 1..16 
     defer pipes.deinit();
     // K, total N, number of independent block diagonal inputs.
     for ([_][3]u32{
-        .{ 4096, 8192, 1 }, .{ 4096, 8192, 8 },  .{ 8192, 5120, 1 },
-        .{ 5120, 2304, 1 }, .{ 1536, 32768, 1 }, .{ 1280, 32768, 1 },
+        .{ 4096, 8192, 1 },  .{ 4096, 8192, 8 },  .{ 8192, 5120, 1 },
+        .{ 5120, 2304, 1 },  .{ 5120, 512, 1 },   .{ 5120, 1280, 1 },
+        .{ 1536, 32768, 1 }, .{ 1280, 32768, 1 },
     }) |dims| try denseCase(dev, q, pipes, dims[0], dims[1], dims[2]);
 }
 
@@ -123,7 +124,7 @@ fn denseCase(dev: mtl.Device, q: mtl.Queue, pipes: mx.Pipelines, k: u32, n: u32,
     const size = try mx.bytes(k, n);
     const dest = try dev.buffer(size + 256, mtl.ResourceOptions.shared);
     defer dest.deinit();
-    const x = try dev.buffer(16 * groups * k * 2, mtl.ResourceOptions.shared);
+    const x = try dev.buffer(16 * groups * k * 2 + 16, mtl.ResourceOptions.shared);
     defer x.deinit();
     const y = try dev.buffer(16 * n * 2 + 256, mtl.ResourceOptions.shared);
     defer y.deinit();
@@ -163,20 +164,24 @@ fn denseCase(dev: mtl.Device, q: mtl.Queue, pipes: mx.Pipelines, k: u32, n: u32,
         for (dots, 0..) |dot, r| ref[r * n + j] = pkg.weights.bf16Round(dot);
     }
     for (1..17) |rows| {
-        const xb = x.slice(u16, 16 * groups * k);
-        for (0..groups) |g| @memcpy(xb[g * rows * k ..][0 .. rows * k], input[g * 16 * k ..][0 .. rows * k]);
-        const out = y.slice(u16, 16 * n + 128);
-        @memset(out, 0x7fc1);
-        const cb = q.commandBuffer();
-        const e = cb.compute(.serial);
-        try pipes.encode(e, .{ .buf = x }, .{ .buf = dest, .off = 256 }, .{ .buf = y, .off = 128 }, @intCast(rows), k, per, groups);
-        try finish(cb, e);
-        for (0..groups) |g| for (0..rows) |r| {
-            for (out[64 + (g * rows + r) * per ..][0..per], ref[r * n + g * per ..][0..per]) |got, want| {
-                try expect(widen(got) == widen(want));
-            }
-        };
-        for (out[0..64]) |v| try expect(v == 0x7fc1);
-        for (out[64 + rows * n ..]) |v| try expect(v == 0x7fc1);
+        const x_offs: []const usize = if (rows <= 2) &.{ 0, 4 } else &.{0};
+        for (x_offs) |x_off| {
+            const x_pad = x_off / 2;
+            const xb = x.slice(u16, 16 * groups * k + x_pad)[x_pad..];
+            for (0..groups) |g| @memcpy(xb[g * rows * k ..][0 .. rows * k], input[g * 16 * k ..][0 .. rows * k]);
+            const out = y.slice(u16, 16 * n + 128);
+            @memset(out, 0x7fc1);
+            const cb = q.commandBuffer();
+            const e = cb.compute(.serial);
+            try pipes.encode(e, .{ .buf = x, .off = x_off }, .{ .buf = dest, .off = 256 }, .{ .buf = y, .off = 128 }, @intCast(rows), k, per, groups);
+            try finish(cb, e);
+            for (0..groups) |g| for (0..rows) |r| {
+                for (out[64 + (g * rows + r) * per ..][0..per], ref[r * n + g * per ..][0..per]) |got, want| {
+                    try expect(widen(got) == widen(want));
+                }
+            };
+            for (out[0..64]) |v| try expect(v == 0x7fc1);
+            for (out[64 + rows * n ..]) |v| try expect(v == 0x7fc1);
+        }
     }
 }

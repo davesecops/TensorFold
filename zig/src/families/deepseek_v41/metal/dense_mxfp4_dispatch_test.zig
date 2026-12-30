@@ -223,6 +223,8 @@ const FakeMetal = struct {
     pub var live_pipes: usize = 0;
     pub var fail_lib: bool = false;
     pub var fail_pipe_at: ?usize = null;
+    pub var simd_width: usize = 32;
+    pub var max_threads: usize = 1024;
     pub var pipe_attempts: usize = 0;
     pub var last: Record = undefined;
     pub var dispatches: usize = 0;
@@ -232,6 +234,8 @@ const FakeMetal = struct {
         live_pipes = 0;
         fail_lib = false;
         fail_pipe_at = null;
+        simd_width = 32;
+        max_threads = 1024;
         pipe_attempts = 0;
         dispatches = 0;
     }
@@ -258,6 +262,12 @@ const FakeMetal = struct {
         }
         pub fn deinit(_: Pipeline) void {
             live_pipes -= 1;
+        }
+        pub fn simdWidth(_: Pipeline) usize {
+            return simd_width;
+        }
+        pub fn maxThreads(_: Pipeline) usize {
+            return max_threads;
         }
     };
 
@@ -290,7 +300,7 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
 
-    // Every Zig Kernel symbol must match its live DMX_K template instantiation 1-to-1; no dead Option C symbols.
+    // Every Zig Kernel symbol must match its live DMX_K template instantiation 1-to-1; no stale MMA symbols.
     const k_vals = std.enums.values(dmx.Kernel);
     try std.testing.expectEqual(k_vals.len, std.mem.count(u8, sources.dsv41.dense_mxfp4, "DMX_K(\""));
     for ([_][]const u8{ "tf_dsv41_dense_mx_m4_c32", "tf_dsv41_dense_mx_m16_c8", "tf_dsv41_dense_mx_m16_c16" }) |dead|
@@ -319,6 +329,20 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
         FakeMetal.reset();
         FakeMetal.fail_pipe_at = fail_idx;
         try std.testing.expectError(error.PipelineInitFailed, FakePipes.load(.{}));
+        try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
+        try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
+    }
+
+    // Refuse non-32 SIMD width and insufficient maxThreads for 64T/128T/512T kernels, unwinding all prior pipelines.
+    FakeMetal.reset();
+    FakeMetal.simd_width = 16;
+    try std.testing.expectError(error.UnsupportedDenseMxSimd, FakePipes.load(.{}));
+    try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
+    try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
+    for ([_]usize{ 32, 64, 256 }) |limit| {
+        FakeMetal.reset();
+        FakeMetal.max_threads = limit;
+        try std.testing.expectError(error.UnsupportedDenseMxSimd, FakePipes.load(.{}));
         try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_libs);
         try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);
     }
@@ -391,7 +415,17 @@ test "dense_mxfp4 PipelinesOf: unwind releases every library and pipeline on loa
     try std.testing.expectError(error.BadFp8Span, pipes.encode(.{}, .{ .buf = short_x, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g));
     try std.testing.expectError(error.BadFp8Span, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = short_v, .off = 0 }, .{ .buf = y_buf, .off = 0 }, 1, k, n, g));
     try std.testing.expectError(error.BadFp8Span, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = short_y, .off = 0 }, 1, k, n, g));
+    // Reject output aliasing input X or packed weight view, while accepting disjoint slices in the same buffer.
+    const shared_buf: FakeMetal.Buffer = .{ .id = 0x400000, .len = view_bytes + g * k * 2 + g * n * 2 + 256 };
+    const x_sz: usize = g * k * 2;
+    const y_sz: usize = g * n * 2;
+    try std.testing.expectError(error.BadFp8Alias, pipes.encode(.{}, .{ .buf = shared_buf, .off = 0 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = shared_buf, .off = x_sz - 4 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Alias, pipes.encode(.{}, .{ .buf = shared_buf, .off = y_sz - 4 }, .{ .buf = v_buf, .off = 256 }, .{ .buf = shared_buf, .off = 0 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Alias, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = shared_buf, .off = 0 }, .{ .buf = shared_buf, .off = view_bytes - 4 }, 1, k, n, g));
+    try std.testing.expectError(error.BadFp8Alias, pipes.encode(.{}, .{ .buf = x_buf, .off = 0 }, .{ .buf = shared_buf, .off = y_sz - 16 }, .{ .buf = shared_buf, .off = 0 }, 1, k, n, g));
     try std.testing.expectEqual(before_err, FakeMetal.dispatches);
+    try pipes.encode(.{}, .{ .buf = shared_buf, .off = 0 }, .{ .buf = shared_buf, .off = x_sz }, .{ .buf = shared_buf, .off = x_sz + view_bytes }, 1, k, n, g);
+    try std.testing.expectEqual(before_err + 1, FakeMetal.dispatches);
 
     pipes.deinit();
     try std.testing.expectEqual(@as(usize, 0), FakeMetal.live_pipes);

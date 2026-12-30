@@ -525,3 +525,17 @@ test "Metal launch map: NemoChonk EXL3 launches map (7 Metal 3 M1-M5 + 48 Metal 
     try std.testing.expectEqual(@as(usize, 7), m3_count);
     try std.testing.expectEqual(@as(usize, 48), nax_count);
 }
+
+test "Metal launch map: DeepSeek-V4.1 dual-layout dense MXFP4 launches map and support M1-M5" {
+    var count: usize = 0;
+    for (registry.all_metal) |d| {
+        if (!std.mem.startsWith(u8, d.name, "dsv41 dense mx ")) continue;
+        try launches.requireMapped(d);
+        try std.testing.expectEqual(d.threads, d.reserved);
+        try std.testing.expect(d.offline);
+        try std.testing.expect(launches.supported(.{ .units = false }, d));
+        try std.testing.expect(launches.supported(.{ .units = true }, d));
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 9), count);
+}

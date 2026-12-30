@@ -1,4 +1,4 @@
-//! DeepSeek V4.1's EXL3 routed experts: base TwoSum (32 thr) and Apple9 h5 MCG fast MMA (32-256 thr).
+//! DeepSeek V4.1's EXL3 routed experts: base TwoSum (32 thr) and Apple9 h5 MCG fast MMA (128-256 thr).
 const std = @import("std");
 const M = @import("limits.zig").MetalLaunch;
 

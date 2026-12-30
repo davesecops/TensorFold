@@ -38,6 +38,14 @@ pub const Kernel = enum(u8) {
             else => false,
         };
     }
+
+    pub fn threads(k: Kernel) u32 {
+        return switch (k) {
+            .g4_r1, .g4_r2 => 64,
+            .g16_c8_r1, .g16_c8_r2, .g16_c16_r1, .g16_c16_r2, .mx4_4 => 128,
+            .mx16_1, .mx16_2 => 512,
+        };
+    }
 };
 
 const kernel_count = @typeInfo(Kernel).@"enum".field_names.len;
@@ -61,23 +69,26 @@ pub fn planDispatch(rows: u32, k: u32, n: u32, groups: u32, x_align16: bool) !Di
     if (rows <= 2 and x_align16) {
         if (kc == 4) {
             const kern: Kernel = if (rows == 1) .g4_r1 else .g4_r2;
-            return .{ .kernel = kern, .kc = kc, .grid_x = n / 32, .grid_y = 1, .grid_z = groups, .threads = 64 };
+            return .{ .kernel = kern, .kc = kc, .grid_x = n / 32, .grid_y = 1, .grid_z = groups, .threads = kern.threads() };
         }
         if (total_n <= 1536) {
             const kern: Kernel = if (rows == 1) .g16_c8_r1 else .g16_c8_r2;
-            return .{ .kernel = kern, .kc = kc, .grid_x = n / 8, .grid_y = 1, .grid_z = groups, .threads = 128 };
+            return .{ .kernel = kern, .kc = kc, .grid_x = n / 8, .grid_y = 1, .grid_z = groups, .threads = kern.threads() };
         }
         const kern: Kernel = if (rows == 1) .g16_c16_r1 else .g16_c16_r2;
-        return .{ .kernel = kern, .kc = kc, .grid_x = n / 16, .grid_y = 1, .grid_z = groups, .threads = 128 };
+        return .{ .kernel = kern, .kc = kc, .grid_x = n / 16, .grid_y = 1, .grid_z = groups, .threads = kern.threads() };
     }
     const grid_y = (rows + 7) / 8;
     if (kc == 4) {
-        return .{ .kernel = .mx4_4, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = 128 };
+        const kern: Kernel = .mx4_4;
+        return .{ .kernel = kern, .kc = kc, .grid_x = n / 32, .grid_y = grid_y, .grid_z = groups, .threads = kern.threads() };
     }
     if (total_n < 1024) {
-        return .{ .kernel = .mx16_1, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
+        const kern: Kernel = .mx16_1;
+        return .{ .kernel = kern, .kc = kc, .grid_x = n / 8, .grid_y = grid_y, .grid_z = groups, .threads = kern.threads() };
     }
-    return .{ .kernel = .mx16_2, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = 512 };
+    const kern: Kernel = .mx16_2;
+    return .{ .kernel = kern, .kc = kc, .grid_x = n / 16, .grid_y = grid_y, .grid_z = groups, .threads = kern.threads() };
 }
 
 pub fn PipelinesOf(comptime M: type) type {
@@ -96,8 +107,10 @@ pub fn PipelinesOf(comptime M: type) type {
             var made: usize = 0;
             errdefer for (pipes[0..made]) |pipe| pipe.deinit();
             inline for (std.enums.values(Kernel), 0..) |k, i| {
-                pipes[i] = try M.Pipeline.init(device, lib, k.symbol(), false);
+                const pipe = try M.Pipeline.init(device, lib, k.symbol(), false);
+                pipes[i] = pipe;
                 made += 1;
+                if (pipe.simdWidth() != 32 or pipe.maxThreads() < k.threads()) return error.UnsupportedDenseMxSimd;
             }
             return .{ .pipes = pipes };
         }
@@ -111,9 +124,14 @@ pub fn PipelinesOf(comptime M: type) type {
             const plan = try planDispatch(rows, k, n, groups, (x.off % 16) == 0);
             const count = try std.math.mul(u32, try std.math.mul(u32, k, n), groups);
             const w_bytes: usize = @as(usize, count) / 2;
-            try shape.span(x.off, x.buf.length(), @as(usize, groups) * rows * k * 2, 4);
-            try shape.span(view.off, view.buf.length(), @as(usize, count / 32) * 33, 16);
-            try shape.span(y.off, y.buf.length(), @as(usize, groups) * rows * n * 2, 4);
+            const x_bytes: usize = @as(usize, groups) * rows * k * 2;
+            const view_bytes: usize = @as(usize, count / 32) * 33;
+            const y_bytes: usize = @as(usize, groups) * rows * n * 2;
+            try shape.span(x.off, x.buf.length(), x_bytes, 4);
+            try shape.span(view.off, view.buf.length(), view_bytes, 16);
+            try shape.span(y.off, y.buf.length(), y_bytes, 4);
+            try disjoint(BufRef, y, y_bytes, x, x_bytes);
+            try disjoint(BufRef, y, y_bytes, view, view_bytes);
             e.setPipeline(p.pipes[@backingInt(plan.kernel)]);
             e.setBuffer(x.buf, x.off, 0);
             e.setBuffer(view.buf, view.off + if (plan.kernel.isMma()) w_bytes else 0, 1);
@@ -126,6 +144,13 @@ pub fn PipelinesOf(comptime M: type) type {
 }
 
 pub const Pipelines = PipelinesOf(mtl);
+
+fn disjoint(comptime B: type, a: B, an: usize, b: B, bn: usize) !void {
+    if (a.buf.id != b.buf.id) return;
+    if (a.off <= b.off) {
+        if (b.off - a.off < an) return error.BadFp8Alias;
+    } else if (a.off - b.off < bn) return error.BadFp8Alias;
+}
 
 pub fn bytes(k: u32, n: u32) !usize {
     if (n == 0 or n % 32 != 0 or k == 0 or k % 32 != 0) return error.BadDenseMxShape;

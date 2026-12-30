@@ -187,6 +187,8 @@ pub const A9H5Args = a9h5.A9H5Args;
 pub const A9H5RotGuArgs = a9h5.A9H5RotGuArgs;
 pub const A9H5SwigluArgs = a9h5.A9H5SwigluArgs;
 pub const A9H5CombArgs = a9h5.A9H5CombArgs;
+pub const SwigluGrid = a9h5.SwigluGrid;
+pub const swigluPreRotateGrid = a9h5.swigluPreRotateGrid;
 pub const A9H5Walk = a9h5.A9H5Walk;
 pub const RouteStats = a9h5.RouteStats;
 pub const a9H5Lane = a9h5.a9H5Lane;
@@ -406,6 +408,15 @@ fn dispatchA9H5Matmul(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, x_ref: Ref
     e.dispatchIndirect(plan_ref.buf, plan_ref.off + ind_off + 16, .{ .width = 128 });
 }
 
+/// Encode 4-SG/TG SwiGLU + act_quant + down prerotate shared by the scalar and MMA Apple9 h5 MCG lanes.
+pub fn encodeA9H5SwigluPreRotate(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, gu_sums_gate: Ref, gu_sums_up: Ref, wts: anytype, picks: Ref, t: Tables, rotated: Ref, expert_width: u32, n_slots: u32, limit: f32) void {
+    const g = swigluPreRotateGrid(expert_width, n_slots);
+    e.setPipeline(p.swiglu_prerotate);
+    bind(e, &.{ gu_sums_gate, gu_sums_up, asRef(wts), picks, t.gate, t.down, rotated });
+    e.setValue(A9H5SwigluArgs{ .k = expert_width, .slots = n_slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
+    e.dispatchGroups(.{ .width = g.grid_x, .height = g.grid_y }, .{ .width = g.threads });
+}
+
 /// Waves 4-7 after Wave 3 (closes Wave 3 with barrier): gate+up MMA -> SwiGLU+prerotate -> down MMA -> combpost.
 pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: HybridA9H5Plan, t: Tables, picks: anytype, wts: anytype, shared_down: anytype, out: anytype, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool, hc: ?x3_fast.encode.HcPost) void {
     const pk = asRef(picks);
@@ -413,10 +424,7 @@ pub fn hybridA9H5Finish(p: *const A9H5Pipelines, e: mtl.ComputeEncoder, hp: Hybr
     e.barrier();
     dispatchA9H5Matmul(p, e, hp.scratch, t.gate, pk, hp.plan_ref, hp.gu_sums_gate, .{ .k = hidden, .n = expert_width, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 0, .x_slot_stride = @as(u64, hp.slots) * hidden, .y_slot_stride = @as(u64, hp.slots) * expert_width }, @offsetOf(A9H5Plan, "ind_gu"), 2);
     e.barrier();
-    e.setPipeline(p.swiglu_prerotate);
-    bind(e, &.{ hp.gu_sums_gate, hp.gu_sums_up, asRef(wts), pk, t.gate, t.down, hp.scratch });
-    e.setValue(A9H5SwigluArgs{ .k = expert_width, .slots = hp.slots, .experts = t.count, .act_quant = 1, .limit = limit, .weighted = 1 }, 7);
-    e.dispatchGroups(.{ .width = (expert_width / 128 + 3) / 4, .height = hp.slots }, .{ .width = 128 });
+    encodeA9H5SwigluPreRotate(p, e, hp.gu_sums_gate, hp.gu_sums_up, wts, pk, t, hp.scratch, expert_width, hp.slots, limit);
     e.barrier();
     dispatchA9H5Matmul(p, e, hp.scratch, t.down, pk, hp.plan_ref, hp.dn_sums, .{ .k = expert_width, .n = hidden, .slots = hp.slots, .experts = t.count, .direct = @intFromBool(hp.direct), .is_down = 1, .x_slot_stride = 0, .y_slot_stride = 0 }, @offsetOf(A9H5Plan, "ind_dn"), 1);
     e.barrier();

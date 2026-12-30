@@ -410,12 +410,12 @@ template <typename Ptr>
     const device TfExl3Expert* gate_desc [[buffer(4)]], const device TfExl3Expert* down_desc [[buffer(5)]],
     device half* rotated [[buffer(6)]], constant TfA9H5SwigluArgs& d [[buffer(7)]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tptg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+    uint3 tg [[threadgroup_position_in_grid]]) {
   const uint row = tg.y;
   if (row >= d.slots) return;
   const uint ex = picks[row];
   if (ex >= d.experts) return;
-  const uint base = (tg.x * (tptg.x / 32u) + sg) * 128u;
+  const uint base = (tg.x * 4u + sg) * 128u;
   if (base >= d.k) return;
   const device TfExl3Expert* gd = gate_desc + ex;
   const device TfExl3Expert* ud = gate_desc + ex + d.experts;
