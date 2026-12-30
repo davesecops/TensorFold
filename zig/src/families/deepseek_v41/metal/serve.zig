@@ -98,17 +98,18 @@ pub const Options = struct {
 /// A position's draft candidates the pass keeps (the shape the lanes size their buffers by).
 const candidates = 64;
 
-/// EXL3 verifies at most eight rows: the fast-decode contract's `rows <= 8` and a block drafter's block + 1.
+/// Full EXL3 retains the eight-row dense fast-decode contract.
 pub const exl3_forward_rows: u32 = 8;
 
-/// The widest decode window a pack may verify: eight for EXL3 or hybrid EXL3 routed experts, the release's sixteen otherwise.
-pub fn forwardRowsFor(c: *const host.config.Config, hybrid_exl3: bool) u32 {
-    return if (c.format == .exl3 or hybrid_exl3) @min(pipelines.max_rows, exl3_forward_rows) else pipelines.max_rows;
+/// The hybrid pack uses release dense projections. Limit its window independently for paired runs.
+pub fn forwardRowsFor(c: *const host.config.Config, hybrid_exl3: bool, raw: ?[]const u8) !u32 {
+    if (c.format == .exl3 or !hybrid_exl3) return forwardRows(c);
+    return @min(pipelines.max_rows, try environment.value(u32, "TF_DSV41_HYBRID_EXL3_FORWARD_ROWS", raw, 16));
 }
 
 /// The widest decode window a pack may verify: eight for EXL3, the release's sixteen otherwise.
 pub fn forwardRows(c: *const host.config.Config) u32 {
-    return forwardRowsFor(c, false);
+    return if (c.format == .exl3) @min(pipelines.max_rows, exl3_forward_rows) else pipelines.max_rows;
 }
 
 /// Effective DSpine2 tail slots: explicit `TF_DSV41_DRAFT_DEPTH` wins, else cap at `forward_rows - 1`.
@@ -116,6 +117,16 @@ pub fn effectiveTailSlots(block_size: u32, forward_rows: u32, env_cap: ?usize) u
     if (env_cap) |cap| return @intCast(@max(1, @min(cap, block_size)));
     if (forward_rows <= 1) return @max(1, block_size);
     return @max(1, @min(block_size, forward_rows - 1));
+}
+
+/// Separate SSD launch limits and DSpine2 pass shapes, preserving the original 8-row, 7-draft key.
+fn hybridPassIdentity(id: u64, launch_rows: u32, rows: u32, slots: ?u32) u64 {
+    if (id == 0) return id;
+    const key = if (launch_rows < pipelines.max_rows) std.hash.Wyhash.hash(id, "ssd-8") | 1 else id;
+    const active = slots orelse return key;
+    if (rows == exl3_forward_rows and active == exl3_forward_rows - 1) return key;
+    const shape = [_]u32{ rows, active };
+    return std.hash.Wyhash.hash(key, std.mem.asBytes(&shape)) | 1;
 }
 
 /// Unwired target memory estimate including optional NVFP4 Split-K `parts` buffer (`16,908,288` B when active).
@@ -132,6 +143,7 @@ pub const Metal = struct {
     a: Allocator,
     parts: Parts,
     opt: Options,
+    forward_rows: u32,
     t: *target_.Target,
     dp: ?*dspark.Pass = null,
     ds2: ?*dspine2.Pass = null,
@@ -152,9 +164,15 @@ pub const Metal = struct {
     pub fn open(a: Allocator, parts: Parts, opt: Options) !*Metal {
         const m = try a.create(Metal);
         errdefer a.destroy(m);
-        m.* = .{ .a = a, .parts = parts, .opt = opt, .t = undefined };
+        const layers = parts.env.model.layers;
+        const hybrid = layers.len > 0 and layers[0].x3_routed != null;
+        const rows = try forwardRowsFor(parts.env.c, hybrid, environment.rawText("TF_DSV41_HYBRID_EXL3_FORWARD_ROWS"));
+        m.* = .{ .a = a, .parts = parts, .opt = opt, .forward_rows = rows, .t = undefined };
         m.t = try target_.Target.init(a, parts.env, .{ .slots = opt.slots, .limit = opt.limit, .prompt = opt.prompt, .cache_bytes = opt.cache_bytes, .resident = parts.resident, .pool = opt.pool, .front = parts.front, .front_timing = opt.front_timing, .dspine2 = opt.drafts and parts.dspine2 != null });
         errdefer m.t.deinit();
+        m.forward_rows = @min(rows, m.t.launch_rows);
+        if (rows > m.forward_rows) std.log.warn("dsv41 metal: SSD expert pool limits decode to {d} rows", .{m.forward_rows});
+        if (hybrid) std.log.info("dsv41 metal: hybrid EXL3 verify cap {d} rows", .{m.forward_rows});
         m.joinFp4Resident();
         errdefer m.leaveFp4Resident();
         if (opt.round_prof) {
@@ -172,7 +190,7 @@ pub const Metal = struct {
             if (parts.dspine2) |w| {
                 m.ds2 = try dspine2.Pass.init(a, e.device, e.queue, e.c, e.p, e.s, e.tables, parts.top, w, m.t, opt.slots);
                 if (!m.ds2.?.tail_slots_from_env) {
-                    m.ds2.?.tail_slots = effectiveTailSlots(w.dc.block_size, forwardRowsFor(e.c, m.hasHybridExl3()), null);
+                    m.ds2.?.tail_slots = effectiveTailSlots(w.dc.block_size, m.forward_rows, null);
                 }
                 if (opt.early) m.early_ds2 = try early_ds2_.Early.init(a, m.ds2.?);
                 m.ds2.?.early = m.early_ds2;
@@ -189,6 +207,7 @@ pub const Metal = struct {
         }
         try m.holdWarm();
         m.logBudget() catch |err| std.log.warn("dsv41 budget: {t}", .{err});
+        if (hybrid) m.opt.identity = hybridPassIdentity(opt.identity, m.t.launch_rows, m.forward_rows, if (m.ds2) |d| d.tail_slots else null);
         return m;
     }
 
@@ -223,11 +242,7 @@ pub const Metal = struct {
         return if (m.warm != null) .{ .ctx = &m.warm.?, .tick = mtl.keepalive.Target.tick, .probe = mtl.keepalive.Target.busy } else null;
     }
 
-    fn hasHybridExl3(m: *const Metal) bool {
-        return m.parts.env.model.layers.len > 0 and m.parts.env.model.layers[0].x3_routed != null;
-    }
-
-    /// The lanes' view: one slot a stream, rows of 16 a forward (8 for EXL3 or hybrid EXL3), the release's DSpark shape on one device.
+    /// One slot per stream. The verify window may include context copies beyond the drafter's block.
     pub fn model(m: *Metal) serve_lanes.Model {
         const dshape = m.dsparkShape();
         return .{
@@ -239,7 +254,7 @@ pub const Metal = struct {
             .world = 1,
             .prefill_step = m.opt.prompt.chunk,
             .solo_prefill_step = m.opt.prompt.solo_chunk,
-            .forward_rows = forwardRowsFor(m.parts.env.c, m.hasHybridExl3()),
+            .forward_rows = m.forward_rows,
             .shape = dshape,
             .target = targetFn,
             .pass = passFn,
@@ -435,16 +450,34 @@ test "dsv41 metal serve: an EXL3 pack keeps its store but advertises no speculat
     try std.testing.expectEqual(@as(u32, 8), forwardRows(&c));
 }
 
-test "serve: effectiveTailSlots auto-caps EXL3/hybrid to forward_rows - 1 while honoring explicit env" {
-    // Hybrid EXL3 / EXL3 (forward_rows = 8): 1 anchor + 7 drafts = 8 verify rows -> cap at 7 when env unset
+test {
+    _ = @import("target_launch.zig");
+}
+
+test "serve: hybrid DSpine2 calibration distinguishes wider passes and leaves unnamed tables alone" {
+    try std.testing.expectEqual(0, hybridPassIdentity(0, 16, 16, 8));
+    try std.testing.expectEqual(17, hybridPassIdentity(17, 16, 8, 7));
+    try std.testing.expectEqual(17, hybridPassIdentity(17, 16, 16, null));
+    try std.testing.expect(hybridPassIdentity(17, 8, 8, null) != 17);
+    try std.testing.expect(hybridPassIdentity(17, 16, 16, 8) != 17);
+    try std.testing.expect(hybridPassIdentity(17, 16, 16, 8) != hybridPassIdentity(17, 16, 16, 4));
+    try std.testing.expect(hybridPassIdentity(17, 16, 16, 8) != hybridPassIdentity(17, 16, 8, 8));
+    for ([_]u32{ 8, 16 }) |launch_rows| {
+        const normal = hybridPassIdentity(17, launch_rows, 8, 7);
+        try std.testing.expect(normal != hybridPassIdentity(17, launch_rows, 8, 4));
+        try std.testing.expect(normal != hybridPassIdentity(17, launch_rows, 8, 8));
+    }
+}
+
+test "serve: an eight-row window fits seven proposals and a wider one still caps DSpine2 at its block" {
     try std.testing.expectEqual(@as(u32, 7), effectiveTailSlots(8, 8, null));
-    // FP8 / BF16 (forward_rows = 16): full 8-slot block fits in 9 <= 16 verify rows
     try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 16, null));
     // Explicit TF_DSV41_DRAFT_DEPTH override always wins (clamped to 1..block_size)
     try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 8));
     try std.testing.expectEqual(@as(u32, 4), effectiveTailSlots(8, 16, 4));
     try std.testing.expectEqual(@as(u32, 1), effectiveTailSlots(8, 8, 0));
     try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 8, 64));
+    try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 16, 15));
     // Defensive forward_rows <= 1 fallback
     try std.testing.expectEqual(@as(u32, 8), effectiveTailSlots(8, 1, null));
 }

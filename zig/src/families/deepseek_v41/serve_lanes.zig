@@ -159,7 +159,8 @@ pub const Served = struct {
             cal.path = got.path;
         }
         s.costs = cal.costs;
-        std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
+        const last: i64 = @intCast(@min(16, s.costs.verify.len));
+        std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / {d} rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", last, s.costs.windowMs(1), s.costs.windowMs(last), s.costs.draft });
         var pass = backend.pass(backend.ptr) orelse s.nd.pass();
         var tgt = backend.target(backend.ptr);
         s.phases = try ph.Phases.fromEnv(gpa);

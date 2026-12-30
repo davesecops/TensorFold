@@ -66,9 +66,13 @@ const TwinModel = struct {
     }
 
     fn openWith(slots: u32, mode: []const u8) !serve_lanes.Model {
+        return openDims(slots, mode, .{});
+    }
+
+    fn openDims(slots: u32, mode: []const u8, dims: twin.Dims) !serve_lanes.Model {
         const b = try gpa.create(TwinModel);
         errdefer gpa.destroy(b);
-        b.t = try twin.Twin.init(gpa, .{}, slots);
+        b.t = try twin.Twin.init(gpa, dims, slots);
         errdefer b.t.deinit();
         b.d = try twin.Drafter.init(gpa, b.t, slots);
         return .{ .ptr = b, .name = "dsv41-twin", .slots = slots, .limit = 4096, .world = 1, .prefill_step = 16, .forward_rows = 16, .shape = b.d.shape, .target = target, .pass = pass, .calibrate = calibrate, .close = close, .calib = .{ .mode = mode } };
@@ -102,6 +106,22 @@ const TwinModel = struct {
 
 const max_new = 40;
 const prompts = [_][]const u32{ &.{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 }, &.{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9 } };
+
+test "serve lanes: a wider window admits hybrid copies without growing the draft block" {
+    for ([_]u32{ 8, 16 }) |width| {
+        var m = try TwinModel.openDims(1, "default", .{ .block = 8 });
+        m.hybrid_default = true;
+        m.forward_rows = width;
+        const s = try serve_lanes.Served.open(gpa, io, m, ".", null);
+        defer serve_lanes.Served.close(s);
+        try std.testing.expectEqual(width == 16, s.x.policy.depth.set.hybrid.enabled);
+        try std.testing.expectEqual(8, s.x.opts.shape.block);
+        try std.testing.expectEqual(@as(usize, if (width == 16) 15 else 8), s.x.policy.depth.set.cap);
+        try std.testing.expect(s.x.policy.depth.sampled_cal != null);
+        try std.testing.expectEqual(width - 1, s.cfg.most_drafts);
+        try std.testing.expectEqual(width - 1, s.cfg.max_copy);
+    }
+}
 
 /// Each request on its own, then all together; every reply returned in `out` (gpa-owned).
 fn serve(e: api.Engine, drafts: bool, together: bool, out: *[prompts.len][]u32, drafted: *u64) !void {

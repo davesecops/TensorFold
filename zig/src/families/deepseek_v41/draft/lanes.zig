@@ -370,7 +370,8 @@ pub const Lanes = struct {
             g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows };
             c.* = o.sampled;
             @memcpy(o.drafts, tokens[1..]);
-            if (x.policy.depth.set.hybrid.enabled) st.hybrid.recordWindow(tokens.len, parents, st.mtp_n);
+            // Standalone lookup can match the held tokens without selecting the hybrid proposal.
+            if (x.policy.depth.set.hybrid.enabled and w.drafted and dsparkRound(st, w, parents)) st.hybrid.recordWindow(tokens.len, parents, st.mtp_n);
         }
         if (x.spec != null) x.armSpec(windows, segs);
         var began: ?i96 = null;

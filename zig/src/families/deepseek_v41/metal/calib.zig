@@ -120,7 +120,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
         .pass = s.pass,
         .slots = s.slots,
         .limit = s.limit,
-        .rows = @min(cm.max_rows, pipelines.max_rows),
+        .rows = @min(cm.max_rows, s.t.launch_rows),
         .world = 1,
         .vocab = s.vocab,
         .shape = s.shape,
@@ -130,7 +130,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
         .drop_window = Rig.drop,
         .detach = Rig.detach,
         .ingest = if (s.pass != null) Rig.ingest else null,
-        .wide = &cm.launch_wide,
+        .wide = if (s.t.launch_rows < pipelines.max_rows) &.{} else &cm.launch_wide,
         .base = cm.launch_bound,
         .store = std.ascii.eqlIgnoreCase(mode, "zig"),
     };

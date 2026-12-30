@@ -88,3 +88,26 @@ If starting from raw release Engram shards without `engram-manifest.json`, build
 - **Diagnostics**: Set `TF_DSV41_ROUND_PROF=1` to log per-round host and GPU decode timings.
 
 For Linux CUDA setup and AOT asset generation, see [deepseek-v41-cuda.md](deepseek-v41-cuda.md).
+
+## Hybrid EXL3 verify width (#177)
+
+With release dense weights and `TF_DSV41_HYBRID_EXL3_DIR`, Metal defaults to 16 rows.
+Set `TF_DSV41_HYBRID_EXL3_FORWARD_ROWS=8` for the old ceiling. Only 8 and 16 are legal.
+Full EXL3 stays at 8 and plain release stays at 16. With one slot and default cost settings,
+8 fits the anchor and seven drafts. At 16, DSpine2-b8 supplies up to eight proposals.
+Hybrid Spark can append seven copies or replace a weak suffix earlier. Standalone lookup
+can offer up to 15 copies. The target verifies every token and depth pricing can trim the offer.
+
+The existing 16-row launch, scratch, mirrored KV slack, taps and rollback storage cover this
+width without increasing the target allocation. Six experts per row need 96 routed slots and
+192 gate/up outputs. An SSD expert pool with unpinned layers needs 96 dynamic slots on the
+published model. Smaller pools automatically retain eight rows for verification, shared launches
+and calibration. At 24 or 32, even the fast plan's 108 and 224 limits would be exceeded.
+Wider single windows also need new target and CSA2 plans, KV sizing and calibration.
+The 64-row shared draft buffers and multi-slot calibration totals do not grant that capacity.
+
+Wave 4.2 A1 measured 42.6 ms for 8 rows and 72.9 ms for 16 (5.33 and 4.56 ms/row).
+The extra 30.3 ms pays only with enough additional matches. Compare 8/16/16/8 with
+`TF_DSV41_CALIB=measure`, leaving `TF_DSV41_DRAFT_DEPTH` and `TF_DSV41_HYBRID_SPARK` unset.
+Hold prompts, seeds and sampling fixed. Check output hashes against `draft:false` and compare
+accepted tokens, row histograms excluding probes, step times and OPSI before declaring a win.

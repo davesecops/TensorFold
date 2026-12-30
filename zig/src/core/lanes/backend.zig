@@ -16,6 +16,7 @@ pub const Window = struct {
     tokens: []const u32, // drafts known on the host (forced, copied, tree); empty when held > 0
     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
     positions: []const u64, // the absolute position each row's draw is keyed at
+    drafted: bool = false, // the planner selected the head, whether its drafts are held or on the host
     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
     masks: []const u32 = &.{}, // structured output: each row's allowed-token bits (rows x words, lanes/grammar.zig); empty: none
 

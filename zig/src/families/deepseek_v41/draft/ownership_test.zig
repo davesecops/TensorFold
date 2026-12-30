@@ -5,6 +5,8 @@ fn initCase(a: std.mem.Allocator, t: *twin.Twin, d: *twin.Drafter) !void {
     var verify: [64]f64 = @splat(20);
     const x = try ln.Lanes.init(a, t.target(), d.pass(), .{ .verify = &verify, .draft = 1 }, .{ .shape = d.shape, .slots = 4, .spec = .{ .on = true } });
     defer x.deinit();
+    const hybrid = try ln.Lanes.init(a, t.target(), d.pass(), .{ .verify = &verify, .draft = 1 }, .{ .shape = d.shape, .slots = 1, .spec = .{ .on = true }, .depth = .{ .sampled_cal = true, .hybrid = .{ .enabled = true, .max_rows = 16 } } });
+    defer hybrid.deinit();
 }
 test "Draft state: lane adapter initialization unwinds every allocation failure" {
     const a = std.testing.allocator;

@@ -7,8 +7,8 @@ const hs = @import("hybrid_spark.zig");
 const calib = @import("calib.zig");
 const t = std.testing;
 
-test "Hybrid Spark verifier: full 32/64 rows, sampled shared windows and rejected copy-tail keep" {
-    for ([_]usize{ 32, 64 }) |width| {
+test "Hybrid Spark verifier: wide sampled shared windows and rejected copy-tail keep" {
+    for ([_]usize{ 9, 10, 11, 12, 13, 14, 15, 16, 32, 64 }) |width| {
         for ([_]?lanes.Sampling{ null, .{ .seed = 11, .temperature = 0.7, .top_p = 0.9 } }) |sampling| {
             for ([_]bool{ false, true }) |corrupt| try check(width, sampling, corrupt);
         }
@@ -16,6 +16,7 @@ test "Hybrid Spark verifier: full 32/64 rows, sampled shared windows and rejecte
 }
 
 fn check(width: usize, sampling: ?lanes.Sampling, corrupt: bool) !void {
+    const reject = if (width > 16) width - 6 else width - 2;
     const a = t.allocator;
     const target = try twin.Twin.init(a, .{}, 2);
     defer target.deinit();
@@ -46,9 +47,9 @@ fn check(width: usize, sampling: ?lanes.Sampling, corrupt: bool) !void {
         st.n = @intCast(width - 1);
         st.mtp_n = 5;
         st.hybrid.last_from_ctx = true;
-        if (corrupt) st.held[width - 6] = (st.held[width - 6] + 1) % target.dims.vocab;
+        if (corrupt) st.held[reject] = (st.held[reject] + 1) % target.dims.vocab;
         for (positions[j][0..width], 0..) |*p, i| p.* = prompt.len + 1 + i;
-        windows[j] = .{ .stream = s, .pending = wants[j][0], .held = st.n, .tokens = &.{}, .parents = null, .positions = positions[j][0..width] };
+        windows[j] = .{ .stream = s, .pending = wants[j][0], .held = st.n, .tokens = &.{}, .parents = null, .positions = positions[j][0..width], .drafted = true };
         results[j] = .{ .sampled = sampled[j][0..width], .drafts = drafts[j][0 .. width - 1] };
     }
     defer for (&ss, wants) |*s, want| {
@@ -64,7 +65,7 @@ fn check(width: usize, sampling: ?lanes.Sampling, corrupt: bool) !void {
     for (results, wants, 0..) |r, want, j| {
         var n: usize = 1;
         while (n < width and r.drafts[n - 1] == r.sampled[n - 1]) : (n += 1) {}
-        try t.expectEqual(if (corrupt) width - 5 else width, n);
+        try t.expectEqual(if (corrupt) reject + 1 else width, n);
         try t.expectEqualSlices(u32, want[1 .. n + 1], r.sampled[0..n]);
         kept[j] = path[0..n];
     }
@@ -93,5 +94,85 @@ test "Hybrid Spark graft: all available 32/64-row tail positions are appended wi
         try t.expect(state.last_from_ctx);
         try t.expectEqual(width - 1, n);
         try t.expectEqualSlices(u32, ctx[1..width], held[0..n]);
+    }
+}
+
+const PrefixPass = struct {
+    prefix: usize,
+    const iface = @import("iface.zig");
+
+    fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) !void {
+        const p: *PrefixPass = @ptrCast(@alignCast(ptr));
+        for (asks, out) |ask, o| {
+            try t.expectEqual(8, o.drafts.len);
+            for (o.drafts, o.conf, 0..) |*tok, *q, j| {
+                tok.* = if (j < p.prefix) (ask.anchor + @as(u32, @intCast(j)) + 1) % 24 else 30;
+                q.* = if (j < p.prefix) 0.95 else 0.01;
+            }
+        }
+    }
+};
+
+test "Hybrid Spark on DSpine2 credits only its own verified copies and preserves serial tokens" {
+    const a = t.allocator;
+    const smp: lanes.Sampling = .{ .seed = 42, .temperature = 1, .top_p = 0.9 };
+    const target = try twin.Twin.init(a, .{ .block = 8, .head = 0, .bigram = 0 }, 1);
+    defer target.deinit();
+    var prompt: [34]u32 = undefined;
+    for (&prompt, 0..) |*token, j| {
+        token.* = @intCast(j % 24);
+        target.bigram[token.* * target.dims.vocab + (token.* + 1) % 24] = 100;
+    }
+    const serial = try target.serial(0, &prompt, 48, smp, null);
+    defer a.free(serial);
+    const Case = struct { prefix: usize, trim: bool = false, lookup_width: ?u32 = null, lane_alloc: bool = false };
+    for ([_]Case{
+        .{ .prefix = 0 },                     .{ .prefix = 0, .trim = true },
+        .{ .prefix = 2 },                     .{ .prefix = 2, .trim = true },
+        .{ .prefix = 8 },                     .{ .prefix = 8, .trim = true },
+        .{ .prefix = 2, .lookup_width = 8 },  .{ .prefix = 2, .lookup_width = 16 },
+        .{ .prefix = 2, .lane_alloc = true }, .{ .prefix = 2, .lane_alloc = true, .lookup_width = 16 },
+    }) |case| {
+        const prefix = case.prefix;
+        const trim = case.trim;
+        const width = case.lookup_width orelse 16;
+        var pass: PrefixPass = .{ .prefix = prefix };
+        var nd: @import("drive.zig").NoDraft = .{};
+        var vt = nd.pass().vtable.*;
+        vt.propose = PrefixPass.propose;
+        var verify: [16]f64 = @splat(20);
+        if (trim and prefix == 0) verify[0] = 1; // the first copy costs too much to verify
+        const x = try ln.Lanes.init(a, target.target(), .{ .ptr = &pass, .vtable = &vt }, .{ .verify = &verify, .draft = 1 }, .{
+            .shape = .{ .block = 8 },
+            .lane_alloc = case.lane_alloc,
+            .slots = 1,
+            .depth = .{ .cap = if (trim) @max(prefix, 1) else width - 1, .sampled_cal = true, .hybrid = .{ .enabled = width == 16, .max_rows = width, .contains = true, .copy_logistic = true } },
+        });
+        defer x.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var cfg = try lanes.Config.init(a, try x.model(arena.allocator(), 64), width, width - 1);
+        defer cfg.deinit(a);
+        var clock: lanes.fake.FixedClock = .{};
+        var e = lanes.Engine.init(a, &cfg, x.backend(), clock.clock());
+        defer e.deinit();
+        x.attach(&e);
+        var lookup = try lanes.SuffixLookup.init(a, .{ .min_match = 4 });
+        defer lookup.deinit();
+        var s = try lanes.Stream.init(a, .{ .id = "copy", .prompt = &prompt, .max_new = 48, .sampling = smp, .drafts = true, .proposer = if (case.lookup_width != null) lookup.proposer() else null });
+        defer s.deinit(a);
+        try e.addStream(&s);
+        try e.step();
+        const k = if (trim) prefix else width - 1;
+        try t.expectEqual(k, e.drafted);
+        try t.expectEqual(k, e.accepted);
+        const standalone = case.lookup_width != null;
+        if (standalone) try t.expectEqual(@as(i64, @intCast(k)), lookup.accepted_tokens);
+        const credited: f64 = @floatFromInt(if (standalone) 0 else k - prefix);
+        const hybrid = &x.state(&s).?.hybrid;
+        try t.expectEqual(credited, hybrid.ctx_kept);
+        try t.expectEqual(credited, hybrid.ctx_tried);
+        while (e.activeCount() > 0) try e.step();
+        try t.expectEqualSlices(u32, serial, s.emitted());
     }
 }

@@ -30,7 +30,6 @@ const iface = host.iface;
 const lanes = host.lanes;
 const Config = host.config.Config;
 const Allocator = std.mem.Allocator;
-const R = pipelines.max_rows;
 /// The shortest system part kept on its own for later conversations.
 const min_shared: usize = 256;
 /// What the target reads and borrows: the device, kernels, RoPE tables, layer scratch, weights and Engram rows.
@@ -75,6 +74,7 @@ pub const Slot = @import("target_slot.zig").Slot;
 pub const Target = struct {
     a: Allocator,
     env: Env,
+    launch_rows: u32 = pipelines.max_rows,
     opt: Options,
     b: forward.Bufs,
     pr: ?prompt.Prompt = null,
@@ -110,6 +110,7 @@ pub const Target = struct {
         const t = try a.create(Target);
         errdefer a.destroy(t);
         t.* = .{ .a = a, .env = env, .opt = opt, .b = undefined, .pr = null, .front = null, .slots = &.{}, .cache = .{ .a = a, .cap = opt.cache_bytes } };
+        t.launch_rows = launch_.rowLimit(&env);
         t.b = try forward.Bufs.init(env.device, c);
         errdefer t.b.deinit();
         errdefer if (t.pr) |*p| p.deinit();
@@ -445,13 +446,10 @@ pub const Target = struct {
         return e;
     }
 
-    // windows ------------------------------------------------------------------------------------------------------
-
-    /// A round's windows: slots' rows share a launch (up to R rows, a slot once), each launch one forward.
+    /// Tree branches run first on shadow slots, then each group of linear windows shares one forward.
     fn window(ptr: *anyopaque, segments: []const iface.Segment, choices: [][]u32) anyerror!void {
         const t = self(ptr);
         try t.drainBehind();
-        // the tree windows (parents not one chain) run first, together: their branches on shadow slots
         try t.tree.window(t, segments, choices);
         var from: usize = 0;
         while (from < segments.len) {
@@ -459,23 +457,12 @@ pub const Target = struct {
                 from += 1;
                 continue;
             }
-            var rows: usize = 0;
-            var to = from;
-            while (to < segments.len) : (to += 1) {
-                const g = segments[to];
-                if (g.slot >= t.slots.len) return error.NoSlot;
-                if (tree_.branched(g)) break;
-                if (to > from and (rows + g.tokens.len > R or dup(segments[from..to], g.slot))) break;
-                rows += g.tokens.len;
-            }
+            const to = from + try launch_.groupSize(segments[from..], t.slots.len, t.launch_rows);
             try t.windowGroup(segments[from..to], choices[from..to]);
             from = to;
         }
     }
 
-    const dup = launch_.duplicateSlot;
-
-    /// One launch over the rows of these segments (distinct slots, at most R rows in all).
     fn windowGroup(t: *Target, group: []const iface.Segment, choices: [][]u32) !void {
         if (t.front) |fs| return tail_target.windowGroup(t, fs, group, choices);
         const c = t.env.c;
@@ -486,7 +473,7 @@ pub const Target = struct {
             const n = g.tokens.len;
             if (!s.live) return error.SlotNotLive;
             if (g.start != s.hist.items.len) return error.PositionMismatch;
-            if (n == 0 or total + n > R or g.draws.len != n or out.len < n) return error.BadRows;
+            if (n == 0 or total + n > t.launch_rows or g.draws.len != n or out.len < n) return error.BadRows;
             if (g.start + n > s.kv.limit) return error.PastLimit;
             // the decode forward runs consecutive positions: a tree's rows must be one chain
             if (g.parents) |ps| for (ps, 0..) |q, r| if (q != @as(i32, @intCast(r)) - 1) return error.TreeWindow;
@@ -502,7 +489,7 @@ pub const Target = struct {
             try s.hist.appendSlice(t.a, g.tokens);
             s.high = @max(s.high, s.hist.items.len);
         }
-        t.launch(group, if (rec) |*r| r else null) catch |e| return t.fail(e);
+        launch_.launch(t, group, if (rec) |*r| r else null) catch |e| return t.fail(e);
         const lg = t.b.logitsOf(c, total);
         var r0: usize = 0;
         for (group, choices) |g, out| {
@@ -528,23 +515,6 @@ pub const Target = struct {
         }
         // each slot's next window starts with the pick after the drafts its picks accept: its Engram reads start now
         if (t.env.lookup) |l| for (group, choices) |g, out| launch_.prefetchNext(t, l, g, out);
-    }
-
-    /// One launch of the decode forward over the segments' rows, each slot's ids at its positions from `start`.
-    fn launch(t: *Target, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
-        const look = t.env.c.engram_max_ngram - 1;
-        var runs: [R]Run = undefined;
-        for (group, runs[0..group.len]) |g, *r| {
-            const s = &t.slots[g.slot];
-            r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(g.start), .lookback = s.hist.items[@as(usize, @intCast(g.start)) -| look..@intCast(g.start)] };
-        }
-        return launch_.run(t, runs[0..group.len], group, rec);
-    }
-
-    pub const Run = launch_.Run;
-
-    pub fn launchRuns(t: *Target, runs: []const Run, rec: ?*round_prof.Round) !void {
-        return launch_.run(t, runs, &.{}, rec);
     }
 
     /// Keep the window's first rows (a chain from row 0): later rows' ids go, the compressor's carry rewinds.

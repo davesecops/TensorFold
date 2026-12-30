@@ -37,6 +37,8 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_DSV41_LBF11", .raw = "0", .n = 0 },
             .{ .name = "TF_DSV41_LBF11", .raw = "1", .n = 1 },
             .{ .name = "TF_DSV41_HYBRID_EXL3_DIR", .raw = "/tmp/exl3", .n = 0 },
+            .{ .name = "TF_DSV41_HYBRID_EXL3_FORWARD_ROWS", .raw = "8", .n = 8 },
+            .{ .name = "TF_DSV41_HYBRID_EXL3_FORWARD_ROWS", .raw = "16", .n = 16 },
             .{ .name = "TF_DSV41_DSPINE2_DIR", .raw = "/tmp/dspine2", .n = 0 },
             .{ .name = "TF_DSV41_DSPINE2_TAIL_CACHE", .raw = "0", .n = 0 },
             .{ .name = "TF_DSV41_DSPINE2_TAIL_CACHE", .raw = "1", .n = 1 },

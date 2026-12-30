@@ -17,8 +17,69 @@ const iface = host.iface;
 const lanes = host.lanes;
 const R = pipelines.max_rows;
 
+/// A dynamic SSD layer must hold the entire launch's union of routed experts.
+pub fn rowLimit(env: *const target_.Env) u32 {
+    const layers = env.model.layers;
+    if (layers.len == 0) return R;
+    const routed = layers[0].x3_routed orelse return R;
+    const pool = routed.fsr orelse return R;
+    if (pool.pinned_layers == pool.layers) return R;
+    return if (pool.dynSlots() >= @min(env.c.experts, R * env.c.topk)) R else 8;
+}
+
+/// A linear group stops at the launch limit, a tree or a repeated slot.
+pub fn groupSize(segments: []const iface.Segment, slots: usize, limit: u32) !usize {
+    var rows: usize = 0;
+    for (segments, 0..) |g, i| {
+        if (g.slot >= slots) return error.NoSlot;
+        if (@import("tree.zig").branched(g)) return i;
+        if (g.tokens.len > limit) return error.BadRows;
+        if (rows + g.tokens.len > limit or duplicateSlot(segments[0..i], g.slot)) return i;
+        rows += g.tokens.len;
+    }
+    return segments.len;
+}
+
+test "serve: a constrained SSD expert pool limits single windows and packed launches" {
+    const check = std.testing;
+    var pool: @import("fsr_exl3.zig").Pool = undefined;
+    pool.layers = 2;
+    pool.pinned_layers = 1;
+    pool.pinned_slots = 384;
+    var layer: @import("weights.zig").Layer = undefined;
+    layer.x3_routed = .{ .arena = undefined, .table = undefined, .experts = undefined, .fsr = &pool };
+    var env: target_.Env = undefined;
+    env.c = &.{ .topk = 6, .experts = 384 };
+    env.model.layers = &.{layer};
+    const tokens: [8]u32 = @splat(1);
+    var pair: [2]iface.Segment = @splat(.{ .slot = 0, .start = 0, .tokens = &tokens, .parents = null, .draws = &.{}, .sampling = null });
+    pair[1].slot = 1;
+    for ([_]usize{ 64, 80, 95, 96 }) |available| {
+        pool.plan.slots = pool.pinned_slots + available;
+        const limit = rowLimit(&env);
+        try check.expectEqual(@as(u32, if (available < 96) 8 else 16), limit);
+        try check.expectEqual(limit / 8, try groupSize(&pair, 2, limit));
+    }
+    try check.expectError(error.BadRows, groupSize(&pair, 2, 7));
+    pool.pinned_layers = 2;
+    pool.pinned_slots = 768;
+    pool.plan.slots = 768;
+    try check.expectEqual(16, rowLimit(&env));
+}
+
 /// One chain of a launch: the state it runs on, its ids from position `start`, the Engram ids before them.
 pub const Run = struct { kv: *const kv.Slot, ids: []const u32, start: u32, lookback: []const u32 };
+
+/// Build runs with the Engram lookback at each slot's starting position.
+pub fn launch(t: *Target, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
+    const look = t.env.c.engram_max_ngram - 1;
+    var runs: [R]Run = undefined;
+    for (group, runs[0..group.len]) |g, *r| {
+        const s = &t.slots[g.slot];
+        r.* = .{ .kv = &s.kv, .ids = g.tokens, .start = @intCast(g.start), .lookback = s.hist.items[@as(usize, @intCast(g.start)) -| look..@intCast(g.start)] };
+    }
+    return run(t, runs[0..group.len], group, rec);
+}
 
 /// One launch of the decode forward over the runs' rows, in order (at most R rows).
 pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*round_prof.Round) !void {
@@ -107,8 +168,8 @@ pub fn finishPromptShort(t: *Target, s: *target_.Slot, n: u32) !?[]const f32 {
     var pos: u32 = start;
     var last_step: u32 = 0;
     while (pos < n) {
-        const step: u32 = @min(@as(u32, R), n - pos);
-        const lb = s.hist.items[@as(usize, pos) -| look .. pos];
+        const step: u32 = @min(t.launch_rows, n - pos);
+        const lb = s.hist.items[@as(usize, pos) -| look..pos];
         runOpts(t, &.{.{ .kv = &s.kv, .ids = s.hist.items[pos .. pos + step], .start = pos, .lookback = lb }}, &.{}, null, false) catch |e| return t.fail(e);
         if (s.kv.taps) |tb| {
             const w = c.dspark_targets.len * c.hidden;

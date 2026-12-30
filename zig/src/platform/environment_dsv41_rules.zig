@@ -146,6 +146,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DSV41_DSPARK_HEAD_FP4", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 quantizes only the Metal DSpark draft vocabulary head to MXFP4, default 0)" },
     .{ .name = "TF_DSV41_FUSED_ATTN", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 enables 0-ULP decode attention/RoPE/KV-source barrier fusions on Metal; default 0)" },
     .{ .name = "TF_DSV41_HYBRID_EXL3_DIR", .scope = .metal, .kind = .path, .forms = "a directory path without control characters holding an EXL3 checkpoint whose routed experts replace native MXFP4" },
+    .{ .name = "TF_DSV41_HYBRID_EXL3_FORWARD_ROWS", .scope = .metal, .kind = .u32, .min = 8, .max = 16, .step = 8, .forms = "8 or 16 rows including the anchor for hybrid EXL3 verification (default 16)" },
     .{ .name = "TF_DSV41_DSPINE2_DIR", .scope = .metal, .kind = .path, .forms = "a directory path without control characters holding a standalone Tencent DeepSeek-V4.1 DSpine2-b8 drafter checkpoint" },
     .{ .name = "TF_DSV41_DSPINE2_TAIL_CACHE", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 precomputes rowwise-FP8 Tail GU_e cache [vocab, 2*5120] on GPU at load to eliminate 7x104 MB GEMVs; default 1)" },
     .{ .name = "TF_DSV41_DSPINE2_FP8_BRIDGE", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 quantizes large dense DSpine2 entry/spine/tail BF16 projections to 32x32 FP8 at load; default 1)" },

@@ -7,6 +7,7 @@ const snapshots = @import("snapshots.zig");
 const pipelines = @import("pipelines.zig");
 const picks = @import("pick.zig");
 const target_ = @import("target.zig");
+const launch = @import("target_launch.zig");
 const round_prof = @import("round_prof.zig");
 
 const iface = host.iface;
@@ -185,14 +186,15 @@ pub const Tree = struct {
         var ti: usize = 0;
         var ci: usize = 0;
         while (ti < n) {
-            var runs: [R]Target.Run = undefined;
+            var runs: [R]launch.Run = undefined;
             var whose: [R][2]usize = undefined;
             var m: usize = 0;
             var rows: usize = 0;
             while (ti < n) {
                 const o = &tr.open[trees[ti]];
                 const ch = &o.chains[ci];
-                if (m > 0 and rows + ch.n > R) break;
+                if (ch.n > t.launch_rows) return error.TreeRows;
+                if (rows + ch.n > t.launch_rows) break;
                 const s = &t.slots[trees[ti]];
                 const st = if (ch.shadow) |j| &tr.shadows.items[j].kv else &s.kv;
                 const at: usize = @intCast(o.start);
@@ -207,7 +209,7 @@ pub const Tree = struct {
                 }
             }
             var rec = beginLaunch(t.prof, m, rows);
-            t.launchRuns(runs[0..m], if (rec) |*r| r else null) catch |e| return t.fail(e);
+            launch.run(t, runs[0..m], &.{}, if (rec) |*r| r else null) catch |e| return t.fail(e);
             tr.stats.launches += 1;
             t.stats.launches += 1;
             const lg = t.b.logitsOf(c, @intCast(rows));
