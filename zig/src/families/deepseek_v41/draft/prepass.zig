@@ -92,15 +92,24 @@ pub const State = struct {
 
     /// Null runs the head. All three choices share one lambda, including on a cold slot.
     pub fn choose(st: *const State, d: *const depth.Depth, slot: u32, pos: u64, cap: usize, qs: []const f64) ?usize {
+        return st.chooseAtRate(d, d.price(slot, pos, true).rate, pos, cap, qs);
+    }
+
+    fn chooseAtRate(st: *const State, d: *const depth.Depth, rate: f64, pos: u64, cap: usize, qs: []const f64) ?usize {
         const neural = st.forecast(d, pos, cap);
-        const rate = d.price(slot, pos, true).rate;
         const no_pass: depth.Price = .{ .rate = rate, .fixed = d.slotFixedMs(pos) };
         const plain_ms = d.costs.windowMs(1) + no_pass.fixed;
         const bare = 1.0 - rate * plain_ms;
         const head = neural.tokens - rate * neural.ms;
         if (qs.len != 0) {
             const copy = no_pass.best(qs, d.costs.verify, 1);
-            if (copy.surplus > @max(0, head, bare) + eps) return copy.k;
+            if (copy.surplus > @max(head, bare) + eps) {
+                if (copy.surplus > eps) return copy.k;
+                // A streak of perfect copies can put every feasible forecast below the realized rate.
+                const copy_ms = d.costs.verify[copy.k] + no_pass.fixed;
+                const copy_tokens = copy.surplus + rate * copy_ms;
+                if (copy_tokens * neural.ms > neural.tokens * copy_ms + eps) return copy.k;
+            }
         }
         if (d.set.skip and st.count == history and st.skips < max_skips and
             neural.losesToAnchor(plain_ms) and bare > head + eps) return 0;
@@ -116,22 +125,67 @@ fn eligible(s: *const lanes.Stream) bool {
     return true;
 }
 
-/// The bonus is unknown at device arm time. Any match of four needs an earlier occurrence of its preceding triple.
-fn possibleCopy(p: *const lookup.Proposer, context: []const u32, tokens: []const u32) bool {
-    if (!p.planner.set.lookup) return false;
+/// The window starts at the last context token. Its remaining rows are the possible accepted prefix.
+fn tokAt(context: []const u32, tokens: []const u32, i: usize) u32 {
+    return if (i < context.len) context[i] else tokens[i - context.len + 1];
+}
+
+/// Both exclusive ends share a triple. The unknown bonus could match the token at `end`.
+fn possibleLength(set: lookup.Settings, context: []const u32, tokens: []const u32, cur_end: usize, end: usize) usize {
+    var prev: usize = 3;
+    while (prev < @min(end, lookup.extend_to - 1)) : (prev += 1) {
+        if (tokAt(context, tokens, end - 1 - prev) != tokAt(context, tokens, cur_end - 1 - prev)) break;
+    }
+    if (prev + 1 < set.min_match) return 0;
+    if (set.copy_drafter) {
+        if (end + 1 >= cur_end - prev) return 0;
+        if (tokAt(context, tokens, end + 1) >= lookup.vbase) return 0;
+    }
+    return prev + 1;
+}
+
+/// Longest reachable suffix including the bonus. Null means that the index cannot safely rule out a copy.
+fn maxPossibleCopyMatch(p: *const lookup.Proposer, context: []const u32, tokens: []const u32) ?usize {
     const index = &p.req.index;
-    if (p.planner.set.min_match < 4 or index.n != 3 or index.indexed != context.len or context.len < 3) return true;
-    if (tokens.len == 0 or tokens.len > width or tokens[0] != context[context.len - 1]) return true;
+    const set = p.planner.set;
+    if (set.min_match < 4 or index.n != 3 or index.indexed != context.len or context.len < 3) return null;
+    if (tokens.len == 0 or tokens.len > width or tokens[0] != context[context.len - 1]) return null;
     var tail: [width + 2]u32 = undefined;
     @memcpy(tail[0..2], context[context.len - 3 ..][0..2]);
     @memcpy(tail[2..][0..tokens.len], tokens);
+    var best: usize = 0;
     for (0..tokens.len) |i| {
         const key = tail[i..][0..3].*;
-        if (index.ends.contains(key)) return true;
+        const cur_end = context.len + i;
+        if (index.ends.get(key)) |ends| {
+            // A truncated bucket could hide the only long match. Bound the work without losing an old hit.
+            if (ends.items.len > 256) return lookup.extend_to;
+            for (ends.items) |end| best = @max(best, possibleLength(set, context, tokens, cur_end, end));
+        }
         // The index stops before the pending token. Include possible matches within the new prefix itself.
-        for (0..i) |j| if (std.mem.eql(u32, &key, tail[j..][0..3])) return true;
+        for (0..i) |j| {
+            if (std.mem.eql(u32, &key, tail[j..][0..3]))
+                best = @max(best, possibleLength(set, context, tokens, cur_end, context.len + j));
+        }
     }
-    return false;
+    return best;
+}
+
+/// Use the strongest reachable band and longest offer, even if they belong to different prefixes.
+fn copyBound(gate: Gate, s: *const lanes.Stream, tokens: []const u32, buf: *[width - 1]f64) ?[]const f64 {
+    if (gate.max_copy == 0 or gate.copy_cap == 0) return &.{};
+    const p = lookup.Proposer.of(s) orelse return &.{};
+    const set = p.planner.set;
+    if (!set.lookup) return &.{};
+    const best = maxPossibleCopyMatch(p, s.context.items, tokens) orelse return null;
+    if (best < set.min_match) return &.{};
+    const n: usize = @intCast(@min(gate.max_copy, gate.copy_cap, set.max_rows - 1));
+    var q: f64 = 0;
+    for (lookup.bandOf(set.min_match)..lookup.bandOf(@intCast(best)) + 1) |b| {
+        q = @max(q, p.planner.bandCandidate(&p.req, b, n).q);
+    }
+    @memset(buf[0..n], q);
+    return buf[0..n];
 }
 
 /// Withhold both device arm and host speculation if any accepted prefix could change the next decision.
@@ -145,17 +199,18 @@ pub fn waitForCommit(x: *ln.Lanes, windows: []const lanes.backend.Window, segs: 
     if (!st.shown_set or !st.pass_queued or g.parents != null) return true;
     if (s.draftRoom() < @as(i64, @intCast(g.tokens.len)) + width) return true;
     const d = &x.policy.depth;
-    if (d.set.skip) {
-        var worst = st.prepass;
-        worst.push(@intCast(g.tokens.len), 1);
-        // More kept tokens or a later context can only improve the head's rate relative to the anchor.
-        const pos = g.start + 1;
-        const plain_ms = d.costs.windowMs(1) + d.slotFixedMs(pos);
-        if (worst.count == history and worst.forecast(d, pos, d.set.cap).losesToAnchor(plain_ms)) return true;
+    var buf: [width - 1]f64 = undefined;
+    const qs = copyBound(gate, s, g.tokens, &buf) orelse return true;
+    if (qs.len == 0 and (!d.set.skip or st.prepass.count + 1 < history)) return false;
+    const rows: u32 = @intCast(g.tokens.len);
+    const ms = d.costs.windowMs(rows) + d.fixedMs(g.start, true);
+    for (1..g.tokens.len + 1) |m| {
+        var next = st.prepass;
+        next.push(rows, @intCast(m));
+        const rate = d.rateAfter(st.slot, .{ .tokens = @floatFromInt(m), .ms = ms });
+        if (next.chooseAtRate(d, rate, g.start + m, @min(width - 1, d.set.cap), qs) != null) return true;
     }
-    if (gate.max_copy == 0 or gate.copy_cap == 0) return false;
-    const prop = lookup.Proposer.of(s) orelse return false;
-    return possibleCopy(prop, s.context.items, g.tokens);
+    return false;
 }
 
 /// Called after kept taps land, before any proposal. Never credit a cancellation for an already launched pass.
@@ -183,4 +238,44 @@ pub fn suppress(x: *ln.Lanes, st: *ln.St, r: lanes.backend.DraftRequest, anchor:
     if (prop) |p| p.prepared.?.selected = k;
     st.prepass.pending = k;
     return true;
+}
+
+test "prepass: ranked matches need a continuation before the suffix and cannot start on an image" {
+    const ranked: lookup.Settings = .{ .copy_drafter = true, .min_match = 4 };
+    const ordinary: lookup.Settings = .{ .min_match = 4 };
+    const adjacent = [_]u32{ 1, 2, 3, 4, 1, 2, 3 };
+    const image = [_]u32{ 1, 2, 3, 4, lookup.vbase, 1, 2, 3 };
+    const valid = [_]u32{ 1, 2, 3, 4, 9, 1, 2, 3 };
+    try std.testing.expectEqual(0, possibleLength(ranked, &adjacent, &.{3}, adjacent.len, 3));
+    try std.testing.expectEqual(4, possibleLength(ordinary, &adjacent, &.{3}, adjacent.len, 3));
+    try std.testing.expectEqual(0, possibleLength(ranked, &image, &.{3}, image.len, 3));
+    try std.testing.expectEqual(4, possibleLength(ranked, &valid, &.{3}, valid.len, 3));
+}
+
+test "prepass: a shorter reachable match can have a stronger learned band than the longest one" {
+    const t = std.testing;
+    // After 6,7,8 a bonus of 9 completes an eight-token match. A bonus of 43 completes a four-token match.
+    const context = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 44, 6, 7, 8, 43, 42, 44, 2, 3, 4, 5, 6, 7, 8 };
+    var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
+    const costs: @import("costs.zig").Costs = .{ .verify = &verify, .draft = 6 };
+    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .max_rows = 6 }, &costs, true);
+    var p = try lookup.Proposer.init(&pl, t.allocator, &context, &.{});
+    defer p.deinit();
+    var s = try lanes.Stream.init(t.allocator, .{ .id = "bands", .prompt = &context, .max_new = 40, .proposer = p.proposer() });
+    defer s.deinit(t.allocator);
+    _ = try p.prepare(&context, null, 7);
+    p.req.acc[0] = 100;
+    p.req.tri[0] = 100;
+    p.req.tri[1] = 100;
+    try t.expectEqual(@as(?usize, 8), maxPossibleCopyMatch(&p, &context, &.{8}));
+    const gate: Gate = .{ .max_copy = 7, .copy_cap = 6 };
+    var buf: [width - 1]f64 = undefined;
+    const bound = copyBound(gate, &s, &.{8}, &buf).?;
+    try t.expectEqual(5, bound.len);
+    try t.expectEqual(lookup.Planner.pOf(&p.req, 0), bound[0]);
+    p.req.acc[0] = 0;
+    p.req.skipped[1] = lookup.copy_probe_every - 1;
+    const probe = copyBound(gate, &s, &.{8}, &buf).?;
+    try t.expectApproxEqAbs(0.925, probe[0], 1e-12);
+    try t.expectEqual(lookup.copy_probe_every - 1, p.req.skipped[1]);
 }

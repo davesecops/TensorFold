@@ -80,6 +80,58 @@ test "prepass: a profitable probe ends a hard burst and skip-off always requests
     try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{}));
 }
 
+fn train(state: *prepass.State, rows: u32, kept: usize) void {
+    const path = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var stats: PassStats = .{};
+    for (0..4) |_| state.commit(.{
+        .stream = undefined,
+        .drafted = true,
+        .rows = rows,
+        .parents = null,
+        .path = path[0..kept],
+        .bonus = 1,
+    }, true, true, &stats);
+}
+
+test "prepass: a full-hit copy cannot price the next fast copy out of reach" {
+    var verify = [_]f64{ 20, 24, 27, 36, 38, 40, 42, 44 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{});
+    defer d.deinit();
+    var state: prepass.State = .{};
+    const slot = try d.state(0);
+    const qs: [7]f64 = @splat(0.995);
+    try t.expectEqual(@as(?usize, 7), state.choose(&d, 0, 0, 7, &qs));
+    slot.rounds.push(.{ .tokens = 8, .ms = 44 });
+    try t.expectEqual(@as(?usize, 7), state.choose(&d, 0, 8, 7, &qs));
+}
+
+test "prepass: compare rates when a warm copy streak puts every surplus below zero" {
+    var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{ .joint = 2, .host_ms = 4, .ctx_ms_per_k = 1 });
+    defer d.deinit();
+    var state: prepass.State = .{};
+    train(&state, 5, 3);
+    const slot = try d.state(0);
+    for (0..4) |_| slot.rounds.push(.{ .tokens = 3, .ms = 44 });
+    for (0..8) |_| slot.rounds.push(.{ .tokens = 8, .ms = 48 });
+    const qs: [7]f64 = @splat(0.925);
+    try t.expect(d.price(0, 0, false).best(&qs, &verify, 1).surplus < 0);
+    try t.expectEqual(@as(?usize, 7), state.choose(&d, 0, 0, 7, &qs));
+}
+
+test "prepass: high lambda cannot promote a short copy slower than the neural forecast" {
+    var verify = [_]f64{ 20, 24, 27, 36, 38, 40, 42, 44 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{});
+    defer d.deinit();
+    var state: prepass.State = .{};
+    train(&state, 4, 4);
+    const slot = try d.state(0);
+    for (0..depth.rate_window) |_| slot.rounds.push(.{ .tokens = 8, .ms = 50 });
+    const rate = d.price(0, 0, false).rate;
+    try t.expect(1.7 - rate * 24 > @max(1 - rate * 20, 4 - rate * 42));
+    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{0.70}));
+}
+
 test "prepass: copy preview excludes EOS, does not count a rejected candidate twice, and honors the scheduled head" {
     const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7 };
     var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
@@ -158,7 +210,7 @@ const Probe = struct {
     }
 };
 
-const Case = enum { opening, behind, hard, preview_oom };
+const Case = enum { opening, behind, hard, preview_oom, streak, short, weak, overlap };
 const reply = 40;
 const Result = struct {
     tokens: [reply]u32 = undefined,
@@ -188,12 +240,28 @@ const opening = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1
     [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
 const behind = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 45, 2, 3, 4, 5, 6, 7 };
 const hard = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6 };
+const streak = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 } ++
+    [_]u32{ 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47, 1, 2, 3, 4, 5, 6, 7 };
+const strays = [_]u32{ 3, 4, 5, 6, 7, 8, 46, 12, 13, 14, 15, 16, 46, 21, 22, 23, 24, 46, 30, 31, 32, 46, 1, 2, 3, 4, 5, 6, 7 };
+
+fn waitFor(x: *ln.Lanes, s: *core.Stream, tokens: []const u32) bool {
+    const st = x.state(s).?;
+    const shown = st.shown_set;
+    defer st.shown_set = shown;
+    st.shown_set = true;
+    const w: core.backend.Window = .{ .stream = s, .pending = tokens[0], .held = 0, .tokens = tokens[1..], .parents = null, .positions = &.{} };
+    const seg: iface.Segment = .{ .slot = st.slot, .start = st.start, .tokens = tokens, .parents = null, .draws = &.{}, .sampling = s.sampling };
+    return prepass.waitForCommit(x, &.{w}, &.{seg});
+}
 
 fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Result {
     const prompt: []const u32 = switch (case) {
         .opening, .preview_oom => &opening,
         .behind => &behind,
         .hard => &hard,
+        .streak => &streak,
+        .short, .weak => &strays,
+        .overlap => &.{ 4, 1, 1 },
     };
     const target = try twin.Twin.init(gpa, .{ .block = 8, .window = 8, .head = if (case == .hard) 0.25 else 0 }, 2);
     defer target.deinit();
@@ -203,8 +271,14 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         @memset(target.bigram, 0);
         for (0..v) |i| target.bigram[i * v + (i + 1) % v] = 32;
         // At the last row of the winning copy the bonus must depend on the absolute-position draw.
-        const last: usize = if (case == .behind) 16 else 23;
-        @memset(target.bigram[last * v ..][0..v], 0);
+        if (case == .opening or case == .behind) {
+            const last: usize = if (case == .behind) 16 else 23;
+            @memset(target.bigram[last * v ..][0..v], 0);
+        }
+        if (case == .overlap) {
+            target.bigram[v + 2] = 0;
+            target.bigram[v + 1] = 32;
+        }
     }
     const d = try twin.Drafter.init(gpa, target, 2);
     defer d.deinit();
@@ -232,14 +306,16 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     x.attach(&e);
     if (try prepass.enabled(if (enabled) "1" else "0")) x.policy.gate = prepass.Gate.init(x, &cfg);
     try t.expectEqual(enabled, x.policy.gate != null);
-    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .min_match = 8 }, &x.policy.depth.costs, true);
+    const min_match: i64 = if (case == .weak or case == .overlap) 4 else 8;
+    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = case != .overlap, .min_match = min_match }, &x.policy.depth.costs, true);
     var fail = std.testing.FailingAllocator.init(gpa, .{});
     var prop = try lookup.Proposer.init(&pl, fail.allocator(), prompt, &.{});
     defer prop.deinit();
+    const count: u32 = if (case == .streak) 33 else reply;
     var s = try core.Stream.init(gpa, .{
         .id = "one",
         .prompt = prompt,
-        .max_new = reply,
+        .max_new = count,
         .sampling = sampling,
         .proposer = if (case == .hard) null else prop.proposer(),
     });
@@ -258,6 +334,27 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         const st = x.state(&s).?;
         @memset(st.conf[0..st.n], 0);
         try t.expectEqual(1, d.passes);
+        if (enabled) try t.expect(waitFor(x, &s, &.{8}));
+    }
+    if (case == .short or case == .weak) {
+        const st = x.state(&s).?;
+        @memset(st.conf[0..st.n], 1);
+        if (case == .weak) {
+            train(&st.prepass, 8, 8);
+            const slot = try x.policy.depth.state(st.slot);
+            for (0..4) |_| slot.rounds.push(.{ .tokens = 8, .ms = 54 });
+        }
+        try t.expect(prop.req.index.ends.contains(.{ 6, 7, 8 }));
+        try t.expect(!waitFor(x, &s, &.{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+    }
+    if (case == .overlap) {
+        const st = x.state(&s).?;
+        st.conf[0] = 1;
+        @memset(st.conf[1..st.n], 0);
+        prop.req.acc[0] = 100;
+        prop.req.tri[0] = 100;
+        try t.expect(!prop.req.index.ends.contains(.{ 1, 1, 1 }));
+        try t.expect(waitFor(x, &s, &.{ 1, 1 }));
     }
     if (case == .opening and enabled) {
         try t.expectEqual(0, d.passes);
@@ -297,11 +394,22 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
                 try t.expectEqual(before.copies + 1, stats.copies);
             }
         } else skips = 0;
-        if (case == .behind and s.rounds == 1 and enabled) {
+        if ((case == .behind or case == .overlap) and s.rounds == 1 and enabled) {
             try t.expectEqual(0, probe.arms);
             try t.expectEqual(0, probe.begins);
             try t.expectEqual(1, d.passes);
             try t.expectEqual(7, x.state(&s).?.prepass.pending.?);
+            if (case == .overlap) try t.expectEqual(0, stats.dropped());
+        }
+        if (case == .streak and s.rounds == 4) {
+            try t.expectEqual(33, s.emitted().len);
+            try t.expectEqual(4, stats.copies);
+            try t.expectEqual(stats.copies, stats.prepass_copies);
+            try t.expectEqual(0, stats.dropped());
+        }
+        if ((case == .short or case == .weak) and s.rounds == 1) {
+            try t.expectEqual(1, probe.arms);
+            try t.expectEqual(1, probe.begins);
         }
         if (case == .opening and s.rounds == 1 and enabled) {
             try t.expectEqual(2, s.emitted().len); // the first copy missed and only the anchor survived
@@ -329,11 +437,11 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         try t.expectApproxEqAbs(expected, last.ms, 1e-12);
     }
     try x.settle();
-    const want = try target.serial(1, prompt, reply, sampling, null);
+    const want = try target.serial(1, prompt, count, sampling, null);
     defer gpa.free(want);
     try t.expectEqualSlices(u32, want, s.emitted());
     try t.expect(target.widest <= 8);
-    @memcpy(&result.tokens, s.emitted());
+    @memcpy(result.tokens[0..count], s.emitted());
     result.stats = x.policy.passes;
     result.arms = probe.arms;
     result.begins = probe.begins;
@@ -364,6 +472,69 @@ test "prepass: copies before the opening and behind-verify launches preserve gre
 
 test "prepass: an allocation failure partway through preview keeps the head and permits a clean lookup retry" {
     _ = try run(.preview_oom, null, true, true);
+}
+
+test "prepass: four consecutive full copy windows bypass all four passes" {
+    const on = try run(.streak, null, true, true);
+    try t.expect(on.stats.prepass_copies >= 4);
+}
+
+test "prepass: short suffix collisions preserve device arm and host speculation" {
+    const on = try run(.short, null, true, true);
+    try t.expect(on.arms > 0 and on.begins > 0);
+}
+
+test "prepass: weak reachable copy bands leave a productive neural chain overlapped" {
+    const on = try run(.weak, null, true, true);
+    try t.expect(on.arms > 0 and on.begins > 0);
+}
+
+test "prepass: the bonus completes a copy whose earlier end is inside the verify window" {
+    const on = try run(.overlap, null, true, true);
+    try t.expect(on.stats.prepass_copies > 0);
+}
+
+test "prepass: the oldest match in a crowded triple bucket cannot be lost to a scan limit" {
+    var prompt: [10 + 256 * 4 + 8]u32 = undefined;
+    @memcpy(prompt[0..10], &[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
+    for (0..256) |i| prompt[10 + 4 * i ..][0..4].* = .{ 44, 6, 7, 8 };
+    prompt[prompt.len - 8 ..].* = .{ 46, 2, 3, 4, 5, 6, 7, 8 };
+    const target = try twin.Twin.init(gpa, .{ .block = 8 }, 1);
+    defer target.deinit();
+    const d = try twin.Drafter.init(gpa, target, 1);
+    defer d.deinit();
+    var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
+    const x = try ln.Lanes.init(gpa, target.target(), d.pass(), .{ .verify = &verify, .draft = 6 }, .{ .slots = 1, .shape = d.shape });
+    defer x.deinit();
+    x.policy.gate = .{ .max_copy = 7, .copy_cap = 7 };
+    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .min_match = 8 }, &x.policy.depth.costs, true);
+    var prop = try lookup.Proposer.init(&pl, gpa, &prompt, &.{});
+    defer prop.deinit();
+    var s = try core.Stream.init(gpa, .{ .id = "crowded", .prompt = &prompt, .max_new = 40, .proposer = prop.proposer() });
+    defer s.deinit(gpa);
+    _ = try prop.prepare(&prompt, null, 7);
+    const ends = prop.req.index.ends.get(.{ 6, 7, 8 }).?.items;
+    try t.expectEqual(257, ends.len);
+    try t.expectEqual(8, ends[0]);
+    var st: ln.St = .{ .slot = 0, .start = prompt.len - 1, .pass_queued = true };
+    try x.streams.put(gpa, &s, &st);
+    defer _ = x.streams.remove(&s);
+    try t.expect(waitFor(x, &s, &.{8}));
+}
+
+test "prepass: preview evicts exactly one old round without changing the realized rate" {
+    var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{});
+    defer d.deinit();
+    const slot = try d.state(0);
+    slot.rounds.push(.{ .tokens = 1, .ms = 150 });
+    for (1..depth.rate_window) |_| slot.rounds.push(.{ .tokens = 2, .ms = 30 });
+    const before = slot.rounds;
+    const next: depth.Round = .{ .tokens = 8, .ms = 50 };
+    const rate = d.rateAfter(0, next);
+    try t.expectEqualDeep(before, slot.rounds);
+    slot.rounds.push(next);
+    try t.expectEqual(d.price(0, 0, true).rate, rate);
 }
 
 test "prepass: periodic neural probes even for short replies, exact tap alignment across ring wraps" {

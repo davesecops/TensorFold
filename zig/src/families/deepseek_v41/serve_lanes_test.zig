@@ -131,7 +131,14 @@ fn freeAll(xs: *[prompts.len][]u32) void {
 
 test "serve lanes: prepass requires explicit b8 capability and preserves draft:false on a reused slot" {
     const t = std.testing;
-    const enabled = try @import("draft/prepass.zig").enabled(calib_env.env("TF_DSV41_PREPASS_GATE"));
+    const raw = calib_env.env("TF_DSV41_PREPASS_GATE");
+    const enabled = if (raw) |value| blk: {
+        if (std.mem.eql(u8, value, "0")) break :blk false;
+        if (std.mem.eql(u8, value, "1")) break :blk true;
+        const m = try TwinModel.withDims(1, "default", .{ .block = 8 });
+        defer m.close(m.ptr);
+        return t.expectError(error.InvalidEnvironment, serve_lanes.Served.open(gpa, io, m, ".", null));
+    } else true;
     for ([_]bool{ false, true }) |capable| {
         var m = try TwinModel.withDims(1, "default", .{ .block = 8 });
         m.forward_rows = 8;

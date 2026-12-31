@@ -211,6 +211,17 @@ pub const Depth = struct {
         return d.price(slot, (try d.state(slot)).pos, true).rate;
     }
 
+    /// Preview the next realized rate with the same eviction and summation order as a committed round.
+    pub fn rateAfter(d: *const Depth, slot: u32, next: Round) f64 {
+        var rounds: Ring = .{};
+        if (slot < d.slots.items.len) {
+            if (d.slots.items[slot]) |*st| rounds = st.rounds;
+        }
+        rounds.push(next);
+        const sum = rounds.sums();
+        return sum.tokens / sum.ms;
+    }
+
     fn least(d: *const Depth, alone: bool, first: ?u32) usize {
         return if (d.set.skip and alone and first != null) 0 else 1;
     }

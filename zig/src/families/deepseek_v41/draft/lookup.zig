@@ -406,14 +406,13 @@ pub const Planner = struct {
         if (!p.set.lookup or room <= 0) return null;
         const cap: usize = @intCast(@min(p.set.max_rows - 1, room));
         const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
-        const length = if (p.set.copy_drafter)
-            try r.index.proposeRanked(count, p.set.min_match, &r.out)
-        else
-            try r.index.propose(count, p.set.min_match, &r.out);
+        const length = if (p.set.copy_drafter) try r.index.proposeRanked(count, p.set.min_match, &r.out) else try r.index.propose(count, p.set.min_match, &r.out);
         var n: usize = 0;
         while (n < r.out.items.len and std.mem.indexOfScalar(u32, eos, r.out.items[n]) == null) n += 1;
-        if (n == 0) return null;
-        const b = bandOf(length);
+        return if (n == 0) null else p.bandCandidate(r, bandOf(length), n);
+    }
+
+    pub fn bandCandidate(p: *const Planner, r: *const Request, b: usize, n: usize) Candidate {
         const q = @min(pOf(r, b), 0.995);
         const probe = if (p.set.copy_drafter)
             b >= 1 and r.skipped[b] + 1 >= copy_probe_every
