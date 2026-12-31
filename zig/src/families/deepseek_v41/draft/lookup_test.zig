@@ -378,6 +378,41 @@ test "priced copies compete with the current neural chain or bare anchor at one 
     try std.testing.expectEqual(0, offer.choose(&.{0.1}, 1, true).k);
 }
 
+fn expectSharedFloor(settings: @import("depth.zig").Settings, floor: usize) !void {
+    const depth = @import("depth.zig");
+    var verify = [_]f64{ 10, 16, 22, 28, 34, 40, 46, 52 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 4 }, 7, settings);
+    defer d.deinit();
+    (try d.state(0)).rounds.push(.{ .tokens = 2, .ms = 40 });
+    const asks = [_]depth.Depth.Ask{
+        .{ .slot = 0, .conf = &.{0.1}, .most = 1, .first = 3 },
+        .{ .slot = 1, .conf = &.{0.1}, .most = 1, .first = 4 },
+    };
+    var ks: [2]usize = undefined;
+    try d.chooseJoint(&asks, 0, 0, false, &ks);
+    try std.testing.expectEqual([2]usize{ floor, floor }, ks);
+
+    // At 0.05 tokens/ms the anchor scores 0.30, the copy 0.20 and the neural draft 0.10.
+    var offer: lookup.Offer = .{ .model = &d, .slot = 0, .pos = 0, .queued = true, .sampled = false, .n = 1 };
+    offer.conf[0] = asks[0].conf[0];
+    const choice = offer.choose(&.{0.2}, 1, false);
+    try std.testing.expectEqual(floor, choice.k);
+    const expected: f64 = if (floor == 0) 0.30 else 0.20;
+    try std.testing.expectApproxEqAbs(expected, choice.surplus, 1e-12);
+    try std.testing.expectEqual(1, offer.choose(&.{0.7}, 1, false).k);
+}
+
+test "shared lookup: joint 2 keeps the bare anchor over a weaker copy when skipping is allowed" {
+    try expectSharedFloor(.{ .joint = 2, .skip = true }, 0);
+    try expectSharedFloor(.{ .joint = 2, .skip = false }, 1);
+}
+
+test "shared lookup: ForeSpark permits the bare anchor while ordinary joint 1 requires a draft" {
+    try expectSharedFloor(.{ .joint = 1, .forespark = true, .skip = true }, 0);
+    try expectSharedFloor(.{ .joint = 1, .forespark = true, .skip = false }, 1);
+    try expectSharedFloor(.{ .joint = 1, .skip = true }, 1);
+}
+
 test "scheduled lookup uses the offered head even on a probe, then forgets it when suppressed" {
     const depth = @import("depth.zig");
     const core = @import("lanes");

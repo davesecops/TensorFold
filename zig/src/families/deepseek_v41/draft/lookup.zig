@@ -295,7 +295,8 @@ pub const Offer = struct {
         var qs: [depth.max_slot_rows]f64 = undefined;
         const cal = d.calForConst(o.sampled);
         for (o.conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
-        const least: usize = if (top == 0 or (alone and d.set.skip)) 0 else 1;
+        const allow_zero = alone or d.set.joint == 2 or d.set.forespark;
+        const least: usize = if (top == 0 or (allow_zero and d.set.skip)) 0 else 1;
         const head = quote.best(qs[0..top], d.costs.verify, least);
         const lookup = quote.best(copy, d.costs.verify, 1);
         return if (lookup.surplus > head.surplus + 1e-12) lookup else .{ .k = 0, .surplus = head.surplus };
