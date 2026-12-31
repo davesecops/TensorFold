@@ -1,4 +1,4 @@
-//! Before a single DSpine2-b8 pass, price a copy and a bare anchor against recent neural windows.
+//! Only a priced copy can bypass a single DSpine2-b8 pass. Zero trims use the current pass's confidence.
 const std = @import("std");
 const lanes = @import("lanes");
 const ln = @import("lanes.zig");
@@ -12,8 +12,6 @@ pub fn enabled(raw: ?[]const u8) !bool {
 }
 const width = 8;
 const history = 4;
-pub const max_skips = 3;
-const margin = 0.02;
 const eps = 1e-12;
 
 pub const Gate = struct {
@@ -35,21 +33,12 @@ pub const Gate = struct {
 };
 
 const Sample = struct { rows: u32, kept: u32 };
-const Forecast = struct {
-    tokens: f64,
-    ms: f64,
-
-    /// A high rate from recent copies alone must not trigger a run of plain steps.
-    fn losesToAnchor(f: Forecast, plain_ms: f64) bool {
-        return f.tokens * plain_ms < (1.0 - margin) * f.ms;
-    }
-};
+const Forecast = struct { tokens: f64, ms: f64 };
 
 pub const State = struct {
     recent: [history]Sample = undefined,
     count: usize = 0,
-    skips: u8 = 0,
-    pending: ?usize = null, // suppressed pass awaiting verification, zero for bare anchor
+    pending: ?usize = null, // length of the selected copy awaiting verification
 
     fn push(st: *State, rows: u32, kept: u32) void {
         if (st.count == history) {
@@ -58,7 +47,6 @@ pub const State = struct {
         }
         st.recent[st.count] = .{ .rows = rows, .kept = kept };
         st.count += 1;
-        st.skips = 0;
     }
 
     pub fn commit(st: *State, c: lanes.trim.Commit, shown: bool, paid: bool, passes: *PassStats) void {
@@ -68,10 +56,9 @@ pub const State = struct {
             // A zero trim paid for a pass and yielded one token. A copy tells us nothing about the unused head.
             if (shown and !c.copied) st.push(c.rows, @intCast(c.path.len));
         } else if (st.pending) |k| {
-            // Count the gate's decision. The core may still add an unpriced suffix after an anchor skip.
+            // Retain the skip counter so an unexpected zero-length decision stays visible in the pass log.
             if (k == 0) {
                 passes.prepass_skips += 1;
-                st.skips += 1;
             } else if (c.copied and c.rows > 1) passes.prepass_copies += 1;
         }
     }
@@ -90,29 +77,25 @@ pub const State = struct {
         return .{ .tokens = tokens / n, .ms = verify / n + fixed };
     }
 
-    /// Null runs the head. All three choices share one lambda, including on a cold slot.
+    /// Null runs the head. The bare anchor is a price floor for copies, never a pre-pass action.
     pub fn choose(st: *const State, d: *const depth.Depth, slot: u32, pos: u64, cap: usize, qs: []const f64) ?usize {
         return st.chooseAtRate(d, d.price(slot, pos, true).rate, pos, cap, qs);
     }
 
     fn chooseAtRate(st: *const State, d: *const depth.Depth, rate: f64, pos: u64, cap: usize, qs: []const f64) ?usize {
+        if (qs.len == 0) return null;
         const neural = st.forecast(d, pos, cap);
         const no_pass: depth.Price = .{ .rate = rate, .fixed = d.slotFixedMs(pos) };
         const plain_ms = d.costs.windowMs(1) + no_pass.fixed;
         const bare = 1.0 - rate * plain_ms;
         const head = neural.tokens - rate * neural.ms;
-        if (qs.len != 0) {
-            const copy = no_pass.best(qs, d.costs.verify, 1);
-            if (copy.surplus > @max(head, bare) + eps) {
-                if (copy.surplus > eps) return copy.k;
-                // A streak of perfect copies can put every feasible forecast below the realized rate.
-                const copy_ms = d.costs.verify[copy.k] + no_pass.fixed;
-                const copy_tokens = copy.surplus + rate * copy_ms;
-                if (copy_tokens * neural.ms > neural.tokens * copy_ms + eps) return copy.k;
-            }
-        }
-        if (d.set.skip and st.count == history and st.skips < max_skips and
-            neural.losesToAnchor(plain_ms) and bare > head + eps) return 0;
+        const copy = no_pass.best(qs, d.costs.verify, 1);
+        if (!(copy.surplus > @max(head, bare) + eps)) return null;
+        if (copy.surplus > eps) return copy.k;
+        // A streak of perfect copies can put every feasible forecast below the realized rate.
+        const copy_ms = d.costs.verify[copy.k] + no_pass.fixed;
+        const copy_tokens = copy.surplus + rate * copy_ms;
+        if (copy_tokens * neural.ms > neural.tokens * copy_ms + eps) return copy.k;
         return null;
     }
 };
@@ -188,7 +171,7 @@ fn copyBound(gate: Gate, s: *const lanes.Stream, tokens: []const u32, buf: *[wid
     return buf[0..n];
 }
 
-/// Withhold both device arm and host speculation if any accepted prefix could change the next decision.
+/// In a full, indexed chain window, defer both launches only for a possible winning copy.
 pub fn waitForCommit(x: *ln.Lanes, windows: []const lanes.backend.Window, segs: []const iface.Segment) bool {
     const gate = x.policy.gate orelse return false;
     if (windows.len != 1) return false;
@@ -201,7 +184,7 @@ pub fn waitForCommit(x: *ln.Lanes, windows: []const lanes.backend.Window, segs: 
     const d = &x.policy.depth;
     var buf: [width - 1]f64 = undefined;
     const qs = copyBound(gate, s, g.tokens, &buf) orelse return true;
-    if (qs.len == 0 and (!d.set.skip or st.prepass.count + 1 < history)) return false;
+    if (qs.len == 0) return false;
     const rows: u32 = @intCast(g.tokens.len);
     const ms = d.costs.windowMs(rows) + d.fixedMs(g.start, true);
     for (1..g.tokens.len + 1) |m| {
@@ -225,17 +208,16 @@ pub fn suppress(x: *ln.Lanes, st: *ln.St, r: lanes.backend.DraftRequest, anchor:
     const room = s.draftRoom() - 1 - @as(i64, @intFromBool(opening));
     if (room <= 0) return false;
 
-    const prop = if (gate.max_copy > 0 and gate.copy_cap > 0) lookup.Proposer.of(s) else null;
+    if (gate.max_copy == 0 or gate.copy_cap == 0) return false;
+    const p = lookup.Proposer.of(s) orelse return false;
+    // Like windows.copyProposal, keep optional lookup failures off the request's error path.
+    const found = p.prepare(context, if (opening) anchor else null, @min(gate.max_copy, room)) catch return false;
+    const c = found orelse return false;
     var buf: [lookup.max_rows]f64 = undefined;
-    var qs: []const f64 = &.{};
-    if (prop) |p| {
-        // Like windows.copyProposal, keep optional lookup failures off the request's error path.
-        const found = p.prepare(context, if (opening) anchor else null, @min(gate.max_copy, room)) catch return false;
-        if (found) |c| qs = c.chances(&buf)[0..@min(c.len, gate.copy_cap)];
-    }
+    const qs = c.chances(&buf)[0..@min(c.len, gate.copy_cap)];
     const d = &x.policy.depth;
     const k = st.prepass.choose(d, st.slot, st.start, @min(r.depth, d.set.cap), qs) orelse return false;
-    if (prop) |p| p.prepared.?.selected = k;
+    p.prepared.?.selected = k;
     st.prepass.pending = k;
     return true;
 }

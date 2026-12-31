@@ -425,7 +425,7 @@ pub const Planner = struct {
         return .{ .band = b, .probe = probe, .len = n, .q = q_eff };
     }
 
-    /// Resolve once. A suppressed pass has already selected the prefix (zero for a bare anchor).
+    /// Resolve once. A suppressed pass has already selected a nonempty copy prefix.
     fn decide(p: *const Planner, r: *Request, room: i64, found: ?Candidate, selected: ?usize) []const u32 {
         if (found) |c| {
             var buf: [max_rows]f64 = undefined;

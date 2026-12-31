@@ -43,41 +43,24 @@ test "prepass: one lambda, H on every path and F only on the neural path" {
     try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{}));
 }
 
-test "prepass: a profitable probe ends a hard burst and skip-off always requests the head" {
+test "prepass: four one-token returns cannot suppress the pass without a winning copy" {
     var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
     var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{});
     defer d.deinit();
     var state: prepass.State = .{};
-    var stats: PassStats = .{};
-    const miss: core.trim.Commit = .{ .stream = undefined, .drafted = true, .rows = 4, .parents = null, .path = &.{0}, .bonus = 3 };
-    for (0..4) |_| {
+    train(&state, 4, 1);
+    const slot = try d.state(0);
+    for (0..4) |_| slot.rounds.push(.{ .tokens = 1, .ms = 37 });
+    const rate = d.price(0, 0, true).rate;
+    try t.expect(1.0 / verify[0] > rate);
+    // A weak copy beats the head but loses to the bare anchor. Still run the head for its confidence.
+    try t.expect(1.05 - rate * verify[1] > 0 and 1.05 - rate * verify[1] < 1 - rate * verify[0]);
+    for ([_]bool{ true, false }) |skip| {
+        d.set.skip = skip;
         try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{}));
-        state.commit(miss, true, true, &stats);
+        try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{0.05}));
+        try t.expectEqual(@as(?usize, 1), state.choose(&d, 0, 0, 7, &.{0.7}));
     }
-    d.set.skip = false;
-    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{}));
-    d.set.skip = true;
-    const plain: core.trim.Commit = .{ .stream = undefined, .drafted = false, .rows = 1, .parents = null, .path = &.{0}, .bonus = 2 };
-    for (0..prepass.max_skips) |i| {
-        state.pending = state.choose(&d, 0, 0, 7, &.{});
-        try t.expectEqual(@as(?usize, 0), state.pending);
-        var window = plain;
-        if (i == 1) {
-            // The core independently found an ordinary suffix after the decision to skip the pass.
-            window.copied = true;
-            window.rows = 3;
-        }
-        state.commit(window, false, false, &stats);
-    }
-    try t.expectEqual(prepass.max_skips, stats.prepass_skips);
-    try t.expectEqual(0, stats.prepass_copies);
-    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{}));
-    var hit = miss;
-    hit.rows = 8;
-    hit.path = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
-    state.commit(hit, true, true, &stats);
-    try t.expectEqual(0, state.skips);
-    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 0, 7, &.{}));
 }
 
 fn train(state: *prepass.State, rows: u32, kept: usize) void {
@@ -210,12 +193,11 @@ const Probe = struct {
     }
 };
 
-const Case = enum { opening, behind, hard, preview_oom, streak, short, weak, overlap };
+const Case = enum { opening, behind, hard, gap, preview_oom, streak, short, weak, overlap };
 const reply = 40;
 const Result = struct {
     tokens: [reply]u32 = undefined,
     stats: PassStats = .{},
-    longest_skip: usize = 0,
     resumed: usize = 0,
     arms: usize = 0,
     begins: usize = 0,
@@ -258,7 +240,7 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     const prompt: []const u32 = switch (case) {
         .opening, .preview_oom => &opening,
         .behind => &behind,
-        .hard => &hard,
+        .hard, .gap => &hard,
         .streak => &streak,
         .short, .weak => &strays,
         .overlap => &.{ 4, 1, 1 },
@@ -317,7 +299,10 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         .prompt = prompt,
         .max_new = count,
         .sampling = sampling,
-        .proposer = if (case == .hard) null else prop.proposer(),
+        .proposer = if (case == .hard or case == .gap) null else prop.proposer(),
+        .think_budget = if (case == .gap) 6 else 0,
+        .think_close = if (case == .gap) &.{ 40, 41, 42 } else &.{},
+        .think_end = if (case == .gap) 41 else -1,
     });
     defer s.deinit(gpa);
     if (case == .preview_oom) fail.fail_index = fail.alloc_index + 4;
@@ -363,9 +348,9 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     }
 
     var result: Result = .{};
-    var skips: usize = 0;
     while (e.activeCount() != 0) {
         const prior = x.state(&s).?;
+        const forced = s.force.items.len != 0;
         const paid = prior.pass_queued;
         const selected = prior.prepass.pending;
         const calls = d.passes;
@@ -383,17 +368,12 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         const stats = x.policy.passes;
         try t.expect(stats.queued >= stats.used);
         try t.expectEqual(d.passes, stats.queued);
+        try t.expectEqual(0, stats.prepass_skips);
         if (selected) |k| {
-            try t.expect(!paid);
-            if (k == 0) {
-                try t.expectEqual(before.prepass_skips + 1, stats.prepass_skips);
-                skips += 1;
-                result.longest_skip = @max(result.longest_skip, skips);
-            } else {
-                try t.expectEqual(before.prepass_copies + 1, stats.prepass_copies);
-                try t.expectEqual(before.copies + 1, stats.copies);
-            }
-        } else skips = 0;
+            try t.expect(!paid and k > 0);
+            try t.expectEqual(before.prepass_copies + 1, stats.prepass_copies);
+            try t.expectEqual(before.copies + 1, stats.copies);
+        }
         if ((case == .behind or case == .overlap) and s.rounds == 1 and enabled) {
             try t.expectEqual(0, probe.arms);
             try t.expectEqual(0, probe.begins);
@@ -415,13 +395,23 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
             try t.expectEqual(2, s.emitted().len); // the first copy missed and only the anchor survived
             try t.expect(x.state(&s).?.prepass.pending.? > 0);
         }
-        if (case == .hard and s.rounds == 4 and enabled) {
-            try t.expectEqual(@as(?usize, 0), x.state(&s).?.prepass.pending);
-            try t.expectEqual(4, d.passes);
+        if (case == .hard and s.rounds >= 4 and s.rounds <= 8) {
+            // Each neural pass was trimmed to its anchor. The next one still launches behind verify.
+            try t.expectEqual(s.rounds, stats.zero_trim);
+            try t.expectEqual(s.rounds + 1, s.emitted().len);
+            const overlap: usize = @intFromBool(speculate);
+            try t.expectEqual(arms + overlap, probe.arms);
+            try t.expectEqual(begins + overlap, probe.begins);
+            try t.expectEqual(calls + 1, d.passes);
         }
         const st = x.state(&s) orelse continue;
         // Include no-ask gaps (e.g. one token of room left), suppressed rounds and the first resumed pass.
         if (enabled) try checkTaps(d, st);
+        if (s.force.items.len != 0) {
+            // Gate-off may already have queued an unused speculative pass before learning about the close.
+            try t.expect(st.n == 0 and st.prepass.pending == null);
+            if (enabled) try t.expect(!st.pass_queued);
+        }
         if (st.prepass.pending != null) {
             try t.expectEqual(calls, d.passes);
             try t.expectEqual(arms, probe.arms);
@@ -429,7 +419,8 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
             try t.expectEqual(0, st.n);
             try t.expect(!st.pass_queued);
         }
-        if (selected != null and st.pass_queued) result.resumed += 1;
+        if ((selected != null or forced) and st.pass_queued) result.resumed += 1;
+        if (forced) continue; // The forced close does not contribute a round to the price history.
         const slot = try x.policy.depth.state(st.slot);
         const ring = &slot.rounds;
         const last = ring.items[(ring.head + ring.len - 1) % ring.items.len];
@@ -437,9 +428,13 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         try t.expectApproxEqAbs(expected, last.ms, 1e-12);
     }
     try x.settle();
-    const want = try target.serial(1, prompt, count, sampling, null);
+    // The deterministic bigram emits 7..11 before the budget replaces token six with the close.
+    const prefix = hard ++ [_]u32{ 7, 8, 9, 10, 11, 40, 41, 42 };
+    const given: []const u32 = if (case == .gap) &prefix else prompt;
+    try t.expectEqualSlices(u32, given, s.context.items[0..given.len]);
+    const want = try target.serial(1, given, count - (given.len - prompt.len), sampling, null);
     defer gpa.free(want);
-    try t.expectEqualSlices(u32, want, s.emitted());
+    try t.expectEqualSlices(u32, want, s.context.items[given.len..]);
     try t.expect(target.widest <= 8);
     @memcpy(result.tokens[0..count], s.emitted());
     result.stats = x.policy.passes;
@@ -537,24 +532,29 @@ test "prepass: preview evicts exactly one old round without changing the realize
     try t.expectEqual(d.price(0, 0, true).rate, rate);
 }
 
-test "prepass: periodic neural probes even for short replies, exact tap alignment across ring wraps" {
+test "prepass: one-token streaks retain neural overlap and post-pass zero trims" {
     for ([_]?core.Sampling{ null, sampled }) |sampling| {
         const off = try run(.hard, sampling, false, true);
         const on = try run(.hard, sampling, true, true);
         const late = try run(.hard, sampling, true, false);
         try t.expectEqualSlices(u32, &off.tokens, &on.tokens);
         try t.expectEqualSlices(u32, &late.tokens, &on.tokens);
-        try t.expectEqual(0, off.stats.prepass_skips);
-        try t.expectEqual(prepass.max_skips, on.longest_skip);
-        try t.expect(on.resumed > 1);
-        try t.expect(on.stats.prepass_skips > 0);
-        try t.expectEqual(on.stats.prepass_skips, late.stats.prepass_skips);
-        try t.expect(on.stats.queued < off.stats.queued and on.stats.dropped() < off.stats.dropped());
-        try t.expect(on.stats.zero_trim < off.stats.zero_trim);
+        try t.expectEqual(0, on.stats.prepass_skips);
+        try t.expect(on.stats.zero_trim >= 8);
+        try t.expectEqual(off.stats.zero_trim, on.stats.zero_trim);
+        try t.expectEqual(on.stats.zero_trim, late.stats.zero_trim);
         try t.expect(on.arms > 0 and on.begins > 0);
         try t.expectEqual(0, late.arms);
         try t.expectEqual(0, late.begins);
     }
+}
+
+test "prepass: a forced thinking close keeps all committed taps through the gap and resumed pass" {
+    const off = try run(.gap, null, false, true);
+    const on = try run(.gap, null, true, true);
+    try t.expectEqualSlices(u32, &off.tokens, &on.tokens);
+    try t.expectEqual(0, on.stats.prepass_copies);
+    try t.expectEqual(1, on.resumed);
 }
 
 test "prepass: shared servers keep the existing schedule and both streams retain their own taps" {

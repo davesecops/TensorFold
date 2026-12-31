@@ -96,6 +96,13 @@ const TwinModel = struct {
         return .{ .costs = .{ .verify = verify, .draft = 0.2 }, .path = null };
     }
 
+    // Make every extra verify row more expensive than a plain round, so the confidence trim chooses zero.
+    fn costlyRows(_: *anyopaque, a: std.mem.Allocator, _: std.Io, _: []const u8, _: calib_env.Knobs, _: calib_env.Shape) anyerror!calib_lanes.Boot {
+        const verify = try a.alloc(f64, 64);
+        for (verify, 0..) |*v, i| v.* = 20 + 100 * @as(f64, @floatFromInt(i));
+        return .{ .costs = .{ .verify = verify, .draft = 6 }, .path = null };
+    }
+
     fn close(ctx: *anyopaque) void {
         const b: *TwinModel = @ptrCast(@alignCast(ctx));
         b.d.deinit();
@@ -159,6 +166,36 @@ test "serve lanes: prepass requires explicit b8 capability and preserves draft:f
         try t.expect(drafted > 0);
         for (plain, on) |a, b| try t.expectEqualSlices(u32, a, b);
     }
+
+    // Through LaneHost, a run of single-row verifies still pays for fresh confidence after a forced gap.
+    var m = try TwinModel.withDims(1, "measure", .{ .block = 8, .window = 8 });
+    m.forward_rows = 8;
+    m.dspine2_b8 = true;
+    m.calibrate = TwinModel.costlyRows;
+    const model: *TwinModel = @ptrCast(@alignCast(m.ptr));
+    model.d.check_ring = true;
+    var plain: Box = .{};
+    defer plain.deinit();
+    var drafted: Box = .{};
+    defer drafted.deinit();
+    const s = try serve_lanes.Served.open(gpa, io, m, ".", null);
+    defer serve_lanes.Served.close(s);
+    try t.expectEqual(enabled, s.x.policy.gate != null);
+    const close = [_]u32{ 40, 41, 42 };
+    for ([_]*Box{ &plain, &drafted }, 0..) |box, i| {
+        const req: api.Request = .{ .prompt = prompts[0], .max_tokens = max_new, .drafts = i != 0, .think_budget = 2, .think_close = &close, .think_end = 41 };
+        try s.engine().submit(@intCast(i + 1), &req, .{ .ctx = box, .event = Box.event });
+        try box.wait();
+        try t.expectEqual(api.Reason.length, box.reason.?);
+        try t.expectEqual(max_new, box.out.items.len);
+        try t.expectEqualSlices(u32, &close, box.out.items[1..4]);
+    }
+    s.host.halt("requests complete");
+    try t.expectEqualSlices(u32, plain.out.items, drafted.out.items);
+    try t.expect(s.x.policy.passes.zero_trim >= 4);
+    try t.expectEqual(0, s.x.policy.passes.prepass_skips);
+    s.x.policy.depth.set.cap = 0;
+    try t.expect(@import("draft/prepass.zig").Gate.init(s.x, &s.cfg) == null);
 }
 
 test "serve lanes: replies through LaneHost over the twin, concurrent == solo == serial, drafted == draft:false" {
