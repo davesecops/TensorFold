@@ -1,0 +1,186 @@
+//! Before a single DSpine2-b8 pass, price a copy and a bare anchor against recent neural windows.
+const std = @import("std");
+const lanes = @import("lanes");
+const ln = @import("lanes.zig");
+const iface = @import("iface.zig");
+const depth = @import("depth.zig");
+const lookup = @import("lookup.zig");
+const PassStats = @import("policy.zig").PassStats;
+
+pub fn enabled(raw: ?[]const u8) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_PREPASS_GATE", raw, true);
+}
+const width = 8;
+const history = 4;
+pub const max_skips = 3;
+const margin = 0.02;
+const eps = 1e-12;
+
+pub const Gate = struct {
+    max_copy: u32,
+    copy_cap: usize,
+
+    /// Only Metal declares this capability. A shared server retains the shared planner even between admissions.
+    pub fn init(x: *const ln.Lanes, cfg: *const lanes.Config) ?Gate {
+        const d = &x.policy.depth;
+        if (x.opts.slots != 1 or x.opts.shape.block != width or x.opts.lane_alloc or x.opts.siblings != 0) return null;
+        if (x.autoskip != 0 or d.set.mode != .cost or d.set.hybrid.enabled or d.set.cap == 0) return null;
+        if (d.forward_rows != width or cfg.family_width != width or !cfg.family_mtp) return null;
+        if (cfg.root_copies or cfg.context_copies) return null;
+        return .{
+            .max_copy = if (cfg.lone_copies) cfg.max_copy else 0,
+            .copy_cap = cfg.copy_cap orelse cfg.max_copy,
+        };
+    }
+};
+
+const Sample = struct { rows: u32, kept: u32 };
+const Forecast = struct {
+    tokens: f64,
+    ms: f64,
+
+    /// A high rate from recent copies alone must not trigger a run of plain steps.
+    fn losesToAnchor(f: Forecast, plain_ms: f64) bool {
+        return f.tokens * plain_ms < (1.0 - margin) * f.ms;
+    }
+};
+
+pub const State = struct {
+    recent: [history]Sample = undefined,
+    count: usize = 0,
+    skips: u8 = 0,
+    pending: ?usize = null, // suppressed pass awaiting verification, zero for bare anchor
+
+    fn push(st: *State, rows: u32, kept: u32) void {
+        if (st.count == history) {
+            std.mem.copyForwards(Sample, st.recent[0 .. history - 1], st.recent[1..]);
+            st.count -= 1;
+        }
+        st.recent[st.count] = .{ .rows = rows, .kept = kept };
+        st.count += 1;
+        st.skips = 0;
+    }
+
+    pub fn commit(st: *State, c: lanes.trim.Commit, shown: bool, paid: bool, passes: *PassStats) void {
+        defer st.pending = null;
+        if (!c.alone) return;
+        if (paid) {
+            // A zero trim paid for a pass and yielded one token. A copy tells us nothing about the unused head.
+            if (shown and !c.copied) st.push(c.rows, @intCast(c.path.len));
+        } else if (st.pending) |k| {
+            // Count the gate's decision. The core may still add an unpriced suffix after an anchor skip.
+            if (k == 0) {
+                passes.prepass_skips += 1;
+                st.skips += 1;
+            } else if (c.copied and c.rows > 1) passes.prepass_copies += 1;
+        }
+    }
+
+    /// Reprice recent neural windows at today's context and room. The cold prior matches Depth.price.
+    fn forecast(st: *const State, d: *const depth.Depth, pos: u64, cap: usize) Forecast {
+        const fixed = d.fixedMs(pos, true);
+        if (st.count == 0) return .{ .tokens = 2, .ms = d.costs.windowMs(2) + fixed };
+        var tokens: f64 = 0;
+        var verify: f64 = 0;
+        for (st.recent[0..st.count]) |s| {
+            tokens += @floatFromInt(@min(s.kept, cap + 1));
+            verify += d.costs.windowMs(@intCast(@min(s.rows, cap + 1)));
+        }
+        const n: f64 = @floatFromInt(st.count);
+        return .{ .tokens = tokens / n, .ms = verify / n + fixed };
+    }
+
+    /// Null runs the head. All three choices share one lambda, including on a cold slot.
+    pub fn choose(st: *const State, d: *const depth.Depth, slot: u32, pos: u64, cap: usize, qs: []const f64) ?usize {
+        const neural = st.forecast(d, pos, cap);
+        const rate = d.price(slot, pos, true).rate;
+        const no_pass: depth.Price = .{ .rate = rate, .fixed = d.slotFixedMs(pos) };
+        const plain_ms = d.costs.windowMs(1) + no_pass.fixed;
+        const bare = 1.0 - rate * plain_ms;
+        const head = neural.tokens - rate * neural.ms;
+        if (qs.len != 0) {
+            const copy = no_pass.best(qs, d.costs.verify, 1);
+            if (copy.surplus > @max(0, head, bare) + eps) return copy.k;
+        }
+        if (d.set.skip and st.count == history and st.skips < max_skips and
+            neural.losesToAnchor(plain_ms) and bare > head + eps) return 0;
+        return null;
+    }
+};
+
+fn eligible(s: *const lanes.Stream) bool {
+    if (!s.drafts or s.finished or s.force.items.len != 0 or s.grammar != null) return false;
+    if (s.draft_budget != null or s.draft_hint != null or s.entropy_gov != null) return false;
+    // The core's ordinary suffix lookup keeps its own priority. Only the family can price a copy here.
+    if (s.proposer) |p| if (p.vtable.priced and lookup.Proposer.of(s) == null) return false;
+    return true;
+}
+
+/// The bonus is unknown at device arm time. Any match of four needs an earlier occurrence of its preceding triple.
+fn possibleCopy(p: *const lookup.Proposer, context: []const u32, tokens: []const u32) bool {
+    if (!p.planner.set.lookup) return false;
+    const index = &p.req.index;
+    if (p.planner.set.min_match < 4 or index.n != 3 or index.indexed != context.len or context.len < 3) return true;
+    if (tokens.len == 0 or tokens.len > width or tokens[0] != context[context.len - 1]) return true;
+    var tail: [width + 2]u32 = undefined;
+    @memcpy(tail[0..2], context[context.len - 3 ..][0..2]);
+    @memcpy(tail[2..][0..tokens.len], tokens);
+    for (0..tokens.len) |i| {
+        const key = tail[i..][0..3].*;
+        if (index.ends.contains(key)) return true;
+        // The index stops before the pending token. Include possible matches within the new prefix itself.
+        for (0..i) |j| if (std.mem.eql(u32, &key, tail[j..][0..3])) return true;
+    }
+    return false;
+}
+
+/// Withhold both device arm and host speculation if any accepted prefix could change the next decision.
+pub fn waitForCommit(x: *ln.Lanes, windows: []const lanes.backend.Window, segs: []const iface.Segment) bool {
+    const gate = x.policy.gate orelse return false;
+    if (windows.len != 1) return false;
+    const s = windows[0].stream;
+    if (!eligible(s)) return false;
+    const st = x.state(s) orelse return true;
+    const g = segs[0];
+    if (!st.shown_set or !st.pass_queued or g.parents != null) return true;
+    if (s.draftRoom() < @as(i64, @intCast(g.tokens.len)) + width) return true;
+    const d = &x.policy.depth;
+    if (d.set.skip) {
+        var worst = st.prepass;
+        worst.push(@intCast(g.tokens.len), 1);
+        // More kept tokens or a later context can only improve the head's rate relative to the anchor.
+        const pos = g.start + 1;
+        const plain_ms = d.costs.windowMs(1) + d.slotFixedMs(pos);
+        if (worst.count == history and worst.forecast(d, pos, d.set.cap).losesToAnchor(plain_ms)) return true;
+    }
+    if (gate.max_copy == 0 or gate.copy_cap == 0) return false;
+    const prop = lookup.Proposer.of(s) orelse return false;
+    return possibleCopy(prop, s.context.items, g.tokens);
+}
+
+/// Called after kept taps land, before any proposal. Never credit a cancellation for an already launched pass.
+pub fn suppress(x: *ln.Lanes, st: *ln.St, r: lanes.backend.DraftRequest, anchor: u32, requests: usize) bool {
+    const gate = x.policy.gate orelse return false;
+    const s = r.stream;
+    if (requests != 1 or st.spec_queued or !eligible(s)) return false;
+    const context = s.context.items;
+    const opening = r.first != null and context.len == st.start;
+    if (opening and (s.isEos(anchor) or s.think_end == anchor)) return false;
+    if (!opening and (context.len != st.start + 1 or context[context.len - 1] != anchor)) return false;
+    const room = s.draftRoom() - 1 - @as(i64, @intFromBool(opening));
+    if (room <= 0) return false;
+
+    const prop = if (gate.max_copy > 0 and gate.copy_cap > 0) lookup.Proposer.of(s) else null;
+    var buf: [lookup.max_rows]f64 = undefined;
+    var qs: []const f64 = &.{};
+    if (prop) |p| {
+        // Like windows.copyProposal, keep optional lookup failures off the request's error path.
+        const found = p.prepare(context, if (opening) anchor else null, @min(gate.max_copy, room)) catch return false;
+        if (found) |c| qs = c.chances(&buf)[0..@min(c.len, gate.copy_cap)];
+    }
+    const d = &x.policy.depth;
+    const k = st.prepass.choose(d, st.slot, st.start, @min(r.depth, d.set.cap), qs) orelse return false;
+    if (prop) |p| p.prepared.?.selected = k;
+    st.prepass.pending = k;
+    return true;
+}

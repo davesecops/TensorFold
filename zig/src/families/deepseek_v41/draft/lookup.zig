@@ -111,6 +111,7 @@ pub const SuffixIndex = struct {
             const g = try x.ends.getOrPut(x.gpa, x.key(end));
             if (!g.found_existing) g.value_ptr.* = .empty;
             try g.value_ptr.append(x.gpa, @intCast(end));
+            x.indexed = end + 1; // a best-effort preview may run out of memory and retry in the normal window
         }
         x.indexed = @max(x.indexed, last);
     }
@@ -274,6 +275,19 @@ pub const SuffixIndex = struct {
 
 pub const Kind = enum { serial, dspark, lookup };
 
+/// The candidate in Request.out, before either pass decision changes probe counts.
+pub const Candidate = struct {
+    band: usize,
+    probe: bool,
+    len: usize,
+    q: f64,
+
+    pub fn chances(c: Candidate, buf: *[max_rows]f64) []const f64 {
+        @memset(buf[0..c.len], c.q);
+        return buf[0..c.len];
+    }
+};
+
 /// Snapshot the scheduled chain, never a borrowed lane buffer. Only score it when there is a copy to compare.
 pub const Offer = struct {
     model: *const depth.Depth,
@@ -379,51 +393,59 @@ pub const Planner = struct {
 
     /// This round's lookup drafts (empty: none); `left`: tokens still allowed; `eos`: cut at the first end token.
     pub fn window(p: *const Planner, r: *Request, left: i64, drafts: bool, eos: []const u32) ![]const u32 {
-        const room: i64 = @max(0, left - 1);
-        r.kind = .serial;
+        if (!drafts or left <= 1) {
+            r.kind = .serial;
+            r.out.clearRetainingCapacity();
+            return &.{};
+        }
+        return p.decide(r, left - 1, try p.candidate(r, left - 1, eos), null);
+    }
+
+    fn candidate(p: *const Planner, r: *Request, room: i64, eos: []const u32) !?Candidate {
         r.out.clearRetainingCapacity();
-        if (!drafts or room <= 0) return &.{};
-        if (p.set.lookup) {
-            const cap: usize = @intCast(@min(p.set.max_rows - 1, room));
-            const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
-            const length = if (p.set.copy_drafter)
-                try r.index.proposeRanked(count, p.set.min_match, &r.out)
+        if (!p.set.lookup or room <= 0) return null;
+        const cap: usize = @intCast(@min(p.set.max_rows - 1, room));
+        const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
+        const length = if (p.set.copy_drafter)
+            try r.index.proposeRanked(count, p.set.min_match, &r.out)
+        else
+            try r.index.propose(count, p.set.min_match, &r.out);
+        var n: usize = 0;
+        while (n < r.out.items.len and std.mem.indexOfScalar(u32, eos, r.out.items[n]) == null) n += 1;
+        if (n == 0) return null;
+        const b = bandOf(length);
+        const q = @min(pOf(r, b), 0.995);
+        const probe = if (p.set.copy_drafter)
+            b >= 1 and r.skipped[b] + 1 >= copy_probe_every
+        else
+            bands[b].least >= probe_match and r.skipped[b] + 1 >= probe_every;
+        const q_eff = if (p.set.copy_drafter and b >= 1 and (q >= bands[1].prior or probe))
+            @min(copy_span_base + copy_span_slope * @max(q, bands[b].prior), 0.995)
+        else
+            q;
+        return .{ .band = b, .probe = probe, .len = n, .q = q_eff };
+    }
+
+    /// Resolve once. A suppressed pass has already selected the prefix (zero for a bare anchor).
+    fn decide(p: *const Planner, r: *Request, room: i64, found: ?Candidate, selected: ?usize) []const u32 {
+        if (found) |c| {
+            var buf: [max_rows]f64 = undefined;
+            const k = selected orelse if (r.offer) |*offer|
+                offer.choose(c.chances(&buf), @intCast(room), r.alone).k
             else
-                try r.index.propose(count, p.set.min_match, &r.out);
-            var ds = r.out.items;
-            for (ds, 0..) |d, i| if (std.mem.indexOfScalar(u32, eos, d) != null) {
-                ds = ds[0..i];
-                break;
-            };
-            if (ds.len > 0) {
-                const b = bandOf(length);
-                var qs: [max_rows]f64 = undefined;
-                const q = @min(pOf(r, b), 0.995);
-                const probe = if (p.set.copy_drafter)
-                    b >= 1 and r.skipped[b] + 1 >= copy_probe_every
-                else
-                    bands[b].least >= probe_match and r.skipped[b] + 1 >= probe_every;
-                const q_eff = if (p.set.copy_drafter and b >= 1 and (q >= bands[1].prior or probe))
-                    @min(copy_span_base + copy_span_slope * @max(q, bands[b].prior), 0.995)
-                else
-                    q;
-                for (qs[0..ds.len]) |*x| x.* = q_eff;
-                const k = if (r.offer) |*offer|
-                    offer.choose(qs[0..ds.len], @intCast(room), r.alone).k
-                else
-                    p.withoutHead(r, qs[0..ds.len], probe);
-                if (k > 0) {
-                    r.skipped[b] = 0;
-                    r.kind = .lookup;
-                    r.band = b;
-                    return ds[0..k];
-                }
-                r.skipped[b] += 1;
-                r.doubled = false;
+                p.withoutHead(r, c.chances(&buf), c.probe);
+            const b = c.band;
+            if (k > 0) {
+                r.skipped[b] = 0;
+                r.kind = .lookup;
+                r.band = b;
+                return r.out.items[0..k];
             }
+            r.skipped[b] += 1;
+            r.doubled = false;
         }
         const has_head = if (r.offer) |*o| o.n > 0 else p.dspark;
-        if (has_head) r.kind = .dspark;
+        r.kind = if (has_head) .dspark else .serial;
         return &.{};
     }
 
@@ -466,6 +488,7 @@ pub const Proposer = struct {
     /// the round's ask (history length, room) and its drafts: a second ask reads them back
     asked: ?struct { len: usize, max_draft: i64 } = null,
     kept_k: usize = 0,
+    prepared: ?struct { len: usize, room: i64, found: ?Candidate, selected: ?usize = null } = null,
 
     pub fn init(planner: *const Planner, gpa: Allocator, prompt: []const u32, eos: []const u32) !Proposer {
         return .{ .planner = planner, .req = try planner.start(gpa, prompt), .eos = eos, .synced = prompt.len };
@@ -481,10 +504,14 @@ pub const Proposer = struct {
 
     const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .propose_shared = shared, .last_match = lastMatch, .priced = true, .round = round };
 
+    pub fn of(stream: *const lanes.Stream) ?*Proposer {
+        const pr = stream.proposer orelse return null;
+        return if (pr.vtable == &vtable) self(pr.ptr) else null;
+    }
+
     pub fn schedule(stream: *lanes.Stream, d: *const depth.Depth, slot: u32, pos: u64, queued: bool, conf: []const f64) void {
-        const pr = stream.proposer orelse return;
-        if (pr.vtable != &vtable or d.set.mode != .cost) return;
-        const x = self(pr.ptr);
+        if (d.set.mode != .cost) return;
+        const x = of(stream) orelse return;
         x.asked = null;
         const sampled = if (stream.sampling) |s| s.temperature > 0 else false;
         x.req.offer = .{ .model = d, .slot = slot, .pos = pos, .queued = queued, .sampled = sampled, .n = conf.len };
@@ -503,13 +530,34 @@ pub const Proposer = struct {
         return self(p).ask(context, max_draft, false);
     }
 
-    fn ask(x: *Proposer, context: []const u32, max_draft: i64, alone: bool) ![]const u32 {
-        if (x.asked) |a| if (x.req.alone == alone and a.len == context.len and a.max_draft == max_draft) return x.req.out.items[0..x.kept_k];
-        // the history's new tokens (the reply so far) into the index
+    fn sync(x: *Proposer, context: []const u32) !void {
         if (context.len > x.synced and x.planner.set.lookup) try x.req.index.extend(context[x.synced..]);
         x.synced = @max(x.synced, context.len);
+    }
+
+    /// At admission the chosen first token has not yet been appended to the stream.
+    pub fn prepare(x: *Proposer, context: []const u32, first: ?u32, room: i64) !?Candidate {
+        x.prepared = null;
+        try x.sync(context);
+        if (first) |id| {
+            if (x.planner.set.lookup) try x.req.index.extend(&.{id});
+            x.synced += 1;
+        }
+        const found = try x.planner.candidate(&x.req, room, x.eos);
+        x.prepared = .{ .len = x.synced, .room = room, .found = found };
+        return found;
+    }
+
+    fn ask(x: *Proposer, context: []const u32, max_draft: i64, alone: bool) ![]const u32 {
+        if (x.asked) |a| if (x.req.alone == alone and a.len == context.len and a.max_draft == max_draft) return x.req.out.items[0..x.kept_k];
+        try x.sync(context);
         x.req.alone = alone;
-        const ds = try x.planner.window(&x.req, max_draft + 1, true, x.eos);
+        const ds = blk: {
+            defer x.prepared = null;
+            if (x.prepared) |p| if (alone and p.len == context.len and p.room == max_draft)
+                break :blk x.planner.decide(&x.req, max_draft, p.found, p.selected);
+            break :blk try x.planner.window(&x.req, max_draft + 1, true, x.eos);
+        };
         x.kept_k = ds.len; // the drafts are a prefix of req.out
         x.asked = .{ .len = context.len, .max_draft = max_draft };
         return ds;
@@ -522,6 +570,7 @@ pub const Proposer = struct {
     fn round(p: *anyopaque, rows: u32, kept: u32) void {
         const x = self(p);
         if (x.asked == null) x.req.kind = .serial; // not asked this round: a stream that does not draft
+        x.prepared = null;
         x.asked = null;
         // no tokens: the index takes the committed ones from the context at the next propose (the same tokens)
         x.planner.observe(&x.req, rows, kept, &.{}) catch unreachable;

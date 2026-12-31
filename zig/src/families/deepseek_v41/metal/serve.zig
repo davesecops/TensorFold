@@ -101,7 +101,7 @@ const candidates = 64;
 /// EXL3 verifies at most eight rows: the fast-decode contract's `rows <= 8` and a block drafter's block + 1.
 pub const exl3_forward_rows: u32 = 8;
 
-/// The widest decode window a pack may verify: eight for EXL3 or hybrid EXL3 routed experts, the release's sixteen otherwise.
+/// EXL3 and hybrid EXL3 routed experts verify up to eight rows. Other packs allow sixteen.
 pub fn forwardRowsFor(c: *const host.config.Config, hybrid_exl3: bool) u32 {
     return if (c.format == .exl3 or hybrid_exl3) @min(pipelines.max_rows, exl3_forward_rows) else pipelines.max_rows;
 }
@@ -227,7 +227,7 @@ pub const Metal = struct {
         return m.parts.env.model.layers.len > 0 and m.parts.env.model.layers[0].x3_routed != null;
     }
 
-    /// The lanes' view: one slot a stream, rows of 16 a forward (8 for EXL3 or hybrid EXL3), the release's DSpark shape on one device.
+    /// The lane model uses one slot per stream and the loaded drafter's shape and verify width.
     pub fn model(m: *Metal) serve_lanes.Model {
         const dshape = m.dsparkShape();
         return .{
@@ -241,6 +241,7 @@ pub const Metal = struct {
             .solo_prefill_step = m.opt.prompt.solo_chunk,
             .forward_rows = forwardRowsFor(m.parts.env.c, m.hasHybridExl3()),
             .shape = dshape,
+            .dspine2_b8 = if (m.ds2) |d| d.w.dc.block_size == 8 and m.parts.front == null else false,
             .target = targetFn,
             .pass = passFn,
             .draft_kv = if (m.dp) |d| .{ .bytes = d.rings.len * d.rings[0].length(), .dtype = .bf16, .scope = .rank } else if (m.ds2) |d| .{ .bytes = d.cx.own_swa_rings.len * d.cx.own_swa_rings[0].length(), .dtype = .bf16, .scope = .rank } else null,

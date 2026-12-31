@@ -53,6 +53,7 @@ pub const St = struct {
     ring_end: ?u64 = null, // the drafter holds the committed rows before this position (null: none yet)
     conf_ema: ?f64 = null, // running EMA of mean draft confidence for TF_DSV41_DRAFT_TEMP_ADAPT
     autoskip: @import("autoskip.zig").State = .{},
+    prepass: @import("prepass.zig").State = .{},
     window_open: bool = false,
     pass_queued: bool = false,
     spec_queued: bool = false, // a pass for the next round may run before this one commits
@@ -369,7 +370,8 @@ pub const Lanes = struct {
             @memcpy(o.drafts, tokens[1..]);
             if (x.policy.depth.set.hybrid.enabled) st.hybrid.recordWindow(tokens.len, parents, st.mtp_n);
         }
-        if (x.spec != null) x.armSpec(windows, segs);
+        const wait = x.spec != null and @import("prepass.zig").waitForCommit(x, windows, segs);
+        if (x.spec != null and !wait) x.armSpec(windows, segs);
         var began: ?i96 = null;
         if (x.autoskip == 1 and !x.autoskip_measured) began = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
         try x.target.window(segs, choices);
@@ -381,7 +383,9 @@ pub const Lanes = struct {
             st.len += w.rows();
             st.window_open = true;
         }
-        if (x.spec != null) try x.speculate(a, windows, segs, choices);
+        if (x.spec) |*sp| {
+            if (wait) sp.clear() else try x.speculate(a, windows, segs, choices);
+        }
     }
 
     /// Before the window: arm the slots `speculate` would launch, so passes start from the device pick (Pass.arm).
@@ -501,8 +505,9 @@ pub const Lanes = struct {
                 const done = if (x.spec) |*sp| sp.ingested(st.slot, r.start, path) else false;
                 // the speculation ingested another path of this window than the commit kept: the kept one lands now
                 const redo = !done and if (x.spec) |*sp| sp.differs(st.slot, r.start) else false;
-                // a shared round drafts before its keep: the path, not st.len; no ask: the next ingest catches it up
-                if (!done and (asks_now or redo or !@import("lane_ingest.zig").deferred(x))) {
+                // DSpine2 history replay can overwrite live L32/L36 picks. Land kept taps even on a forced gap.
+                const eager = x.policy.gate != null and !r.stream.finished;
+                if (!done and (asks_now or eager or redo or !@import("lane_ingest.zig").deferred(x))) {
                     try @import("lane_ingest.zig").ensureTaps(x, st, path);
                     try x.ingest(st, r.start, path);
                 }
@@ -519,7 +524,7 @@ pub const Lanes = struct {
             st.n = 0;
             st.n_sib = 0;
             st.start = at;
-            if (!asks_now) {
+            if (!asks_now or @import("prepass.zig").suppress(x, st, r, anchor, requests.len)) {
                 x.policy.scheduled(r.stream, st, false);
                 continue;
             }

@@ -11,6 +11,7 @@ const calib_lanes = @import("calib_lanes.zig");
 const dspark = @import("draft/dspark.zig");
 const spec = @import("draft/spec.zig");
 const lookup = @import("draft/lookup.zig");
+const prepass = @import("draft/prepass.zig");
 const ph = @import("phases.zig");
 const timed = @import("phases_timed.zig");
 const Allocator = std.mem.Allocator;
@@ -74,6 +75,8 @@ pub const Model = struct {
     spec_default: bool = false,
     /// speculative nucleus passes while TF_DSV41_SPEC_NUCLEUS is unset (backends with GPU filtered early picks)
     spec_nucleus_default: bool = false,
+    /// A local Metal DSpine2-b8 pass. Other drafters may share its block size.
+    dspine2_b8: bool = false,
     /// lossless post-MTP suffix-copy hybrid drafting and exact shadow-row tree pricing while unset (Metal default)
     hybrid_default: bool = false,
     /// the backend keeps prompt states between requests (LaneHost Info.prompt_cache)
@@ -135,6 +138,7 @@ pub const Served = struct {
 
     /// The engine over a backend's model (its DSpark pass, else serial windows through the same lanes).
     pub fn open(gpa: Allocator, io: std.Io, backend: Model, dir: []const u8, context: ?i64) !*Served {
+        const gate_on = try prepass.enabled(calib_env.env("TF_DSV41_PREPASS_GATE"));
         const s = try gpa.create(Served);
         errdefer gpa.destroy(s);
         s.gpa = gpa;
@@ -199,6 +203,10 @@ pub const Served = struct {
         s.clock = .{ .io = io };
         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
         s.x.attach(&s.core);
+        if (backend.dspine2_b8) {
+            if (gate_on) s.x.policy.gate = prepass.Gate.init(s.x, &s.cfg);
+            std.log.info("dsv41 prepass gate: {s}", .{if (s.x.policy.gate != null) "on" else "off"});
+        }
         const context_window: u32 = std.math.cast(u32, window) orelse return error.ContextTooLarge;
         s.host = api.LaneHost.init(gpa, io, &s.core, .{ .name = backend.name, .draft_kv = backend.draft_kv, .lanes = backend.slots, .context_window = context_window, .prefill_step = backend.prefill_step, .vision = backend.vision, .decode_share = backend.decode_share, .prompt_cache = backend.prompt_cache, .rewind_cuts = backend.rewind_cuts });
         applyShare(&s.host, backend);

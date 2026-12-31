@@ -66,9 +66,13 @@ const TwinModel = struct {
     }
 
     fn openWith(slots: u32, mode: []const u8) !serve_lanes.Model {
+        return withDims(slots, mode, .{});
+    }
+
+    fn withDims(slots: u32, mode: []const u8, dims: twin.Dims) !serve_lanes.Model {
         const b = try gpa.create(TwinModel);
         errdefer gpa.destroy(b);
-        b.t = try twin.Twin.init(gpa, .{}, slots);
+        b.t = try twin.Twin.init(gpa, dims, slots);
         errdefer b.t.deinit();
         b.d = try twin.Drafter.init(gpa, b.t, slots);
         return .{ .ptr = b, .name = "dsv41-twin", .slots = slots, .limit = 4096, .world = 1, .prefill_step = 16, .forward_rows = 16, .shape = b.d.shape, .target = target, .pass = pass, .calibrate = calibrate, .close = close, .calib = .{ .mode = mode } };
@@ -123,6 +127,31 @@ fn serve(e: api.Engine, drafts: bool, together: bool, out: *[prompts.len][]u32, 
 
 fn freeAll(xs: *[prompts.len][]u32) void {
     for (xs) |x| gpa.free(x);
+}
+
+test "serve lanes: prepass requires explicit b8 capability and preserves draft:false on a reused slot" {
+    const t = std.testing;
+    const enabled = try @import("draft/prepass.zig").enabled(calib_env.env("TF_DSV41_PREPASS_GATE"));
+    for ([_]bool{ false, true }) |capable| {
+        var m = try TwinModel.withDims(1, "default", .{ .block = 8 });
+        m.forward_rows = 8;
+        m.dspine2_b8 = capable;
+        const s = try serve_lanes.Served.open(gpa, io, m, ".", null);
+        defer serve_lanes.Served.close(s);
+        try t.expectEqual(capable and enabled, s.x.policy.gate != null);
+        const e = s.engine();
+        var plain_drafted: u64 = 0;
+        var drafted: u64 = 0;
+        var plain: [prompts.len][]u32 = undefined;
+        try serve(e, false, false, &plain, &plain_drafted);
+        defer freeAll(&plain);
+        var on: [prompts.len][]u32 = undefined;
+        try serve(e, true, false, &on, &drafted);
+        defer freeAll(&on);
+        try t.expectEqual(0, plain_drafted);
+        try t.expect(drafted > 0);
+        for (plain, on) |a, b| try t.expectEqualSlices(u32, a, b);
+    }
 }
 
 test "serve lanes: replies through LaneHost over the twin, concurrent == solo == serial, drafted == draft:false" {

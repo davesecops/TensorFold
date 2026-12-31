@@ -16,6 +16,8 @@ pub const PassStats = struct {
     used: u64 = 0,
     copies: u64 = 0,
     zero_trim: u64 = 0,
+    prepass_copies: u64 = 0,
+    prepass_skips: u64 = 0,
 
     pub fn dropped(s: PassStats) u64 {
         return s.queued - s.used;
@@ -32,6 +34,7 @@ pub const Policy = struct {
     trees: u64 = 0, // rounds that verified a sibling
     sib_wins: u64 = 0,
     passes: PassStats = .{},
+    gate: ?@import("prepass.zig").Gate = null,
 
     pub fn scheduled(p: *Policy, stream: *lanes.Stream, st: *ln.St, queued: bool) void {
         st.pass_queued = queued or st.spec_queued;
@@ -201,6 +204,7 @@ pub const Policy = struct {
         if (slot.pass_queued and c.drafted and c.rows > 1) p.passes.used += 1;
         if (c.copied and c.rows > 1) p.passes.copies += 1;
         if (st.shown_set and st.shown.items.len == 0) p.passes.zero_trim += 1;
+        if (p.gate != null) st.prepass.commit(c, st.shown_set, slot.pass_queued, &p.passes);
         @import("lanes_autoskip.zig").observeCommit(p.owner, c);
         acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
         if (!st.shown_set or !c.drafted) {
