@@ -36,12 +36,14 @@ fn say(ok: bool, comptime fmt: []const u8, args: anytype) void {
 const want: host.calib_env.Shape = .{ .slots = 4, .world = 1, .dspark = true, .context = fs.limit };
 
 test "dsv41 metal calib: a measured table, every slot as new after it, the stats untouched, the cache never fed" {
-    const m = try fs.open(gpa, io, seed, .{ .cache_bytes = 1 << 30 });
+    const m = try fs.open(gpa, io, seed, .{ .cache_bytes = 1 << 30, .round_prof = true });
     const before = digest(m);
     const stats = m.t.stats;
     const md = m.model();
     var got = try md.calibrate(md.ptr, gpa, io, ".", .{ .mode = "measure" }, want);
     defer got.costs.deinit(gpa);
+    try testing.expectEqual(0, m.rp.?.rounds);
+    try testing.expectEqual(0, m.rp.?.last_end);
     const v = got.costs.verify;
     var sane = v.len >= 32 and got.costs.draft > 0.0 and got.costs.slot >= 0.0;
     for (v, 0..) |x, i| sane = sane and std.math.isFinite(x) and x > 0.0 and (i == 0 or x >= v[i - 1]);
@@ -101,7 +103,7 @@ test "dsv41 metal calib: with TF_DSV41_CALIB unset or blank nothing is timed and
 test "dsv41 metal calib: with TF_DSV41_CALIB unset and TF_DSV41_CALIB_FILE set nothing is timed and that file prices the rounds" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "table.json", .data = "{\"verify\":[19.6,24.0],\"draft\":3.1}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "table.json", .data = "{\"verify\":[19.6,24.0,25,26,27,28,29,30],\"draft\":3.1}" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const p = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/table.json", .{tmp.sub_path});
     buf[p.len] = 0;
@@ -115,7 +117,7 @@ test "dsv41 metal calib: with TF_DSV41_CALIB unset and TF_DSV41_CALIB_FILE set n
     try testing.expectEqualStrings(path, md.calib.?.file.?);
     const s = try Served.open(gpa, io, md, ".", null);
     defer Served.close(s);
-    try testing.expectEqualSlices(f64, &.{ 19.6, 24.0 }, s.costs.verify);
+    try testing.expectEqualSlices(f64, &.{ 19.6, 24.0, 25, 26, 27, 28, 29, 30 }, s.costs.verify);
     try testing.expectEqual(@as(f64, 3.1), s.costs.draft);
     try testing.expectEqual(@as(@TypeOf(m.t.stats.prompts), 0), m.t.stats.prompts);
 }

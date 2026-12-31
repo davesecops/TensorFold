@@ -105,12 +105,12 @@ test "the launch-bound method is the backend's default and every knob still over
     try t_.expectEqual(cm.launch_bound, try cm.methodFrom(&Env.get, cm.launch_bound));
     try t_.expectEqual(cm.Method{}, try cm.method(&Env.get));
     try t_.expectEqual(@as(u32, 0), (try cm.method(&Env.get)).budget_ms);
-    Env.pairs = &.{ .{ "TF_DSV41_CALIB_BUDGET_MS", "0" }, .{ "TF_DSV41_CALIB_REPS", "7" }, .{ "TF_DSV41_CALIB_STAT", "median" } };
+    Env.pairs = &.{ .{ "TF_DSV41_CALIB_BUDGET_MS", "0" }, .{ "TF_DSV41_CALIB_REPS", "7" }, .{ "TF_DSV41_CALIB_STAT", "min" } };
     defer Env.pairs = &.{};
     const m = try cm.methodFrom(&Env.get, cm.launch_bound);
     try t_.expectEqual(@as(u32, 0), m.budget_ms);
     try t_.expectEqual(@as(u32, 7), m.reps);
-    try t_.expectEqual(cm.Stat.median, m.stat);
+    try t_.expectEqual(cm.Stat.min, m.stat);
     try t_.expectEqual(@as(u32, 1), m.warm);
     Env.pairs = &.{.{ "TF_DSV41_CALIB_BUDGET_MS", "x" }};
     try t_.expectError(error.InvalidEnvironment, cm.methodFrom(&Env.get, cm.launch_bound));
@@ -147,9 +147,9 @@ test "a sparse plan under a spent budget still gives a monotone 32-row table fro
         timed += 1;
         pass_runs += @intFromBool(!r.warm);
     }
-    // 2 untimed, 9 rows, the 4 + 4 window, 2 wide windows and the pass once each, the slot term's pair twice more
-    try t_.expectEqual(@as(usize, 2 + 9 + 1 + 2 + 1 + 4), timed);
-    try t_.expectEqual(@as(usize, 13 + 4), pass_runs);
+    // 2 untimed, 10 rows, the 4 + 4 window, 2 wide windows and the pass once each, the slot term's pair twice more
+    try t_.expectEqual(@as(usize, 2 + 10 + 1 + 2 + 1 + 4), timed);
+    try t_.expectEqual(@as(usize, 14 + 4), pass_runs);
     var eights: usize = 0;
     var pairs: usize = 0;
     var passes: usize = 0;
@@ -171,8 +171,8 @@ test "a sparse plan under a spent budget still gives a monotone 32-row table fro
     try t_.expectEqual(@as(usize, 32), built.verify.len);
     for (built.verify[1..], built.verify[0..31]) |b, a| try t_.expect(b >= a);
     // the timed rows are exact and the ones between them are on the line
-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 8, 12, 16 }) |r| try t_.expectApproxEqAbs(synthetic(r, 1), built.verify[r - 1], 0.002);
-    try t_.expectApproxEqAbs((synthetic(6, 1) + synthetic(8, 1)) / 2.0, built.verify[6], 0.01); // row 7 is on the line
+    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) |r| try t_.expectApproxEqAbs(synthetic(r, 1), built.verify[r - 1], 0.002);
+    try t_.expectApproxEqAbs((synthetic(8, 1) + synthetic(12, 1)) / 2.0, built.verify[9], 0.01);
     try t_.expect(built.verify[16] - built.verify[15] > 20.0); // the second launch's step is in the table
     try t_.expectEqual(@as(f64, 12.0), built.draft);
 }
@@ -187,7 +187,7 @@ test "a plan with budget left repeats its passes, and a repeat never replaces an
         try t_.expectEqual(seen, p.repeat(i));
         first += @intFromBool(!r.warm and !seen);
     }
-    try t_.expectEqual(@as(usize, 13), first); // 9 rows, the 4 + 4 window, 2 wide windows, the pass
+    try t_.expectEqual(@as(usize, 14), first); // 10 rows, the 4 + 4 window, 2 wide windows, the pass
 }
 
 test "a stored table is read back only for the device and weights that stored it" {
@@ -197,8 +197,8 @@ test "a stored table is read back only for the device and weights that stored it
     var buf: [256]u8 = undefined;
     const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const base: calib_env.Shape = .{ .slots = 4, .world = 1, .dspark = true, .context = 1280 };
-    var one = [_]f64{ 30.0, 40.0 };
-    var other = [_]f64{ 50.0, 60.0 };
+    var one = [_]f64{ 30.0, 40.0, 41, 42, 43, 44, 45, 46 };
+    var other = [_]f64{ 50.0, 60.0, 61, 62, 63, 64, 65, 66 };
     const mine: costs_mod.Costs = .{ .verify = &one, .draft = 10.0, .slot = 1.0 };
     const theirs: costs_mod.Costs = .{ .verify = &other, .draft = 20.0, .slot = 2.0 };
     var a = base;
@@ -306,7 +306,7 @@ test "a stored table whose pass is implausible against its rows is never read ba
     var buf: [256]u8 = undefined;
     const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const want: calib_env.Shape = .{ .slots = 4, .world = 1, .dspark = true, .context = 1280, .id = 0xa1 };
-    var v = [_]f64{ 28.4, 37.5 };
+    var v = [_]f64{ 28.4, 37.5, 40, 42, 44, 46, 48, 50 };
     const bad: costs_mod.Costs = .{ .verify = &v, .draft = 105.0, .slot = 8.0 };
     const path = try calib_env.store(gpa, io, root, want, bad, .{ .method = .{}, .seconds = 1.0 }, 1_791_504_000);
     defer gpa.free(path);

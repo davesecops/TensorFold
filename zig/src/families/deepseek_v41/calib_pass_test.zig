@@ -17,6 +17,7 @@ const Fake = struct {
     now: u64 = 0,
     cold: bool = false,
     cold_ms: f64,
+    pair: usize = 0,
     plen: [4]u64 = @splat(0),
 
     fn ns(ms: f64) u64 {
@@ -65,7 +66,12 @@ const Fake = struct {
 
     fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) anyerror!void {
         const f = of(ptr);
-        f.now += ns(6.0);
+        // One artificially fast and one delayed pass per five steady pairs.
+        if (f.pair > 0) {
+            const jitter = [_]f64{ 0, -4, 0, 0, 0, 13 };
+            f.now += ns(6.0 + jitter[(f.pair - 1) % jitter.len]);
+        } else f.now += ns(6.0);
+        f.pair += 1;
         return f.d.pass().propose(asks, out);
     }
 
@@ -147,11 +153,11 @@ test "the pass is timed warm: a cold first ingest after the windows is not the t
 }
 
 test "a pass dearer than twice a 1-row round is not a table to use" {
-    var v = [_]f64{ 28.4, 37.5 };
+    var v = [_]f64{ 28.4, 37.5, 40, 42, 44, 46, 48, 50 };
     try t_.expect((costs_mod.Costs{ .verify = &v, .draft = 6.42 }).plausible());
     try t_.expect(!(costs_mod.Costs{ .verify = &v, .draft = 60.31 }).plausible());
     try t_.expect(!(costs_mod.Costs{ .verify = &v, .draft = std.math.nan(f64) }).plausible());
-    try t_.expectError(error.ImplausibleCosts, costs_mod.Costs.parseJson(gpa, "{\"verify\": [28.4, 37.5], \"draft\": 105.0, \"slot\": 8.0}"));
-    var ok = try costs_mod.Costs.parseJson(gpa, "{\"verify\": [28.4, 37.5], \"draft\": 6.4, \"slot\": 8.0}");
+    try t_.expectError(error.ImplausibleCosts, costs_mod.Costs.parseJson(gpa, "{\"verify\": [28.4, 37.5, 40, 42, 44, 46, 48, 50], \"draft\": 105.0, \"slot\": 8.0}"));
+    var ok = try costs_mod.Costs.parseJson(gpa, "{\"verify\": [28.4, 37.5, 40, 42, 44, 46, 48, 50], \"draft\": 6.4, \"slot\": 8.0}");
     ok.deinit(gpa);
 }

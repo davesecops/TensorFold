@@ -245,3 +245,41 @@ test "dsv41 metal serve: (l) a predicted bonus the host disagrees with, or a beg
     try testing.expect(st_b.forced > 0 and st_b.dropped >= st_on.dropped + st_b.forced);
     try testing.expect(st_d.forced > 0 and st_d.dropped >= st_on.dropped + st_d.forced);
 }
+
+test "dsv41 host: post-calibration round profile starts with the first serving window" {
+    const p = try pkg.serve.RoundProf.init(gpa);
+    defer p.deinit();
+    p.every = 17;
+    var warm = p.begin(1, 12);
+    warm.buffer(9, 6);
+    warm.end();
+    p.event(.propose_gpu, 42);
+    try testing.expectEqual(1, p.rounds);
+    // An empty target and a one-token limit force startup fallback before prefill or any device call.
+    var target: pkg.target.Target = undefined;
+    target.slots = &.{};
+    target.stats = .{};
+    target.front = null;
+    target.prof = p;
+    var m: pkg.serve.Metal = .{
+        .a = gpa,
+        .parts = undefined,
+        .opt = .{ .slots = 1, .limit = 1, .drafts = false },
+        .t = &target,
+        .rp = p,
+    };
+    m.parts.env.c = &.{ .vocab = 48 };
+    var got = try m.calibrateReport(gpa, io, ".", .{ .mode = "measure" }, .{ .slots = 1, .world = 1, .dspark = false }, null);
+    defer got.costs.deinit(gpa);
+    try testing.expectEqual(42, got.costs.windowMs(1));
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try p.write(&w);
+    try testing.expectEqual(0, w.buffered().len);
+    try testing.expectEqual(17, p.every);
+    var live = p.begin(1, 7);
+    live.end();
+    try p.write(&w);
+    for ([_][]const u8{ "rounds 1 to 1", "rows 5-8 drafted n 1" }) |want| try testing.expect(std.mem.indexOf(u8, w.buffered(), want) != null);
+    for ([_][]const u8{ "9-16", "command buffer", "drafter", " seam " }) |stale| try testing.expect(std.mem.indexOf(u8, w.buffered(), stale) == null);
+}

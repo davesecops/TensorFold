@@ -37,3 +37,14 @@ pub fn observe(x: *ln.Lanes, windows: []const be.Window, segs: []const iface.Seg
         _ = st.autoskip.observe(x.autoskip, windows.len, g.tokens.len, acc, &x.policy.depth.costs, ms, replyLeft(w.stream.budgetLeft()));
     }
 }
+
+/// The plain switch: plain_streams or more streams decoding (past their prompts), so the round's windows are plain.
+pub fn wideRound(x: *const ln.Lanes) bool {
+    const at = x.opts.depth.plain_streams;
+    if (at == 0) return false;
+    var n: usize = 0;
+    for (x.by_slot) |o| if (o) |st| {
+        n += @intFromBool(st.len > 0);
+    };
+    return n >= at;
+}

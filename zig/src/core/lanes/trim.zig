@@ -18,6 +18,7 @@ pub const Choice = struct { count: u32, nodes: ?[]const u32 = null };
 pub const Commit = struct {
     stream: *Stream,
     drafted: bool,
+    copied: bool = false,
     rows: u32,
     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
     path: []const u32,
@@ -29,6 +30,8 @@ pub const Commit = struct {
 pub const Trim = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    // The family compares a priced copy with the head after scheduling, using its full confidence chain.
+    compare_head: bool = false,
 
     pub const VTable = struct {
         /// Each window's drafts for this round; `alone`: the round's only window. Slices in `out` live in `arena`.

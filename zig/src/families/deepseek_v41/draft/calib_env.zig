@@ -55,7 +55,11 @@ pub fn load(gpa: Allocator, io: std.Io, k: Knobs, want: Shape, default_rows: usi
         .measure => return measure(gpa, default_rows),
         .cached, .real, .zig => {}, // real: the newest stored reference measurement
     }
-    if (trimmed(k.file)) |f| return .{ .costs = try readEntry(gpa, io, f), .source = .cached, .path = try gpa.dupe(u8, f) };
+    if (trimmed(k.file)) |f| {
+        var costs = try readEntry(gpa, io, f);
+        errdefer costs.deinit(gpa);
+        return .{ .costs = costs, .source = .cached, .path = try gpa.dupe(u8, f) };
+    }
     // nothing to read: the defaults, or (zig) a measurement
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dirOf(k, &dir_buf) orelse return if (m == .zig) measure(gpa, default_rows) else defaults(gpa, default_rows);
@@ -93,9 +97,13 @@ pub fn shared(gpa: Allocator, c: Costs) !Costs {
     return Costs.decode(gpa, ints);
 }
 
+// Earlier Zig tables can contain an interpolated width 7 even when the table is monotone.
+const calibration_version = 2;
+
 const Meta = struct {
     engine: []const u8 = "",
     meta: struct {
+        calibration_version: u32 = 0,
         shape: struct { slots: u32 = 0, world: u32 = 0, dspark: bool = false, context: ?u64 = null, id: u64 = 0 } = .{},
         time: []const u8 = "",
     } = .{},
@@ -128,6 +136,7 @@ pub fn pickOf(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, engine: 
         defer parsed.deinit();
         const m = parsed.value.meta;
         if (std.mem.eql(u8, parsed.value.engine, "zig") != (engine == .zig)) continue;
+        if (engine == .zig and m.calibration_version != calibration_version) continue;
         if (m.shape.world != want.world or m.shape.slots < want.slots or m.shape.dspark != want.dspark or m.shape.id != want.id) continue;
         // a usable table (calib.load's rule) before it can win
         var c = Costs.parseJson(gpa, bytes) catch continue;
@@ -190,6 +199,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
         .slot = c.slot,
         .engine = "zig",
         .meta = .{
+            .calibration_version = calibration_version,
             .shape = .{ .slots = want.slots, .world = want.world, .dspark = want.dspark, .context = want.context, .id = want.id },
             .time = time,
             .method = .{ .reps = m.reps, .warm = m.warm, .stat = @tagName(m.stat), .recheck = m.recheck, .shape = @tagName(m.shape), .cycle = m.cycle, .deep = m.deep },

@@ -199,6 +199,13 @@ pub const RoundProf = struct {
         return slot.*;
     }
 
+    /// Drop startup sweeps, including the seam to the first live request. Retain the allocated sample buffers.
+    pub fn startServing(p: *RoundProf) void {
+        p.rounds = 0;
+        p.last_end = 0;
+        p.reset();
+    }
+
     /// A new summary window: every series and count starts again, so a summary's mean and percentiles share rounds.
     fn reset(p: *RoundProf) void {
         p.since = p.rounds;

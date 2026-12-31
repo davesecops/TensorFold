@@ -10,6 +10,18 @@ const Costs = @import("costs.zig").Costs;
 const ln = @import("lanes.zig");
 const acclog = @import("acclog.zig");
 
+/// Per-slot pass counts. At shutdown every proposal that did not supply verified head rows was discarded.
+pub const PassStats = struct {
+    queued: u64 = 0,
+    used: u64 = 0,
+    copies: u64 = 0,
+    zero_trim: u64 = 0,
+
+    pub fn dropped(s: PassStats) u64 {
+        return s.queued - s.used;
+    }
+};
+
 pub const Policy = struct {
     gpa: Allocator,
     depth: depth.Depth,
@@ -19,6 +31,14 @@ pub const Policy = struct {
     dup: tree.Dup,
     trees: u64 = 0, // rounds that verified a sibling
     sib_wins: u64 = 0,
+    passes: PassStats = .{},
+
+    pub fn scheduled(p: *Policy, stream: *lanes.Stream, st: *ln.St, queued: bool) void {
+        st.pass_queued = queued or st.spec_queued;
+        st.spec_queued = false;
+        if (!p.owner.opts.lane_alloc)
+            @import("lookup.zig").Proposer.schedule(stream, &p.depth, st.slot, st.start, st.pass_queued, st.conf[0..st.n]);
+    }
 
     pub fn init(gpa: Allocator, costs: Costs, opts: ln.Options) !Policy {
         return .{ .gpa = gpa, .depth = try depth.Depth.init(gpa, costs, opts.shape.block, opts.depth), .sib_rows = opts.sib_rows, .dup = opts.dup };
@@ -29,7 +49,7 @@ pub const Policy = struct {
     }
 
     pub fn rows(p: *Policy) lt.Trim {
-        return .{ .ptr = p, .vtable = &.{ .choose = choose, .commit = commit } };
+        return .{ .ptr = p, .vtable = &.{ .choose = choose, .commit = commit }, .compare_head = p.depth.set.mode == .cost };
     }
 
     fn self(ptr: *anyopaque) *Policy {
@@ -92,7 +112,10 @@ pub const Policy = struct {
             try at.append(arena, i);
         }
         if (p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) {
-            for (at.items) |i| out[i] = .{ .count = 0 };
+            for (at.items) |i| {
+                out[i] = .{ .count = 0 };
+                try show(p.gpa, x.state(windows[i].stream).?, 0, &.{});
+            }
             return;
         }
         if (asks.items.len == 0) return;
@@ -171,6 +194,13 @@ pub const Policy = struct {
         const p = self(ptr);
         const st = p.owner.state(c.stream) orelse return;
         defer st.shown_set = false;
+        const slot = try p.depth.state(st.slot);
+        slot.pos = st.base;
+        slot.pass_queued = st.pass_queued and st.start == st.base;
+        st.pass_queued = false;
+        if (slot.pass_queued and c.drafted and c.rows > 1) p.passes.used += 1;
+        if (c.copied and c.rows > 1) p.passes.copies += 1;
+        if (st.shown_set and st.shown.items.len == 0) p.passes.zero_trim += 1;
         @import("lanes_autoskip.zig").observeCommit(p.owner, c);
         acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
         if (!st.shown_set or !c.drafted) {

@@ -1,4 +1,4 @@
-//! Cost-derived DSpark depth: verify the k drafts maximizing E(k) - lambda verify[k]; clock-free, so ranks agree.
+//! Cost-derived DSpark depth: maximize E(k) - lambda (verify[k] + fixed), clock-free so ranks agree.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Costs = @import("costs.zig").Costs;
@@ -46,19 +46,29 @@ pub fn expectedTokens(qs: []const f64, out: []f64) void {
 
 pub const Best = struct { k: usize, surplus: f64 };
 
+/// A decision's common opportunity cost and already scheduled work, in tokens/ms and ms.
+pub const Price = struct {
+    rate: f64,
+    fixed: f64,
+
+    pub fn best(price: Price, qs: []const f64, verify: []const f64, least: usize) Best {
+        var es: [max_slot_rows + 1]f64 = undefined;
+        const n = @min(qs.len, max_slot_rows);
+        expectedTokens(qs[0..n], es[0 .. n + 1]);
+        const top = @min(n, verify.len - 1);
+        var result: Best = .{ .k = 0, .surplus = -std.math.inf(f64) };
+        var k = least;
+        while (k <= top) : (k += 1) {
+            const s = es[k] - price.rate * (verify[k] + price.fixed);
+            if (s > result.surplus + 1e-12) result = .{ .k = k, .surplus = s };
+        }
+        return result;
+    }
+};
+
 /// The k from `least` to len(qs) (bounded by the table) maximizing E(k) - rate verify[k]; ties to the smaller k.
 pub fn bestK(qs: []const f64, verify: []const f64, rate: f64, least: usize) Best {
-    var es: [max_slot_rows + 1]f64 = undefined;
-    const n = @min(qs.len, max_slot_rows);
-    expectedTokens(qs[0..n], es[0 .. n + 1]);
-    const top = @min(n, verify.len - 1);
-    var best: Best = .{ .k = 0, .surplus = -std.math.inf(f64) };
-    var k = least;
-    while (k <= top) : (k += 1) {
-        const s = es[k] - rate * verify[k];
-        if (s > best.surplus + 1e-12) best = .{ .k = k, .surplus = s };
-    }
-    return best;
+    return (Price{ .rate = rate, .fixed = 0 }).best(qs, verify, least);
 }
 
 pub const Round = struct { tokens: f64, ms: f64 };
@@ -92,7 +102,8 @@ pub const Slot = struct {
     rounds: Ring = .{},
     used: [max_slot_rows]f64 = undefined, // this window's confidences
     used_len: usize = 0,
-    drafted: bool = false,
+    drafted: bool = false, // a neural choice, eligible for confidence feedback
+    pass_queued: bool = false, // includes passes discarded in favour of a copy
     sampled: bool = false,
     first: ?First = null, // a zero-depth round's first draft, until its bonus
     q1: ?f64 = null,
@@ -171,8 +182,7 @@ pub const Depth = struct {
         return &s.*.?;
     }
 
-    /// Fixed non-verify ms for a single-slot round at `pos` when opt-in `ctx_ms_per_k > 0`:
-    /// adds joint==2 host_ms plus the context-dependent slope (returns 0 when default ctx_ms_per_k == 0).
+    /// Single-slot context pricing is opt-in. In joint mode 2 it also includes host time.
     pub fn slotFixedMs(d: *const Depth, pos: u64) f64 {
         if (d.set.ctx_ms_per_k <= 0.0) return 0.0;
         const host: f64 = if (d.set.joint == 2) d.set.host_ms else 0.0;
@@ -180,14 +190,25 @@ pub const Depth = struct {
         return host + ctx;
     }
 
-    /// The slot's committed tokens per modelled ms over its recent rounds (two a drafting 2-row round before any).
+    pub fn fixedMs(d: *const Depth, pos: u64, queued: bool) f64 {
+        return d.slotFixedMs(pos) + (if (queued) d.costs.draft else 0);
+    }
+
+    /// Cold rates use the feasible baseline, then both sources use the same slot's realized tokens per ms.
+    pub fn price(d: *const Depth, slot: u32, pos: u64, queued: bool) Price {
+        const fixed = d.fixedMs(pos, queued);
+        if (slot < d.slots.items.len) if (d.slots.items[slot]) |*st| {
+            if (st.rounds.len > 0) {
+                const s = st.rounds.sums();
+                return .{ .rate = s.tokens / s.ms, .fixed = fixed };
+            }
+        };
+        const r: f64 = if (queued) 2.0 / (d.costs.windowMs(2) + fixed) else 1.0 / (d.costs.windowMs(1) + fixed);
+        return .{ .rate = r, .fixed = fixed };
+    }
+
     pub fn rate(d: *Depth, slot: u32) !f64 {
-        const st = try d.state(slot);
-        if (st.rounds.len > 0) {
-            const s = st.rounds.sums();
-            return s.tokens / s.ms;
-        }
-        return 2.0 / (d.costs.windowMs(2) + d.costs.draft + d.slotFixedMs(st.pos));
+        return d.price(slot, (try d.state(slot)).pos, true).rate;
     }
 
     fn least(d: *const Depth, alone: bool, first: ?u32) usize {
@@ -218,8 +239,8 @@ pub const Depth = struct {
             var qs: [max_slot_rows]f64 = undefined;
             for (conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
             const lo = d.least(alone, first);
-            const r = try d.rate(slot);
-            k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+            const quote = d.price(slot, st.pos, true);
+            k = @max(lo, @min(quote.best(qs[0..top], d.costs.verify, lo).k, top));
             st.q1 = qs[0];
             if (k == 0) st.first = .{ .token = first.?, .p = conf[0] };
         }
@@ -435,19 +456,22 @@ pub const Depth = struct {
         };
         const st = try d.state(slot);
         const got: f64 = @floatFromInt(tokens orelse keep);
-        try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted });
+        const paid = st.pass_queued or st.drafted;
+        try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = paid });
         if (st.drafted) {
             const used = st.used[0..@min(st.used_len, rows -| 1)];
             d.calFor(st.sampled).record(used, keep);
             d.stats.rounds += 1;
             if (st.first == null) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
         }
-        var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
-        if (st.ms) |m| ms = m;
-        ms += d.slotFixedMs(st.pos);
+        const ms = if (st.ms) |tree_ms|
+            tree_ms + d.slotFixedMs(st.pos)
+        else
+            d.costs.windowMs(@intCast(rows)) + d.fixedMs(st.pos, paid);
         st.rounds.push(.{ .tokens = got, .ms = ms });
         st.used_len = 0;
         st.drafted = false;
+        st.pass_queued = false;
         st.ms = null;
         st.rows = rows;
         st.keep = keep;
@@ -559,57 +583,6 @@ test "high acceptance fills paid padding and preserves cold, prose, context and 
     }
 }
 
-test "sampled_cal isolates T=0 and T>0 calibration while preserving single-bucket default" {
-    const gpa = std.testing.allocator;
-    var verify: [16]f64 = undefined;
-    for (&verify, 0..) |*v, r| v.* = 21.8 + 4.1 * @as(f64, @floatFromInt(r));
-    var d = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.2, .slot = 0.65 }, 5, .{ .sampled_cal = true });
-    defer d.deinit();
-    const conf = [_]f64{ 0.55, 0.55, 0.55, 0.55, 0.55 };
-    for (0..30) |_| {
-        const kg = try d.chooseFor(0, &conf, 5, true, 1, false);
-        try d.record(0, 1 + kg, 1 + kg, null); // greedy keeps all drafts
-        const ks = try d.chooseFor(1, &conf, 5, true, 1, true);
-        try d.record(1, 1 + ks, 1, null); // sampled rejects drafts
-        if (ks == 0) d.bonus(1, 99);
-    }
-    try std.testing.expect(d.calForConst(false).factor(0) > 1.3);
-    try std.testing.expect(d.calForConst(true).factor(0) < 0.6);
-    var single = try Depth.init(gpa, .{ .verify = &verify, .draft = 3.2, .slot = 0.65 }, 5, .{});
-    defer single.deinit();
-    try std.testing.expect(single.sampled_cal == null);
-    try std.testing.expectEqual(single.calForConst(false), single.calForConst(true));
-}
-
-test "exact_tree_rows rejects underpriced losing branches while preserving linear depth and winning splits" {
-    const gpa = std.testing.allocator;
-    var verify = [_]f64{ 17.6, 20.6, 23.8, 26.9, 30.0, 32.9, 35.8, 38.7, 41.6, 44.4, 47.1, 49.8, 52.5, 55.2, 57.8, 60.5 };
-    var d = try Depth.init(gpa, .{ .verify = &verify, .draft = 2.7, .slot = 0.65 }, 5, .{ .exact_tree_rows = true });
-    defer d.deinit();
-    const st = try d.state(0);
-    st.rounds.push(.{ .tokens = 2.6, .ms = 36.0 });
-    const lose = try d.chooseTreeFor(0, &.{ 0.55, 0.60, 0.58, 0.56, 0.54 }, 5, &.{0.28}, true, 1, .{ .ms = 0.4, .rows = true }, 4, true);
-    try std.testing.expectEqual(@as(usize, 0), lose.lens[0]);
-    try std.testing.expect(lose.k >= 2);
-    const win = try d.chooseTreeFor(0, &.{ 0.42, 0.85, 0.82, 0.80, 0.78 }, 5, &.{0.40}, true, 1, .{ .ms = 0.4, .rows = true }, 4, true);
-    try std.testing.expect(win.lens[0] >= 2 and win.k >= 3);
-}
-
-test "single-slot joint=2 includes host_ms and ctx_ms_per_k in rate and record" {
-    const gpa = std.testing.allocator;
-    var verify: [16]f64 = undefined;
-    for (&verify, 0..) |*v, r| v.* = 26.6 + 5.0 * @as(f64, @floatFromInt(r));
-    var base = try Depth.init(gpa, .{ .verify = &verify, .draft = 5.2, .slot = 0.0 }, 7, .{ .joint = 1 });
-    defer base.deinit();
-    var tuned = try Depth.init(gpa, .{ .verify = &verify, .draft = 5.2, .slot = 0.0 }, 7, .{ .joint = 2, .host_ms = 3.0, .ctx_ms_per_k = 0.12 });
-    defer tuned.deinit();
-    const ask = [_]Depth.Ask{.{ .slot = 0, .conf = &.{ 0.8, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3 }, .most = 7, .first = 1, .position = 51200 }};
-    var kb: [1]usize = undefined;
-    var kt: [1]usize = undefined;
-    try base.chooseJoint(&ask, 0, 0, true, &kb);
-    try tuned.chooseJoint(&ask, 0, 0, true, &kt);
-    try base.record(0, 1 + kb[0], 3, null);
-    try tuned.record(0, 1 + kt[0], 3, null);
-    try std.testing.expect(try tuned.rate(0) < try base.rate(0));
-    try std.testing.expect(kt[0] >= kb[0]);
+test {
+    _ = @import("depth_test.zig");
 }

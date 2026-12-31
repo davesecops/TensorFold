@@ -181,3 +181,55 @@ test "the calibration prompt: ids past the vocabulary dropped, at most 256, fall
     try std.testing.expectEqual(@as(usize, 20), cm.cutOf(20, 2)); // 20 > 14 + 8 fails: the whole prompt
     try std.testing.expect(std.mem.endsWith(u8, cm.text, "and the") and std.mem.startsWith(u8, cm.text, "The committee"));
 }
+
+test "sparse calibration spends repeats on 1..8 first and uses the available direct row 7 samples" {
+    var p = try cm.Plan.initWide(gpa, 1, 64, 16, cm.launch_bound, true, &cm.launch_wide);
+    defer p.deinit(gpa);
+    const ms = try gpa.alloc(f64, p.runs.items.len);
+    defer gpa.free(ms);
+    for ([_]f64{ 63, 69, 67 }, 1..) |expected, available| {
+        var counts: [17]usize = @splat(0);
+        for (p.runs.items, ms) |run, *sample| {
+            sample.* = 5;
+            if (run.warm or run.what != .sweep) continue;
+            const r = run.what.sweep;
+            if (r > 8) for (counts[1..9]) |n| try std.testing.expectEqual(3, n);
+            const rep = counts[r];
+            counts[r] += 1;
+            const seven = [_]f64{ 63, 75, 67 };
+            sample.* = if (rep >= available) -1 else if (r == 7) seven[rep] else @floatFromInt(10 * r);
+        }
+        try std.testing.expectEqual(3, counts[7]);
+        var out: [17]f64 = undefined;
+        try p.values(ms, &out);
+        var table = try p.build(gpa, &.{&out});
+        defer table.deinit(gpa);
+        try std.testing.expectEqual(expected, table.windowMs(7));
+        try std.testing.expectEqual(100, table.windowMs(10));
+    }
+    for (p.runs.items, ms) |run, *sample| {
+        if (run.what == .sweep and run.what.sweep == 7) sample.* = -1;
+    }
+    var out: [17]f64 = undefined;
+    try std.testing.expectError(error.NoRuns, p.values(ms, &out));
+}
+
+test "cache rejects missing, inverted, non-finite and unencodable serving prices" {
+    var v = [_]f64{ 20, 21, 22, 23, 24, 25, 25, 27 };
+    const c: costs_mod.Costs = .{ .verify = &v, .draft = 4 };
+    try std.testing.expect(c.plausible());
+    for (&v) |*x| {
+        const saved = x.*;
+        defer x.* = saved;
+        for ([_]f64{ 0, -1, std.math.nan(f64), std.math.inf(f64), 1e100 }) |bad| {
+            x.* = bad;
+            try std.testing.expect(!c.plausible());
+        }
+    }
+    try std.testing.expectError(error.ImplausibleCosts, costs_mod.Costs.parseJson(gpa,
+        \\{"verify":[20,21,22,23,24,25,26],"draft":4}
+    ));
+    try std.testing.expectError(error.ImplausibleCosts, costs_mod.Costs.parseJson(gpa,
+        \\{"verify":[20,21,22,23,24,25,24,27],"draft":4}
+    ));
+}

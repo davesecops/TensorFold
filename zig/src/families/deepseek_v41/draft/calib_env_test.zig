@@ -65,6 +65,12 @@ test "a served cached calibration: the entry, the shared table and every depth c
     try std.testing.expect(trees > 0);
 }
 
+fn loadNamed(a: std.mem.Allocator, file: []const u8) !void {
+    var loaded = try calib_env.load(a, io, .{ .file = file }, .{ .slots = 1, .world = 1, .dspark = true }, 16);
+    defer loaded.deinit(a);
+    try std.testing.expectEqual(35, loaded.costs.windowMs(7));
+}
+
 test "no entry for this engine: the defaults; more slots fit; a named file wins; the modes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -75,20 +81,22 @@ test "no entry for this engine: the defaults; more slots fit; a named file wins;
     defer none.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.default, none.source);
     try std.testing.expectEqual(@as(f64, 42.0), none.costs.verify[0]); // depth.default_costs: 37 + 5 a row
-    try tmp.dir.writeFile(io, .{ .sub_path = "calib-x.json", .data = "{\"verify\": [20.0004999, 25.0005], \"draft\": 3.0, \"meta\": {\"shape\": {\"slots\": 1, \"world\": 1, \"dspark\": true}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib-x.json", .data = "{\"verify\": [20.0004999, 25.0005, 31, 32, 33, 34, 35, 36], \"draft\": 3.0, \"meta\": {\"shape\": {\"slots\": 1, \"world\": 1, \"dspark\": true}}}" });
     var wrong = try calib_env.load(gpa, io, .{ .dir = root }, want, 16); // world 1: not ours
     defer wrong.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.default, wrong.source);
     var p: [300]u8 = undefined;
-    var named = try calib_env.load(gpa, io, .{ .dir = root, .file = try std.fmt.bufPrint(&p, "{s}/calib-x.json", .{root}) }, want, 16);
+    const file = try std.fmt.bufPrint(&p, "{s}/calib-x.json", .{root});
+    try std.testing.checkAllAllocationFailures(gpa, loadNamed, .{file});
+    var named = try calib_env.load(gpa, io, .{ .dir = root, .file = file }, want, 16);
     defer named.deinit(gpa);
-    try std.testing.expectEqualSlices(f64, &.{ 20.0, 25.0 }, named.costs.verify); // microseconds, half to even
+    try std.testing.expectEqualSlices(f64, &.{ 20.0, 25.0, 31, 32, 33, 34, 35, 36 }, named.costs.verify); // microseconds, half to even
     var dflt = try calib_env.load(gpa, io, .{ .mode = "Default", .dir = root }, want, 16);
     defer dflt.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.default, dflt.source);
     // TF_DSV41_CALIB=real with a 4-slot table: a 1-slot engine reads its newest
-    try tmp.dir.writeFile(io, .{ .sub_path = "calib-p.json", .data = "{\"verify\": [21.0, 26.0], \"draft\": 3.6, \"meta\": {\"shape\": {\"slots\": 4, \"world\": 2, \"dspark\": true}, \"time\": \"2026-10-07T12:00:00\"}}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "calib-q.json", .data = "{\"verify\": [22.0, 27.0], \"draft\": 3.6, \"meta\": {\"shape\": {\"slots\": 4, \"world\": 2, \"dspark\": true}, \"time\": \"2026-10-06T12:00:00\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib-p.json", .data = "{\"verify\": [21.0, 26.0, 31, 32, 33, 34, 35, 36], \"draft\": 3.6, \"meta\": {\"shape\": {\"slots\": 4, \"world\": 2, \"dspark\": true}, \"time\": \"2026-10-07T12:00:00\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib-q.json", .data = "{\"verify\": [22.0, 27.0, 31, 32, 33, 34, 35, 36], \"draft\": 3.6, \"meta\": {\"shape\": {\"slots\": 4, \"world\": 2, \"dspark\": true}, \"time\": \"2026-10-06T12:00:00\"}}" });
     var served = try calib_env.load(gpa, io, .{ .mode = "real", .dir = root }, want, 16);
     defer served.deinit(gpa);
     try std.testing.expectEqualStrings("calib-p.json", std.fs.path.basename(served.path.?));
@@ -188,12 +196,16 @@ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is r
     defer m.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.measure, m.source);
     try std.testing.expectEqual(@as(usize, 64), m.costs.verify.len); // the defaults until measured
+    // A valid old Zig table has a plausible V7 but no direct timing. Automatic reuse must force a fresh sweep.
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib-zig-old.json", .data =
+        \\{"engine":"zig","verify":[21,26,31,32,33,34,35,36],"draft":3.6,"meta":{"shape":{"slots":4,"world":2,"dspark":true}}}
+    });
     var none = try calib_env.load(gpa, io, .{ .mode = "zig", .dir = root }, want, 64);
     defer none.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.measure, none.source);
     // a reference-engine entry for the shape: cached reads it, zig does not
-    try tmp.dir.writeFile(io, .{ .sub_path = "calib-py.json", .data = "{\"verify\": [21.0, 26.0], \"draft\": 3.6, \"meta\": {\"shape\": {\"slots\": 4, \"world\": 2, \"dspark\": true}, \"time\": \"2026-10-07T12:00:00\"}}" });
-    var verify = [_]f64{ 20.0004999, 24.5, 24.25, 30.0 };
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib-py.json", .data = "{\"verify\": [21.0, 26.0, 31, 32, 33, 34, 35, 36], \"draft\": 3.6, \"meta\": {\"shape\": {\"slots\": 4, \"world\": 2, \"dspark\": true}, \"time\": \"2026-10-07T12:00:00\"}}" });
+    var verify = [_]f64{ 20.0004999, 24.5, 25.25, 30.0, 31, 32, 33, 34 };
     const c: costs_mod.Costs = .{ .verify = &verify, .draft = 3.5005, .slot = 0.611 };
     const kept = [_]f64{ 20.0, 24.4 };
     const path = try calib_env.store(gpa, io, root, want, c, .{ .method = .{}, .seconds = 7.25, .kept = &kept, .tokens = 201 }, 1_791_504_000);
@@ -206,7 +218,7 @@ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is r
     defer z.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.cached, z.source);
     try std.testing.expectEqualStrings(name, std.fs.path.basename(z.path.?));
-    try std.testing.expectEqualSlices(f64, &.{ 20.0, 24.5, 24.25, 30.0 }, z.costs.verify); // shared: microseconds
+    try std.testing.expectEqualSlices(f64, &.{ 20.0, 24.5, 25.25, 30.0, 31, 32, 33, 34 }, z.costs.verify); // shared: microseconds
     try std.testing.expectEqual(@as(f64, 3.5), z.costs.draft); // 3500.5 us: half to even
     try std.testing.expectEqual(@as(f64, 0.611), z.costs.slot);
     var py = try calib_env.load(gpa, io, .{ .mode = "cached", .dir = root }, want, 64);

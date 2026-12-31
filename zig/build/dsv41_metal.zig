@@ -115,7 +115,19 @@ pub fn distServer(b: *std.Build, target: std.Build.ResolvedTarget, build_options
     return exe;
 }
 
-/// The two deterministic profiler checks over host Metal stubs; no device step or Metal framework is run on Linux.
+fn serveModule(b: *std.Build, p: Package, metal: *std.Build.Module) *std.Build.Module {
+    const serve = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_metal/serve_test.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "dsv41_metal", .module = p.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "dsv41", .module = p.host } },
+    });
+    serve.addImport("dsv41_serve_fixtures", p.host.import_table.get("dsv41_serve").?.import_table.get("dsv41_serve_fixtures").?);
+    return serve;
+}
+
+/// The deterministic profiler checks over host Metal stubs; no device step or Metal framework is run on Linux.
 pub fn hostSteps(b: *std.Build) void {
     const metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = b.graph.host, .link_libc = true });
     if (b.graph.host.result.os.tag == .macos) {
@@ -195,7 +207,10 @@ pub fn hostSteps(b: *std.Build) void {
     const prefill = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{ "dsv41 prefill:", "the cone's rows by layer" } }));
     b.step("test-dsv41-metal-prefill-host", "Metal prefill default selection and exact legacy bounds without a GPU").dependOn(&prefill.step);
     const run = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{ "a branched tree launch books", "drafter timings drained after", "fp8 projection shapes" } }));
-    b.step("test-dsv41-round-prof-host", "DeepSeek-V4.1 Metal: deterministic round profile host regressions").dependOn(&run.step);
+    const profile = b.step("test-dsv41-round-prof-host", "DeepSeek-V4.1 Metal: deterministic round profile host regressions");
+    profile.dependOn(&run.step);
+    const reset = b.addTest(.{ .root_module = serveModule(b, p, metal), .filters = &.{"dsv41 host: post-calibration"} });
+    profile.dependOn(&b.addRunArtifact(reset).step);
     const macro = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"dsv41 ssd macro"} }));
     b.step("test-dsv41-ssd-macro-host", "DeepSeek-V4.1 Metal: layer-major SSD prompt plan, refusals and order oracle").dependOn(&macro.step);
     const funnel = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"dsv41 shared nax funnel"} }));
@@ -280,6 +295,7 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
         .imports = &.{ .{ .name = "core", .module = p.host.import_table.get("core").? }, .{ .name = "engine_api", .module = p.host.import_table.get("engine_api").? }, .{ .name = "lanes", .module = p.host.import_table.get("lanes").? }, .{ .name = "tokenizer", .module = p.host.import_table.get("tokenizer").? }, .{ .name = "sessions", .module = p.host.import_table.get("sessions").? } },
     });
     const lanes_run = b.addRunArtifact(b.addTest(.{ .root_module = lanes_test }));
+    b.step("test-dsv41-serve-lanes-host", "DeepSeek-V4.1 serve_lanes over the CPU twin").dependOn(&lanes_run.step);
     test_step.dependOn(&lanes_run.step);
     step.dependOn(&lanes_run.step);
     const run = b.addRunArtifact(b.addTest(.{ .root_module = tests }));
@@ -325,14 +341,7 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     quant_run.has_side_effects = true;
     b.step("test-dsv41-metal-quant", "Check opt-in native projections against CPU references").dependOn(&quant_run.step);
     // the served engine over the tiny model: LaneHost replies, drafts, the prompt cache, seeds, cancels
-    const serve = b.createModule(.{
-        .root_source_file = b.path("zig/tests/dsv41_metal/serve_test.zig"),
-        .target = b.graph.host,
-        .optimize = .Debug,
-        .link_libc = true,
-        .imports = &.{ .{ .name = "dsv41_metal", .module = p.pkg }, .{ .name = "metal", .module = metal }, .{ .name = "dsv41", .module = p.host } },
-    });
-    serve.addImport("dsv41_serve_fixtures", p.host.import_table.get("dsv41_serve").?.import_table.get("dsv41_serve_fixtures").?);
+    const serve = serveModule(b, p, metal);
     const serve_run = b.addRunArtifact(b.addTest(.{ .root_module = serve }));
     serve_run.has_side_effects = true;
     step.dependOn(&serve_run.step);

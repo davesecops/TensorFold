@@ -34,14 +34,14 @@ pub const Method = struct {
 /// Extra timed pairs of the entries the slot term is made of, run past any budget.
 pub const essential_reps = 2;
 
-/// The rows a sparse plan times: every window a lone stream's drafts (at most five) can make, then a spread to 16.
-pub const sparse_rows = [_]u32{ 1, 2, 3, 4, 5, 6, 8, 12, 16 };
+/// Time every serving width before spending the remaining repeat budget on wider windows.
+pub const sparse_rows = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 };
 
 /// A run that was not timed because the budget was spent (a sample's ns).
 pub const skipped: i64 = std.math.minInt(i64);
 
 /// The method for a backend whose launch carries at most 16 rows: a sparse sweep, passes repeated while time remains.
-pub const launch_bound: Method = .{ .reps = 3, .warm = 1, .stat = .min, .recheck = 0, .budget_ms = 1000, .sparse = true };
+pub const launch_bound: Method = .{ .reps = 3, .warm = 1, .stat = .median, .recheck = 0, .budget_ms = 1000, .sparse = true };
 
 /// The shared windows a launch-bound backend times: the second launch's first row and the widest two-launch window.
 pub const launch_wide = [_]u32{ 17, 32 };
@@ -243,12 +243,16 @@ pub const Plan = struct {
         return p;
     }
 
-    /// An untimed window and pass, then `reps` passes timing each sparse row, the 4 + 4 window, wide windows and pass.
+    /// First samples survive timeout in both groups. Keep the draft pass interleaved with the serving sweeps.
     fn sparsePasses(p: *Plan, gpa: Allocator, w: []const u32) !void {
         try p.runs.append(gpa, one(1, true, false));
         if (p.draft) try p.runs.append(gpa, .{ .warm = true, .what = .draft, .nsegs = 0 });
         for (0..p.m.reps) |_| {
-            for (sparse_rows) |r| if (r <= p.rows) try p.runs.append(gpa, one(r, false, false));
+            for (sparse_rows[0..early]) |r| if (r <= p.rows) try p.runs.append(gpa, one(r, false, false));
+            if (p.draft) try p.runs.append(gpa, .{ .warm = false, .what = .draft });
+        }
+        for (0..p.m.reps) |_| {
+            for (sparse_rows[early..]) |r| if (r <= p.rows) try p.runs.append(gpa, one(r, false, false));
             var j: u32 = 0;
             if (p.per_slot) {
                 var x: Run = .{ .warm = false, .what = .{ .shared = j }, .nsegs = 2 };
@@ -260,7 +264,6 @@ pub const Plan = struct {
                 try p.runs.append(gpa, wideRun(b, j, false));
                 j += 1;
             }
-            if (p.draft) try p.runs.append(gpa, .{ .warm = false, .what = .draft, .nsegs = 0 });
         }
         // the slot term is the 4 + 4 window less the 8-row one: both again, side by side, whatever the budget
         if (p.per_slot) for (0..essential_reps) |_| {
@@ -328,7 +331,7 @@ pub const Plan = struct {
         var buf: [max_samples]f64 = undefined;
         // each entry's timed samples in run order: rows (sweep), rows (recheck), shared, draft
         out[0] = 0.0;
-        for (0..p.rows) |i| out[1 + i] = (try p.stat(samples, .{ .sweep = @intCast(i + 1) }, &buf)) orelse if (p.m.sparse) -1.0 else return error.NoRuns;
+        for (0..p.rows) |i| out[1 + i] = (try p.stat(samples, .{ .sweep = @intCast(i + 1) }, &buf)) orelse if (p.m.sparse and i >= early) -1.0 else return error.NoRuns;
         if (p.m.sparse) try interpolate(out[1 .. 1 + p.rows]);
         for (0..p.rows) |i| if (try p.stat(samples, .{ .recheck = @intCast(i + 1) }, &buf)) |x| {
             out[1 + i] = @min(out[1 + i], x);

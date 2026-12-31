@@ -27,9 +27,9 @@ pub const Measured = struct {
     /// slots the windows used, timed runs
     n: u32 = 0,
     runs: usize = 0,
-    /// runs timed (the plan's, less those a spent budget dropped, and untimed warm-ups)
+    /// Runs completed including warm-ups, excluding repeats dropped under the time budget.
     timed: usize = 0,
-    /// the drafter's ingest of a few committed rows within the pass, fastest timed run, ms (0: not timed apart)
+    /// Ingest ms with the pass's statistic, or zero when not timed separately.
     ingest_ms: f64 = 0.0,
     /// the same ingest the first time after the windows, ms
     ingest_first_ms: f64 = 0.0,
@@ -129,7 +129,8 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
     const began = ph.nowNs();
     var timed: usize = 0;
     var windows: usize = 0;
-    var ingest_best: f64 = std.math.inf(f64);
+    var ingests: [cm.max_samples]f64 = undefined;
+    var n_ingest: usize = 0;
     var ingest_first: f64 = 0.0;
     for (plan.runs.items, samples, 0..) |run, *x, at| {
         if (how.budget_ms > 0 and ph.nowNs() - began > @as(u64, how.budget_ms) * std.time.ns_per_ms and !run.must and plan.repeat(at)) {
@@ -142,7 +143,8 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
             var props = [_]iface.Proposal{.{ .drafts = drafts[0..shape.block], .conf = conf[0..shape.block] }};
             // a round's pass the way serving runs it: back to back, the first after the windows left untimed
             const pairs: u32 = if (run.warm) 1 else steady_warm + steady_reps;
-            var best: i64 = std.math.maxInt(i64);
+            var elapsed: [steady_reps]f64 = undefined;
+            var ingest: [steady_reps]f64 = undefined;
             for (0..pairs) |k| {
                 const t0 = try d.mark(d.ctx);
                 var t1 = t0;
@@ -155,10 +157,15 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
                 if (run.warm) break;
                 if (k == 0) ingest_first = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
                 if (k < steady_warm) continue;
-                best = @min(best, @as(i64, @intCast(t2 - t0)));
-                ingest_best = @min(ingest_best, @as(f64, @floatFromInt(t1 - t0)) / 1e6);
+                elapsed[k - steady_warm] = @floatFromInt(t2 - t0);
+                ingest[k - steady_warm] = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
             }
-            x.* = if (run.warm) 0 else best;
+            x.* = if (run.warm) 0 else @intFromFloat(try cm.statistic(&elapsed, how.stat));
+            if (!run.warm) {
+                if (n_ingest == ingests.len) return error.TooManyRuns;
+                ingests[n_ingest] = try cm.statistic(&ingest, how.stat);
+                n_ingest += 1;
+            }
             timed += 1;
             continue;
         }
@@ -208,7 +215,8 @@ pub fn measure(gpa: Allocator, d: Device, ids: []const u32, how: cm.Method, rows
     var prefill_rows: u32 = 0;
     for (lens[0..plan.n]) |l| prefill_rows += @intCast(l - 1);
     const spent: f64 = @floatFromInt(ph.nowNs() - began);
-    var out: Measured = .{ .costs = try plan.build(gpa, ranks), .rows = rows, .n = plan.n, .runs = plan.runs.items.len, .timed = timed, .ingest_ms = if (std.math.isFinite(ingest_best)) ingest_best else 0.0, .ingest_first_ms = ingest_first, .prefill_rows = prefill_rows, .windows = windows, .prefill_s = @as(f64, @floatFromInt(prefill_ns)) / 1e9, .runs_s = spent / 1e9 };
+    const ingest_ms = if (n_ingest == 0) 0 else try cm.statistic(ingests[0..n_ingest], how.stat);
+    var out: Measured = .{ .costs = try plan.build(gpa, ranks), .rows = rows, .n = plan.n, .runs = plan.runs.items.len, .timed = timed, .ingest_ms = ingest_ms, .ingest_first_ms = ingest_first, .prefill_rows = prefill_rows, .windows = windows, .prefill_s = @as(f64, @floatFromInt(prefill_ns)) / 1e9, .runs_s = spent / 1e9 };
     @memcpy(out.kept[0..rows], ranks[0][1 .. rows + 1]);
     return out;
 }
@@ -235,11 +243,13 @@ pub fn boot(gpa: Allocator, io: std.Io, d: Device, dir: []const u8, k: calib_env
     var got = try measure(gpa, d, ids, how, rows_cap);
     errdefer got.costs.deinit(gpa);
     if (!got.costs.plausible()) {
-        log.warn("calibration: a pass of {d:.2} ms against a 1-row window of {d:.2} ms is not a measurement to price drafts by", .{ got.costs.draft, got.costs.windowMs(1) });
+        log.warn("calibration: implausible table (pass {d:.2} ms, one row {d:.2} ms)", .{ got.costs.draft, got.costs.windowMs(1) });
         return error.CalibImplausible;
     }
     const secs = @as(f64, @floatFromInt(ph.nowNs() - t0)) / 1e9;
-    log.info("dsv41 calib method (zig): table {t}, {t} of {d} after {d} warm-up(s), rows 1-{d} cycled, rows 1-{d} rechecked, rows 9+ {d} runs; {d} slots, {d} timed runs, a {d}-token text; rows 1-4 kept {d:.3} / {d:.3} / {d:.3} / {d:.3} ms (rank 0)", .{ how.shape, how.stat, how.reps, how.warm, how.cycle, how.recheck, how.deep, got.n, got.runs, ids.len, got.kept[0], got.kept[1], got.kept[2], got.kept[3] });
+    if (how.sparse) {
+        log.info("dsv41 calib method (zig): sparse {t}, {t} of up to {d}, {d}/{d} runs including warmups, row 7 kept {d:.3} ms", .{ how.shape, how.stat, how.reps, got.timed, got.runs, got.kept[6] });
+    } else log.info("dsv41 calib method (zig): table {t}, {t} of {d} after {d} warm-up(s), rows 1-{d} cycled, rows 1-{d} rechecked, rows 9+ {d} runs; {d} slots, {d} timed runs, a {d}-token text; rows 1-4 kept {d:.3} / {d:.3} / {d:.3} / {d:.3} ms (rank 0)", .{ how.shape, how.stat, how.reps, how.warm, how.cycle, how.recheck, how.deep, got.n, got.runs, ids.len, got.kept[0], got.kept[1], got.kept[2], got.kept[3] });
     var path: ?[]u8 = null;
     var db: [std.fs.max_path_bytes]u8 = undefined;
     if (if (d.store) calib_env.dirOf(k, &db) else null) |to| {
@@ -251,16 +261,16 @@ pub fn boot(gpa: Allocator, io: std.Io, d: Device, dir: []const u8, k: calib_env
     var line: [512]u8 = undefined;
     var wr = std.Io.Writer.fixed(&line);
     var first = true;
-    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
+    for ([_]u32{ 1, 2, 4, 6, 7, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
         wr.print("{s}{d}", .{ if (first) "" else "/", r }) catch {};
         first = false;
     };
     wr.writeAll(" rows ") catch {};
     first = true;
-    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
+    for ([_]u32{ 1, 2, 4, 6, 7, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
         wr.print("{s}{d:.1}", .{ if (first) "" else ", ", got.costs.windowMs(r) }) catch {};
         first = false;
     };
-    log.info("dsv41 calibration (zig): draft {d:.2} ms (ingest {d:.2}, first {d:.2}), slot {d:.2} ms, verify {s} ms, measured in {d:.2} s over {d} timed runs (tokenizer and text {d:.2} s, {d} prompt rows in {d:.2} s, {d} windows and passes in {d:.2} s){s}{s}{s}", .{ got.costs.draft, got.ingest_ms, got.ingest_first_ms, got.costs.slot, wr.buffered(), secs, got.timed, prompt_s, got.prefill_rows, got.prefill_s, got.windows, got.runs_s, if (path != null) " (stored " else " (not stored", path orelse "", ")" });
+    log.info("dsv41 calibration (zig): draft {d:.2} ms (ingest {d:.2}, first {d:.2}), slot {d:.2} ms, verify {s} ms, measured in {d:.2} s over {d} runs including warmups (tokenizer and text {d:.2} s, {d} prompt rows in {d:.2} s, {d} windows and passes in {d:.2} s){s}{s}{s}", .{ got.costs.draft, got.ingest_ms, got.ingest_first_ms, got.costs.slot, wr.buffered(), secs, got.timed, prompt_s, got.prefill_rows, got.prefill_s, got.windows, got.runs_s, if (path != null) " (stored " else " (not stored", path orelse "", ")" });
     return .{ .costs = got.costs, .path = path };
 }

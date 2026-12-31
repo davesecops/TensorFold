@@ -264,11 +264,15 @@ test "copy drafter: lookup.Proposer through Lanes and Twin matches Twin.serial t
     defer c.deinit(gpa);
     for (c.verify, 0..) |*v, i| v.* = 20.0 + 0.01 * @as(f64, @floatFromInt(i));
     c.draft = 5.6;
-    const x = try lanes_mod.Lanes.init(gpa, t.target(), d.pass(), c, .{ .shape = d.shape, .slots = 2 });
+    const x = try lanes_mod.Lanes.init(gpa, t.target(), d.pass(), c, .{ .shape = d.shape, .slots = 2, .depth = .{ .joint = 2, .host_ms = 4, .ctx_ms_per_k = 0.095 } });
     defer x.deinit();
 
     const base_prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    for ([_]?core_lanes.Sampling{ null, .{ .temperature = 0.85, .top_p = 0.9, .top_k = 4, .seed = 42 } }) |sampling| {
+    for ([_]enum { normal, suppressed, strong }{ .normal, .suppressed, .normal, .strong }) |mode| for ([_]?core_lanes.Sampling{ null, .{ .temperature = 0.85, .top_p = 0.9, .top_k = 4, .seed = 42 } }) |sampling| {
+        const strong = mode == .strong;
+        if (strong) @memset(x.policy.depth.cal.kept, 100);
+        x.autoskip = if (mode == .suppressed) 2 else 0;
+        const before = x.policy.passes;
         const serial_run = try t.serial(2, &base_prompt, 24, sampling, null);
         defer gpa.free(serial_run);
 
@@ -281,13 +285,19 @@ test "copy drafter: lookup.Proposer through Lanes and Twin matches Twin.serial t
         const want = try t.serial(2, prompt.items, 20, sampling, null);
         defer gpa.free(want);
 
-        const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true }, &x.policy.depth.costs, true);
+        // A two-draft copy beats a single neural draft but loses to the full high-confidence chain.
+        const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .max_rows = if (strong) 3 else 8 }, &x.policy.depth.costs, true);
         var prop = try lookup.Proposer.init(&pl, gpa, prompt.items, &.{});
         defer prop.deinit();
+        if (strong) {
+            // A slow earlier history would make an unscheduled copy probe cap the next head at one.
+            prop.req.alt = @splat(.{ 1, 30 });
+            prop.req.alt_len = lookup.alt_window;
+        }
 
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        var cfg = try core_lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 16, 15);
+        var cfg = try core_lanes.Config.init(gpa, try x.model(arena.allocator(), 8), 8, 7);
         defer cfg.deinit(gpa);
         var clock: core_lanes.fake.FixedClock = .{};
         var e = core_lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
@@ -296,8 +306,25 @@ test "copy drafter: lookup.Proposer through Lanes and Twin matches Twin.serial t
         var s = try core_lanes.Stream.init(gpa, .{ .id = "s0", .prompt = prompt.items, .max_new = 20, .sampling = sampling, .drafts = true, .proposer = prop.proposer() });
         defer s.deinit(gpa);
         try e.addStream(&s);
-        while (e.activeCount() > 0) try e.step();
-
+        var priced_copy = false;
+        while (e.activeCount() > 0) {
+            const copies = x.policy.passes.copies;
+            try e.step();
+            if (strong and s.rounds == 1) {
+                try std.testing.expect(x.state(&s).?.n >= 2);
+                try std.testing.expectEqual(1, prop.req.skipped[1]);
+            }
+            if (copies == x.policy.passes.copies) continue;
+            const st = x.state(&s) orelse continue;
+            const slot = try x.policy.depth.state(st.slot);
+            const history = slot.rounds;
+            const last = history.items[(history.head + history.len - 1) % history.items.len];
+            const fixed = 4.0 + 0.095 * @as(f64, @floatFromInt(st.base)) / 1024;
+            const pass = if (mode == .suppressed) 0 else c.draft;
+            try std.testing.expectApproxEqAbs(c.windowMs(@intCast(slot.rows)) + fixed + pass, last.ms, 1e-12);
+            priced_copy = true;
+        }
+        try std.testing.expectEqual(!strong, priced_copy);
         try std.testing.expectEqualSlices(u32, want, s.emitted());
         var copy_trials: f64 = 0.0;
         var copy_acc: f64 = 0.0;
@@ -305,6 +332,150 @@ test "copy drafter: lookup.Proposer through Lanes and Twin matches Twin.serial t
             copy_trials += tr;
             copy_acc += ac;
         }
+        const after = x.policy.passes;
+        try std.testing.expect(t.widest <= 8);
+        try std.testing.expectEqual(d.passes, after.queued);
+        if (strong) {
+            try std.testing.expectEqual(before.copies, after.copies);
+            try std.testing.expect(after.used > before.used);
+            try std.testing.expectEqual(0, copy_trials);
+            continue;
+        }
+        if (mode == .suppressed) {
+            try std.testing.expectEqual(before.queued, after.queued);
+            try std.testing.expectEqual(before.used, after.used);
+        } else {
+            try std.testing.expect(after.queued > before.queued);
+            try std.testing.expect(after.dropped() > before.dropped());
+        }
+        try std.testing.expect(after.copies > before.copies);
         try std.testing.expect(copy_trials > 0.0 and copy_acc > 0.0);
+    };
+}
+
+test "priced copies compete with the current neural chain or bare anchor at one realized rate" {
+    const depth = @import("depth.zig");
+    var verify = [_]f64{ 10, 14, 18, 22, 26, 30, 34, 38 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 5 }, 7, .{ .joint = 2, .host_ms = 3, .ctx_ms_per_k = 2 });
+    defer d.deinit();
+    (try d.state(0)).rounds.push(.{ .tokens = 2, .ms = 40 });
+    var offer: lookup.Offer = .{ .model = &d, .slot = 0, .pos = 1024, .queued = true, .sampled = false, .n = 2 };
+    offer.conf[0..2].* = .{ 0.9, 0.8 };
+    // A positive copy surplus loses to a better neural chain, including when a probe is due.
+    const head = offer.choose(&.{ 0.8, 0.8 }, 2, true);
+    try std.testing.expectEqual(0, head.k);
+    try std.testing.expectApproxEqAbs(2.62 - 0.05 * (18 + 5 + 5), head.surplus, 1e-12);
+    try std.testing.expectEqual(0, offer.choose(&.{ 0.9, 0.8 }, 2, true).k);
+    offer.conf[0] = 0.1;
+    const paid = offer.choose(&.{ 0.8, 0.8 }, 2, true);
+    try std.testing.expectEqual(2, paid.k);
+    try std.testing.expectApproxEqAbs(2.44 - 0.05 * (18 + 5 + 5), paid.surplus, 1e-12);
+    offer.n = 0;
+    offer.queued = false;
+    const free = offer.choose(&.{ 0.8, 0.8 }, 2, true);
+    try std.testing.expectEqual(2, free.k);
+    try std.testing.expectApproxEqAbs(0.05 * 5, free.surplus - paid.surplus, 1e-12);
+    try std.testing.expectEqual(0, offer.choose(&.{0.1}, 1, true).k);
+}
+
+test "scheduled lookup uses the offered head even on a probe, then forgets it when suppressed" {
+    const depth = @import("depth.zig");
+    const core = @import("lanes");
+    var verify = [_]f64{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 5 }, 7, .{ .joint = 2, .host_ms = 3, .ctx_ms_per_k = 2 });
+    defer d.deinit();
+    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true }, &d.costs, true);
+    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 6, 7, 8 };
+    var prop = try lookup.Proposer.init(&pl, gpa, &prompt, &.{});
+    defer prop.deinit();
+    const pr = prop.proposer();
+    var s = try core.Stream.init(gpa, .{ .id = "probe", .prompt = &prompt, .max_new = 8, .proposer = pr });
+    defer s.deinit(gpa);
+    prop.req.skipped[1] = 1;
+    lookup.Proposer.schedule(&s, &d, 0, 1024, true, &.{ 0.99, 0.99 });
+    try std.testing.expectEqual(0, (try pr.propose(&prompt, 2)).len);
+    try std.testing.expectEqual(0, (try pr.propose(&prompt, 2)).len);
+    try std.testing.expectEqual(2, prop.req.skipped[1]);
+    pr.round(3, 2);
+    try std.testing.expectEqual(22, prop.req.alt[0][1]);
+    try std.testing.expect(prop.req.offer == null);
+    lookup.Proposer.schedule(&s, &d, 0, 2048, false, &.{});
+    try std.testing.expectEqualSlices(u32, &.{ 9, 10 }, try pr.propose(&prompt, 2));
+    pr.round(3, 1);
+    try std.testing.expectEqual(1, prop.req.acc[1]);
+    lookup.Proposer.schedule(&s, &d, 0, 3072, false, &.{});
+    pr.round(1, 0);
+    try std.testing.expectEqual(19, prop.req.alt[1][1]);
+}
+
+test "lane pass counts distinguish a verified head, zero trim and real suppression with identical tokens" {
+    const core = @import("lanes");
+    const twin = @import("twin.zig");
+    const target = try twin.Twin.init(gpa, .{}, 2);
+    defer target.deinit();
+    const drafter = try twin.Drafter.init(gpa, target, 2);
+    defer drafter.deinit();
+    const prompt = [_]u32{ 1, 4, 5, 3, 9, 11 };
+    const want = try target.serial(1, &prompt, 18, null, null);
+    defer gpa.free(want);
+    for ([_]enum { head, trim, suppressed, grammar }{ .head, .trim, .suppressed, .grammar }) |mode| {
+        var verify: [8]f64 = @splat(if (mode == .trim) 300 else 10);
+        verify[0] = 10;
+        const x = try @import("lanes.zig").Lanes.init(gpa, target.target(), drafter.pass(), .{ .verify = &verify, .draft = 2 }, .{ .shape = drafter.shape, .slots = 1, .spec = .{ .on = true } });
+        defer x.deinit();
+        const suppressed = mode == .suppressed or mode == .grammar;
+        if (suppressed) x.autoskip = 2;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var cfg = try core.Config.init(gpa, try x.model(arena.allocator(), 8), 8, 7);
+        defer cfg.deinit(gpa);
+        var clock: core.fake.FixedClock = .{};
+        var e = core.Engine.init(gpa, &cfg, x.backend(), clock.clock());
+        defer e.deinit();
+        x.attach(&e);
+        const Steps = @import("lanes_grammar_test.zig").Steps;
+        var g: Steps = .{ .length = 17, .r = 0 };
+        var rules = g.rules();
+        var vt = rules.vtable.*;
+        vt.drafts = struct {
+            fn spell(ptr: *anyopaque, out: []u32) !usize {
+                const steps: *Steps = @ptrCast(@alignCast(ptr));
+                const n = @min(out.len, steps.length -| steps.at);
+                for (out[0..n], 0..) |*id, i| id.* = @intCast(2 - (steps.at + i + 2) % 3);
+                return n;
+            }
+        }.spell;
+        rules.vtable = &vt;
+        var constraint: core.grammar.Constraint = .init(rules, Steps.words, null);
+        var s = try core.Stream.init(gpa, .{ .id = "one", .prompt = &prompt, .max_new = 18, .drafts = true, .grammar = if (mode == .grammar) &constraint else null });
+        defer s.deinit(gpa);
+        const before = drafter.passes;
+        try e.addStream(&s);
+        var used: usize = 0;
+        while (e.activeCount() > 0) {
+            const prior = e.drafted;
+            try e.step();
+            if (mode == .head and e.drafted > prior) used += 1;
+        }
+        try x.settle();
+        if (mode == .grammar) {
+            try std.testing.expect(s.drafted > 0);
+        } else try std.testing.expectEqualSlices(u32, want, s.emitted());
+        const passes = x.policy.passes;
+        try std.testing.expectEqual(drafter.passes - before, passes.queued);
+        try std.testing.expectEqual(0, passes.copies);
+        try std.testing.expectEqual(mode == .head, used > 0);
+        try std.testing.expectEqual(used, passes.used);
+        try std.testing.expectEqual(drafter.passes - before - used, passes.dropped());
+        try std.testing.expectEqual(mode == .trim, passes.zero_trim > 0);
+        try std.testing.expectEqual(suppressed, passes.queued == 0);
+        if (mode == .trim) try std.testing.expect(passes.dropped() >= passes.zero_trim);
+
+        // Suppressing the late ask cannot refund work already queued behind the preceding verify.
+        var state: @import("lanes.zig").St = .{ .slot = 0, .spec_queued = true };
+        x.policy.scheduled(&s, &state, false);
+        try std.testing.expect(state.pass_queued and !state.spec_queued);
+        x.policy.scheduled(&s, &state, false);
+        try std.testing.expect(!state.pass_queued);
     }
 }

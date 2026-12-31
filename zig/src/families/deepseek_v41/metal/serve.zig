@@ -15,7 +15,7 @@ const vision_prepare = @import("vision_prepare.zig");
 const pool = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const calib = @import("calib.zig");
-const round_prof = @import("round_prof.zig");
+pub const RoundProf = @import("round_prof.zig").RoundProf;
 const environment = @import("sys").environment;
 
 const serve_lanes = host.serve_lanes;
@@ -140,7 +140,7 @@ pub const Metal = struct {
     ad: pass_.Pass = undefined,
     early: ?*early_.Early = null,
     early_ds2: ?*early_ds2_.Early = null,
-    rp: ?*round_prof.RoundProf = null,
+    rp: ?*RoundProf = null,
     prep: Prep = undefined,
     /// whether companion NVFP4 shadow buffers joined `parts.resident`
     fp4_joined: bool = false,
@@ -159,7 +159,7 @@ pub const Metal = struct {
         errdefer m.leaveFp4Resident();
         if (opt.round_prof) {
             // a diagnostic: without memory for it the server runs unprofiled
-            m.rp = round_prof.RoundProf.init(a) catch null;
+            m.rp = RoundProf.init(a) catch null;
             m.t.prof = m.rp;
         }
         errdefer if (m.rp) |p| p.deinit();
@@ -318,6 +318,7 @@ pub const Metal = struct {
 
     /// `calibrate`, with what the measurement did written to `report` (the tests bound it).
     pub fn calibrateReport(m: *Metal, a: Allocator, io: std.Io, dir: []const u8, k: host.calib_env.Knobs, want: host.calib_env.Shape, report: ?*calib.Report) !host.calib_lanes.Boot {
+        defer if (m.rp) |p| p.startServing();
         return calib.run(a, io, dir, k, want, .{ .t = m.t, .pass = if (m.ds2) |d| d.pass() else if (m.dp != null) m.ad.pass() else null, .slots = m.opt.slots, .limit = m.opt.limit, .vocab = m.parts.env.c.vocab, .shape = m.dsparkShape(), .report = report });
     }
 

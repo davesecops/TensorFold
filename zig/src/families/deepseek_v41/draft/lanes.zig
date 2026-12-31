@@ -54,6 +54,8 @@ pub const St = struct {
     conf_ema: ?f64 = null, // running EMA of mean draft confidence for TF_DSV41_DRAFT_TEMP_ADAPT
     autoskip: @import("autoskip.zig").State = .{},
     window_open: bool = false,
+    pass_queued: bool = false,
+    spec_queued: bool = false, // a pass for the next round may run before this one commits
     /// Node i of the held tree: the main chain's drafts, then each sibling's rows.
     pub fn nodes(st: *const St) u32 {
         var n = st.n;
@@ -128,12 +130,7 @@ pub const Lanes = struct {
         out.prompt_rows = true;
         return out;
     }
-    /// The speculative pass's counts on stderr when it is on (the gates' and the server's line).
-    pub fn reportSpec(x: *const Lanes) void {
-        const sp = x.spec orelse return;
-        var buf: [256]u8 = undefined;
-        std.debug.print("dsv41 spec: {s}\n", .{sp.describe(&buf)});
-    }
+    pub const reportSpec = @import("lane_owner.zig").reportSpec;
     /// Put the DSpark depth in charge of the engine's rows, unless the core's measured allocator is opted in.
     pub fn attach(x: *Lanes, e: *lanes.Engine) void {
         if (!x.opts.lane_alloc) {
@@ -465,6 +462,8 @@ pub const Lanes = struct {
             try x.ingest(st, st.base, sp.winPath(ask.slot) orelse rows[0 .. ask.start - st.base]);
         }
         try sp.run(x.pass, x.opts.siblings > 0 and asks.len == 1);
+        x.policy.passes.queued += asks.len;
+        for (asks) |ask| x.by_slot[ask.slot].?.spec_queued = true;
     }
 
     const lanes_max_rows = 64;
@@ -478,23 +477,12 @@ pub const Lanes = struct {
         }
     }
 
-    /// The plain switch: plain_streams or more streams decoding (past their prompts), so the round's windows are plain.
-    fn wideRound(x: *const Lanes) bool {
-        const at = x.opts.depth.plain_streams;
-        if (at == 0) return false;
-        var n: usize = 0;
-        for (x.by_slot) |o| if (o) |st| {
-            n += @intFromBool(st.len > 0);
-        };
-        return n >= at;
-    }
-
     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const x = self(ptr);
         try x.settle();
         _ = x.scratch.reset(.retain_capacity);
         const a = x.scratch.allocator();
-        const wide = x.wideRound();
+        const wide = @import("lanes_autoskip.zig").wideRound(x);
         const asks = try a.alloc(iface.Ask, requests.len);
         const whose = try a.alloc(*St, requests.len);
         const req_s = try a.alloc(*Stream, requests.len);
@@ -531,7 +519,10 @@ pub const Lanes = struct {
             st.n = 0;
             st.n_sib = 0;
             st.start = at;
-            if (!asks_now) continue; // no drafts asked, or the plain switch: a round this wide drafts none
+            if (!asks_now) {
+                x.policy.scheduled(r.stream, st, false);
+                continue;
+            }
             if (n == x.opts.slots) return error.TooManySlots;
             asks[n] = .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.ofScaled(r.stream.sampling, at, dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema)) };
             whose[n] = st;
@@ -552,7 +543,10 @@ pub const Lanes = struct {
             .base = if (markov != null) x.base[i * b * c ..][0 .. b * c] else null,
         };
         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
-        if (!took) try x.pass.propose(asks[0..n], props);
+        if (!took) {
+            try x.pass.propose(asks[0..n], props);
+            x.policy.passes.queued += n;
+        }
         for (props, whose[0..n], req_s[0..n], depths[0..n], asks[0..n]) |p, st, stream, d, ask| {
             st.n = @min(d, b);
             st.mtp_n = st.n;
@@ -560,6 +554,7 @@ pub const Lanes = struct {
             for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
             st.conf_ema = dspark.updateConfEma(st.conf_ema, p.conf[0..st.n]);
             st.hybrid.extendIndexed(x.gpa, x.policy.depth.set.hybrid, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, d, x.policy.depth.calForConst(if (stream.sampling) |sm| sm.temperature > 0.0 else false));
+            x.policy.scheduled(stream, st, true);
             if (markov) |m| if (!st.hybrid.last_from_ctx) try @import("lanes_siblings.zig").siblings(x.opts, a, st, m, p, ask);
         }
         try @import("lanes_siblings.zig").warmDraftEnd(x.target, a, whose[0..n], asks[0..n]);

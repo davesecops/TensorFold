@@ -274,6 +274,34 @@ pub const SuffixIndex = struct {
 
 pub const Kind = enum { serial, dspark, lookup };
 
+/// Snapshot the scheduled chain, never a borrowed lane buffer. Only score it when there is a copy to compare.
+pub const Offer = struct {
+    model: *const depth.Depth,
+    slot: u32,
+    pos: u64,
+    queued: bool,
+    sampled: bool,
+    n: usize,
+    conf: [depth.max_slot_rows]f64 = undefined,
+
+    pub fn price(o: *const Offer) depth.Price {
+        return o.model.price(o.slot, o.pos, o.queued);
+    }
+
+    pub fn choose(o: *const Offer, copy: []const f64, room: usize, alone: bool) depth.Best {
+        const d = o.model;
+        const quote = o.price();
+        const top = @min(room, o.n, d.set.cap);
+        var qs: [depth.max_slot_rows]f64 = undefined;
+        const cal = d.calForConst(o.sampled);
+        for (o.conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
+        const least: usize = if (top == 0 or (alone and d.set.skip)) 0 else 1;
+        const head = quote.best(qs[0..top], d.costs.verify, least);
+        const lookup = quote.best(copy, d.costs.verify, 1);
+        return if (lookup.surplus > head.surplus + 1e-12) lookup else .{ .k = 0, .surplus = head.surplus };
+    }
+};
+
 /// One request's drafting state (the lookup part).
 pub const Request = struct {
     index: SuffixIndex,
@@ -286,6 +314,8 @@ pub const Request = struct {
     doubled: bool = false,
     kind: Kind = .serial,
     band: usize = 0,
+    offer: ?Offer = null,
+    alone: bool = true,
     out: std.ArrayList(u32) = .empty,
 
     pub fn deinit(r: *Request) void {
@@ -377,26 +407,32 @@ pub const Planner = struct {
                 else
                     q;
                 for (qs[0..ds.len]) |*x| x.* = q_eff;
-                const rate = p.altRate(r);
-                const best = depth.bestK(qs[0..ds.len], p.costs.verify, rate, 1);
-                const copy_yield = best.surplus + rate * p.costs.verify[best.k] - 1.0;
-                const yield_ok = !p.set.copy_drafter or (copy_yield >= p.altYield(r));
-                var go = best.k > 0 and best.surplus > 0.0 and yield_ok;
-                if (!go) {
-                    r.skipped[b] += 1;
-                    go = best.k > 0 and probe and yield_ok;
-                }
-                if (go) {
+                const k = if (r.offer) |*offer|
+                    offer.choose(qs[0..ds.len], @intCast(room), r.alone).k
+                else
+                    p.withoutHead(r, qs[0..ds.len], probe);
+                if (k > 0) {
                     r.skipped[b] = 0;
                     r.kind = .lookup;
                     r.band = b;
-                    return ds[0..best.k];
+                    return ds[0..k];
                 }
+                r.skipped[b] += 1;
                 r.doubled = false;
             }
         }
-        if (p.dspark) r.kind = .dspark;
+        const has_head = if (r.offer) |*o| o.n > 0 else p.dspark;
+        if (has_head) r.kind = .dspark;
         return &.{};
+    }
+
+    /// Standalone replay and the core allocator have no family depth offer. Keep their historical policy.
+    fn withoutHead(p: *const Planner, r: *const Request, qs: []const f64, probe: bool) usize {
+        const rate = p.altRate(r);
+        const best = depth.bestK(qs, p.costs.verify, rate, 1);
+        const copy_yield = best.surplus + rate * p.costs.verify[best.k] - 1.0;
+        if (p.set.copy_drafter and copy_yield < p.altYield(r)) return 0;
+        return if (best.surplus > 0 or probe) best.k else 0;
     }
 
     /// After the round: `rows` the window's rows, `kept` its drafts kept, `emitted` the tokens it added.
@@ -410,9 +446,11 @@ pub const Planner = struct {
             r.doubled = p.set.copy_drafter and drafts > 0 and kept >= drafts;
         } else {
             r.doubled = false;
-            const ms = p.costs.windowMs(@intCast(rows)) + (if (r.kind == .dspark) p.costs.draft else 0.0);
+            const fixed = if (r.offer) |*o| o.model.fixedMs(o.pos, o.queued) else if (r.kind == .dspark) p.costs.draft else 0.0;
+            const ms = p.costs.windowMs(@intCast(rows)) + fixed;
             r.pushAlt(k + 1.0, ms);
         }
+        r.offer = null;
         if (p.set.lookup) try r.index.extend(emitted);
     }
 };
@@ -440,18 +478,36 @@ pub const Proposer = struct {
         return .{ .ptr = x, .vtable = &vtable };
     }
 
-    const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .last_match = lastMatch, .priced = true, .round = round };
+    const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .propose_shared = shared, .last_match = lastMatch, .priced = true, .round = round };
+
+    pub fn schedule(stream: *lanes.Stream, d: *const depth.Depth, slot: u32, pos: u64, queued: bool, conf: []const f64) void {
+        const pr = stream.proposer orelse return;
+        if (pr.vtable != &vtable or d.set.mode != .cost) return;
+        const x = self(pr.ptr);
+        x.asked = null;
+        const sampled = if (stream.sampling) |s| s.temperature > 0 else false;
+        x.req.offer = .{ .model = d, .slot = slot, .pos = pos, .queued = queued, .sampled = sampled, .n = conf.len };
+        @memcpy(x.req.offer.?.conf[0..conf.len], conf);
+    }
 
     fn self(p: *anyopaque) *Proposer {
         return @ptrCast(@alignCast(p));
     }
 
     fn propose(p: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
-        const x = self(p);
-        if (x.asked) |a| if (a.len == context.len and a.max_draft == max_draft) return x.req.out.items[0..x.kept_k];
+        return self(p).ask(context, max_draft, true);
+    }
+
+    fn shared(p: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
+        return self(p).ask(context, max_draft, false);
+    }
+
+    fn ask(x: *Proposer, context: []const u32, max_draft: i64, alone: bool) ![]const u32 {
+        if (x.asked) |a| if (x.req.alone == alone and a.len == context.len and a.max_draft == max_draft) return x.req.out.items[0..x.kept_k];
         // the history's new tokens (the reply so far) into the index
         if (context.len > x.synced and x.planner.set.lookup) try x.req.index.extend(context[x.synced..]);
         x.synced = @max(x.synced, context.len);
+        x.req.alone = alone;
         const ds = try x.planner.window(&x.req, max_draft + 1, true, x.eos);
         x.kept_k = ds.len; // the drafts are a prefix of req.out
         x.asked = .{ .len = context.len, .max_draft = max_draft };

@@ -419,7 +419,7 @@ test "dsv41 metal prompt: replay refuses short prompts, matches kept-length prom
         const ring = try a.alloc(u16, c.window * c.dspark_targets.len * c.hidden);
         defer a.free(ring);
         @memset(ring, 0);
-        try store.save(c, &fresh.slot, hist[0..600], ring, null, true);
+        try store.save(c, &fresh.slot, hist[0..600], ring, null, true, null);
         try testing.expect(store.best(hist[0..n_prompt], false) == null);
         try testing.expect(store.best(hist[0..n_prompt], true) != null);
     }

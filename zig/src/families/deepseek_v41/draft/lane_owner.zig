@@ -63,3 +63,14 @@ pub fn deinit(x: *ln.Lanes) void {
     x.gpa.free(x.by_slot);
     x.gpa.destroy(x);
 }
+
+/// Print once, after all streams have retired and pending drafts have been dropped.
+pub fn reportSpec(x: *const ln.Lanes) void {
+    if (!x.opts.lane_alloc) {
+        const s = x.policy.passes;
+        std.log.info("dsv41 draft slots: queued {d}, used {d}, dropped {d}, copy selections {d}, zero trims {d}", .{ s.queued, s.used, s.dropped(), s.copies, s.zero_trim });
+    }
+    const sp = x.spec orelse return;
+    var buf: [256]u8 = undefined;
+    std.debug.print("dsv41 spec: {s}\n", .{sp.describe(&buf)});
+}

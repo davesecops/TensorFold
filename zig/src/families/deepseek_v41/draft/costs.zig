@@ -16,10 +16,19 @@ pub const Costs = struct {
         gpa.free(c.verify);
     }
 
-    /// A pass dearer than twice a whole 1-row round cannot be a measurement of one: drafts could never pay.
+    /// Require all eight serving widths and a nondecreasing curve safe to share as integer microseconds.
     pub fn plausible(c: Costs) bool {
-        if (c.verify.len == 0 or !std.math.isFinite(c.draft) or !std.math.isFinite(c.verify[0]) or c.verify[0] <= 0.0) return false;
-        return c.draft >= 0.0 and c.draft <= 2.0 * c.verify[0];
+        if (c.verify.len < 8 or !validMs(c.draft) or !validMs(c.slot)) return false;
+        var prev: f64 = 0;
+        for (c.verify) |ms| {
+            if (!validMs(ms) or ms <= 0 or ms < prev) return false;
+            prev = ms;
+        }
+        return c.draft <= 2.0 * c.verify[0];
+    }
+
+    fn validMs(ms: f64) bool {
+        return std.math.isFinite(ms) and ms >= 0 and ms <= 1_000_000;
     }
 
     pub fn clone(c: Costs, gpa: Allocator) !Costs {
@@ -57,7 +66,7 @@ pub const Costs = struct {
         return .{ .verify = verify, .draft = @as(f64, @floatFromInt(ints[0])) / 1000.0, .slot = @as(f64, @floatFromInt(ints[1])) / 1000.0 };
     }
 
-    /// Python's cached calibration (`calib-<key>.json`: verify, draft, slot); at least 2 rows.
+    /// Python's cached calibration (`calib-<key>.json`: verify, draft, slot); all serving rows required.
     pub fn parseJson(gpa: Allocator, bytes: []const u8) !Costs {
         const File = struct { verify: []f64, draft: f64, slot: f64 = 0.0 };
         const parsed = try std.json.parseFromSlice(File, gpa, bytes, .{ .ignore_unknown_fields = true });
