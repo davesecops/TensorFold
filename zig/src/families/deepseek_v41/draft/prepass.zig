@@ -180,12 +180,16 @@ pub fn waitForCommit(x: *ln.Lanes, windows: []const lanes.backend.Window, segs: 
     const st = x.state(s) orelse return true;
     const g = segs[0];
     if (!st.shown_set or !st.pass_queued or g.parents != null) return true;
-    if (s.draftRoom() < @as(i64, @intCast(g.tokens.len)) + width) return true;
-    const d = &x.policy.depth;
+    const rows: u32 = @intCast(g.tokens.len);
+    const room = s.draftRoom();
+    // Stop at the length or thinking limit. With two tokens left, even a one-row commit forces headDepth to zero.
+    if (room <= rows or room <= 2) return true;
     var buf: [width - 1]f64 = undefined;
     const qs = copyBound(gate, s, g.tokens, &buf) orelse return true;
     if (qs.len == 0) return false;
-    const rows: u32 = @intCast(g.tokens.len);
+    // Only a reachable copy needs the full next depth assumed by the price simulation.
+    if (room < rows + width) return true;
+    const d = &x.policy.depth;
     const ms = d.costs.windowMs(rows) + d.fixedMs(g.start, true);
     for (1..g.tokens.len + 1) |m| {
         var next = st.prepass;
@@ -220,6 +224,30 @@ pub fn suppress(x: *ln.Lanes, st: *ln.St, r: lanes.backend.DraftRequest, anchor:
     p.prepared.?.selected = k;
     st.prepass.pending = k;
     return true;
+}
+
+test "prepass: one lambda, H on every path and F only on the neural path" {
+    const t = std.testing;
+    var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
+    var d = try depth.Depth.init(t.allocator, .{ .verify = &verify, .draft = 6 }, 8, .{
+        .joint = 2,
+        .host_ms = 4,
+        .ctx_ms_per_k = 1,
+    });
+    defer d.deinit();
+    var state: State = .{};
+    // Cold neural forecast is two tokens in 35 ms. The same copy loses if charged for the pass.
+    const lambda = 2.0 / 35.0;
+    try t.expect(1.7 - lambda * 29 > 0 and 1.7 - lambda * 35 < 0);
+    try t.expectEqual(@as(?usize, 1), state.choose(&d, 0, 1024, 7, &.{0.7}));
+    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{0.6}));
+    // A positive copy is still worse than a productive recent head.
+    var passes: PassStats = .{};
+    state.commit(.{ .stream = undefined, .drafted = true, .rows = 4, .parents = null, .path = &.{ 0, 1, 2, 3 }, .bonus = 1 }, true, true, &passes);
+    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{0.99}));
+    const slot = try d.state(0);
+    slot.rounds.push(.{ .tokens = 8, .ms = 50 });
+    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{}));
 }
 
 test "prepass: ranked matches need a continuation before the suffix and cannot start on an image" {

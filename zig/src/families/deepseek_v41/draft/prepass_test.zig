@@ -20,29 +20,6 @@ test "prepass: deployment defaults on and only accepts explicit bits" {
         try t.expectError(error.InvalidEnvironment, prepass.enabled(raw));
 }
 
-test "prepass: one lambda, H on every path and F only on the neural path" {
-    var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
-    var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{
-        .joint = 2,
-        .host_ms = 4,
-        .ctx_ms_per_k = 1,
-    });
-    defer d.deinit();
-    var state: prepass.State = .{};
-    // Cold neural forecast is two tokens in 35 ms. The same copy loses if charged for the pass.
-    const lambda = 2.0 / 35.0;
-    try t.expect(1.7 - lambda * 29 > 0 and 1.7 - lambda * 35 < 0);
-    try t.expectEqual(@as(?usize, 1), state.choose(&d, 0, 1024, 7, &.{0.7}));
-    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{0.6}));
-    // A positive copy is still worse than a productive recent head.
-    var passes: PassStats = .{};
-    state.commit(.{ .stream = undefined, .drafted = true, .rows = 4, .parents = null, .path = &.{ 0, 1, 2, 3 }, .bonus = 1 }, true, true, &passes);
-    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{0.99}));
-    const slot = try d.state(0);
-    slot.rounds.push(.{ .tokens = 8, .ms = 50 });
-    try t.expectEqual(@as(?usize, null), state.choose(&d, 0, 1024, 7, &.{}));
-}
-
 test "prepass: four one-token returns cannot suppress the pass without a winning copy" {
     var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
     var d = try depth.Depth.init(gpa, .{ .verify = &verify, .draft = 6 }, 8, .{});
@@ -193,7 +170,7 @@ const Probe = struct {
     }
 };
 
-const Case = enum { opening, behind, hard, gap, preview_oom, streak, short, weak, overlap };
+const Case = enum { opening, behind, hard, tail, tail_lookup, gap, preview_oom, streak, short, weak, overlap };
 const reply = 40;
 const Result = struct {
     tokens: [reply]u32 = undefined,
@@ -240,7 +217,7 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     const prompt: []const u32 = switch (case) {
         .opening, .preview_oom => &opening,
         .behind => &behind,
-        .hard, .gap => &hard,
+        .hard, .tail, .tail_lookup, .gap => &hard,
         .streak => &streak,
         .short, .weak => &strays,
         .overlap => &.{ 4, 1, 1 },
@@ -267,7 +244,8 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     d.check_ring = true;
     var probe: Probe = .{ .inner = d.passAsync() };
     var verify = [_]f64{ 20, 24, 27, 31, 34, 38, 41, 44 };
-    if (case == .hard) for (&verify, 0..) |*ms, i| {
+    const tail = case == .tail or case == .tail_lookup;
+    if (case == .hard or tail) for (&verify, 0..) |*ms, i| {
         ms.* = 20 + 100 * @as(f64, @floatFromInt(i));
     };
     const x = try ln.Lanes.init(gpa, target.target(), probe.pass(), .{ .verify = &verify, .draft = 6 }, .{
@@ -293,13 +271,13 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     var fail = std.testing.FailingAllocator.init(gpa, .{});
     var prop = try lookup.Proposer.init(&pl, fail.allocator(), prompt, &.{});
     defer prop.deinit();
-    const count: u32 = if (case == .streak) 33 else reply;
+    const count: u32 = if (case == .streak) 33 else if (tail) 24 else reply;
     var s = try core.Stream.init(gpa, .{
         .id = "one",
         .prompt = prompt,
         .max_new = count,
         .sampling = sampling,
-        .proposer = if (case == .hard or case == .gap) null else prop.proposer(),
+        .proposer = if (case == .hard or case == .tail or case == .gap) null else prop.proposer(),
         .think_budget = if (case == .gap) 6 else 0,
         .think_close = if (case == .gap) &.{ 40, 41, 42 } else &.{},
         .think_end = if (case == .gap) 41 else -1,
@@ -307,6 +285,7 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
     defer s.deinit(gpa);
     if (case == .preview_oom) fail.fail_index = fail.alloc_index + 4;
     try e.addStream(&s);
+    if (tail) try t.expectEqual(case == .tail_lookup, prop.req.index.indexed == s.context.items.len);
     if (case == .preview_oom) {
         try t.expect(fail.has_induced_failure);
         try t.expect(prop.req.index.indexed > 3 and prop.req.index.indexed < prompt.len);
@@ -330,7 +309,13 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
             for (0..4) |_| slot.rounds.push(.{ .tokens = 8, .ms = 54 });
         }
         try t.expect(prop.req.index.ends.contains(.{ 6, 7, 8 }));
-        try t.expect(!waitFor(x, &s, &.{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+        // One token emitted. Only a reachable copy needs room for another full eight-row window.
+        defer s.max_new = count;
+        for ([_]u32{ 8, 9, 15, 16, 39 }) |room| {
+            s.max_new = room + 1;
+            const wait = room == 8 or (case == .weak and room < 16);
+            try t.expectEqual(wait, waitFor(x, &s, &.{ 8, 9, 10, 11, 12, 13, 14, 15 }));
+        }
     }
     if (case == .overlap) {
         const st = x.state(&s).?;
@@ -394,6 +379,11 @@ fn run(case: Case, sampling: ?core.Sampling, enabled: bool, speculate: bool) !Re
         if (case == .opening and s.rounds == 1 and enabled) {
             try t.expectEqual(2, s.emitted().len); // the first copy missed and only the anchor survived
             try t.expect(x.state(&s).?.prepass.pending.? > 0);
+        }
+        if (tail) {
+            const launches = @min(s.rounds, 21);
+            try t.expectEqual(launches, probe.arms);
+            try t.expectEqual(launches, probe.begins);
         }
         if (case == .hard and s.rounds >= 4 and s.rounds <= 8) {
             // Each neural pass was trimmed to its anchor. The next one still launches behind verify.
@@ -546,6 +536,16 @@ test "prepass: one-token streaks retain neural overlap and post-pass zero trims"
         try t.expect(on.arms > 0 and on.begins > 0);
         try t.expectEqual(0, late.arms);
         try t.expectEqual(0, late.begins);
+    }
+}
+
+test "prepass: a 24-token no-copy tail overlaps every useful pass with and without lookup" {
+    for ([_]Case{ .tail, .tail_lookup }) |case| {
+        const on = try run(case, null, true, true);
+        try t.expectEqual(22, on.stats.zero_trim);
+        try t.expectEqual(22, on.stats.queued); // opening pass plus 21 behind verify
+        try t.expectEqual(21, on.arms);
+        try t.expectEqual(on.arms, on.begins);
     }
 }
 
